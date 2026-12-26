@@ -361,20 +361,33 @@ struct ToolbarGlassBacking::Impl {
         clearSnap();
     }
 
-    bool ensureTargets(id<MTLDevice> dev, MTLPixelFormat fmt, int w, int h, int wantStripH) {
-        if (!dev || w <= 0 || h <= 0 || wantStripH <= 0) return false;
-        if (stripA && stripB && currFrameTex && prevFrameTex &&
-            texW == w && texH == h && stripH == wantStripH && pixelFormat == fmt) {
-            return true;
-        }
-        pixelFormat = fmt;
+    // Invalidate the old document before beginPinch captures its successor.
+    // Keep target allocation lazy for native tabs that never draw a strip.
+    void prepare(const FrameParams& p, int w, int h, MTLPixelFormat fmt, float ppc) {
+        const int rows = std::clamp(int(std::ceil((p.webR.y + 640.f) * std::max(1.f, p.pixelScale))), 32, 2048);
+        if (slotId == p.slotId && navRevision == p.navRevision && zoomPercent == p.zoomPercent &&
+            texW == w && texH == h && stripH == rows && pixelFormat == fmt) return;
+        clearAll();
+        slotId = p.slotId;
+        navRevision = p.navRevision;
+        zoomPercent = p.zoomPercent;
         texW = w;
         texH = h;
-        stripH = wantStripH;
-        stripA = makePrivateTexture(dev, fmt, w, wantStripH, true);
-        stripB = makePrivateTexture(dev, fmt, w, wantStripH, true);
-        currFrameTex = makePrivateTexture(dev, fmt, w, h, false);
-        prevFrameTex = makePrivateTexture(dev, fmt, w, h, false);
+        stripH = rows;
+        pixelFormat = fmt;
+        lastVx = p.viewport.x;
+        lastVy = p.viewport.y;
+        lastScale = std::max(1.f, p.viewport.scale);
+        lastPpc = ppc;
+    }
+
+    bool ensureTargets(id<MTLDevice> dev) {
+        if (!dev || texW <= 0 || texH <= 0 || stripH <= 0) return false;
+        if (stripA && stripB && currFrameTex && prevFrameTex) return true;
+        stripA = makePrivateTexture(dev, pixelFormat, texW, stripH, true);
+        stripB = makePrivateTexture(dev, pixelFormat, texW, stripH, true);
+        currFrameTex = makePrivateTexture(dev, pixelFormat, texW, texH, false);
+        prevFrameTex = makePrivateTexture(dev, pixelFormat, texW, texH, false);
         activeStrip = 0;
         validRows = 0;
         currFrameRev = 0;
@@ -509,11 +522,11 @@ void ToolbarGlassBacking::beginPinch(const lg::Image& liveFrame, const FramePara
     const float dpr = std::max(1.f, params.pixelScale);
     const float ppc = params.viewport.height > 1.f ? float(h) / params.viewport.height : dpr;
     const float curScale = std::max(1.f, params.viewport.scale);
+    s.prepare(params, w, h, liveTex.pixelFormat, ppc);
 
     // If we already hold a 1.0x snapshot for this exact document & viewport, keep it
     // if it still contains the current zoomed viewport region.
-    if (s.snapValid && s.slotId == params.slotId && s.navRevision == params.navRevision &&
-        s.zoomPercent == params.zoomPercent && s.snapW == w && s.snapScale <= 1.005f) {
+    if (s.snapValid && s.snapW == w && s.snapScale <= 1.005f) {
         const float cssW = (float(w) / ppc) / curScale;
         const float cssBarH = (params.webR.y / std::max(1.f, params.webR.h)) * (float(h) / ppc) / curScale;
         const float snapPxPerCss = s.snapPpc * s.snapScale;
@@ -527,9 +540,6 @@ void ToolbarGlassBacking::beginPinch(const lg::Image& liveFrame, const FramePara
     }
 
     s.capturePinchSnapshot(dev, queue, liveTex, w, h, params, ppc, curScale);
-    s.slotId = params.slotId;
-    s.navRevision = params.navRevision;
-    s.zoomPercent = params.zoomPercent;
 }
 
 void ToolbarGlassBacking::updateAndDraw(const lg::Image& liveFrame, const FrameParams& params, lg::DrawList& out) {
@@ -548,25 +558,8 @@ void ToolbarGlassBacking::updateAndDraw(const lg::Image& liveFrame, const FrameP
     const float dpr = std::max(1.f, params.pixelScale);
     const float ppc = params.viewport.height > 1.f ? float(h) / params.viewport.height : dpr;
     const float scale = std::max(1.f, params.viewport.scale);
-    const int wantStripH = std::clamp((int)std::ceil((params.webR.y + 640.f) * dpr), 32, 2048);
-
-    const bool contextChanged = (s.slotId != params.slotId ||
-                                 s.navRevision != params.navRevision ||
-                                 s.zoomPercent != params.zoomPercent ||
-                                 s.texW != w || s.texH != h ||
-                                 s.stripH != wantStripH ||
-                                 s.pixelFormat != liveTex.pixelFormat);
-    if (contextChanged) {
-        s.clearAll();
-        s.slotId = params.slotId;
-        s.navRevision = params.navRevision;
-        s.zoomPercent = params.zoomPercent;
-        if (!s.ensureTargets(dev, liveTex.pixelFormat, w, h, wantStripH)) return;
-        s.lastVx = params.viewport.x;
-        s.lastVy = params.viewport.y;
-        s.lastScale = scale;
-        s.lastPpc = ppc;
-    }
+    s.prepare(params, w, h, liveTex.pixelFormat, ppc);
+    if (!s.ensureTargets(dev)) return;
 
     // Lazily capture a pinch snapshot if zoomed without an explicit beginPinch (e.g. smart zoom or restored state).
     if (scale > 1.005f && !s.snapValid) {

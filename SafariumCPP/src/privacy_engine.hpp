@@ -72,6 +72,13 @@ public:
 
 private:
     struct SharedState {
+        // Serialize database access through publication. Drawing the existing
+        // snapshot only takes mu, even while a background read is in progress.
+        std::mutex databaseMu;
+        std::string dbPath;
+        std::string lastVisitedHost;
+        void refreshLocked();
+
         std::mutex mu;
         std::shared_ptr<const PrivacySummary> summary = std::make_shared<PrivacySummary>();
         std::atomic<bool> inFlight{false};
@@ -79,9 +86,6 @@ private:
     static std::shared_ptr<PrivacySummary> computeSummary(const std::string& dbPath);
     static std::string sanitizeStoredHost(std::string_view raw, bool requireWebSchemeIfUrl = true);
     void pruneExpired();
-    std::string dbPath_;
-    mutable std::mutex visitMu_;
-    std::string lastVisitedHost_;
     std::shared_ptr<SharedState> state_ = std::make_shared<SharedState>();
 };
 

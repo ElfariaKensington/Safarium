@@ -14,6 +14,7 @@
 #include "json_lite.hpp"
 #include "SXPrivacyEngine.h"
 #include <sqlite3.h>
+#include <chrono>
 #include <cstdlib>
 #include <filesystem>
 #include <iostream>
@@ -21,6 +22,14 @@
 #include <algorithm>
 #include <random>
 #include <limits>
+#include <thread>
+#ifdef _WIN32
+#include <future>
+#include <windows.h>
+#else
+#include <csignal>
+#include <sys/resource.h>
+#endif
 
 using namespace safarium;
 namespace fs = std::filesystem;
@@ -62,12 +71,40 @@ int main(int argc, char** argv) {
         const auto root=dir/"ProfileCPP";
         for (auto sub : {"Default/Local Storage","Default/Cache","IndexedDB","Cache","Default/Bookmarks"})
             fs::create_directories(root/sub);
+        for (auto base : {"LocalStorage", "Default/SessionStorage"})
+            for (auto suffix : {"", "-wal", "-shm", "-journal"})
+                std::ofstream(root / (std::string(base) + suffix)) << "fixture";
+        std::ofstream(root / "LocalStorage-backup") << "keep";
         check(site::resume(root) && fs::exists(root/"Default/Local Storage"),"Launch leaves data alone without marker");
         check(site::schedule(root) && fs::exists(root/site::marker) && !fs::exists(root/"Default/Cache") &&
-              !fs::exists(root/"Cache") && fs::exists(root/"IndexedDB"),"Clear caches now, defer open site databases");
+              !fs::exists(root/"Cache") && fs::exists(root/"IndexedDB") && fs::exists(root/"LocalStorage"),
+              "Clear caches now, defer open site databases");
         check(site::resume(root) && !fs::exists(root/site::marker) && !fs::exists(root/"IndexedDB") &&
               !fs::exists(root/"Default/Local Storage") && fs::exists(root/"Default/Bookmarks") &&
               site::resume(root),"Next launch finishes only requested site data removal exactly once");
+        for (auto base : {"LocalStorage", "Default/SessionStorage"})
+            for (auto suffix : {"", "-wal", "-shm", "-journal"})
+                check(!fs::exists(root / (std::string(base) + suffix)), "Clear SQLite DOM storage and journals");
+        check(fs::exists(root / "LocalStorage-backup"), "Keep similarly named files outside DOM storage");
+#ifdef _WIN32
+        // Chromium can keep a delete-pending cache entry open until shutdown.
+        // Release the handle on timeout too, so a regression cannot hang CTest.
+        const auto cacheFile = root / "Cache" / "Cache_Data" / "busy";
+        fs::create_directories(cacheFile.parent_path());
+        auto held = CreateFileW(cacheFile.c_str(), GENERIC_READ | GENERIC_WRITE,
+                                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+        check(held != INVALID_HANDLE_VALUE, "Open shared cache entry");
+        if (held != INVALID_HANDLE_VALUE) {
+            auto clearing = std::async(std::launch::async, [&] { return site::schedule(root); });
+            const auto ready = clearing.wait_for(std::chrono::seconds(5));
+            CloseHandle(held);
+            check(clearing.get() && ready == std::future_status::ready && fs::exists(root / site::marker),
+                  "Clearing data must return while Chromium still has a shared cache file open");
+            check(site::resume(root) && !fs::exists(root / "Cache") && !fs::exists(root / site::marker),
+                  "Restart must finish cache removal after the handle closes");
+        }
+#endif
         std::error_code ec;
         fs::create_directory_symlink(root/"Default/Bookmarks",root/"Storage",ec);
         if (!ec) {
@@ -407,6 +444,14 @@ int main(int argc, char** argv) {
     auto searchAdaptive = SuggestionEngine::suggest("weather", history, bookmarks, Engine::Google, 9, false, {}, &reopenedUsage);
     check(std::any_of(searchAdaptive.begin(), searchAdaptive.end(), [](const auto& row) { return row.kind == Kind::Search && row.title == "weather seattle"; }),
           "Previously selected search queries appear in suggestions");
+    // The exact bucket keeps eight URLs. A weak exact match wins until it is evicted.
+    for (int i = 0; i < 8; ++i) {
+        reopenedUsage.recordURLSelection("l", "https://other" + std::to_string(i) + ".example/", "Other", false);
+        if (i == 1) check(!reopenedUsage.learnedBoost("l", learnedUrl).hasStrongPrefixMatch,
+                          "Weak exact alias takes precedence over stronger longer aliases");
+    }
+    check(reopenedUsage.learnedBoost("l", learnedUrl).hasStrongPrefixMatch,
+          "An evicted alias still matches through its longer prefix");
     reopenedUsage.removeURLs({"https://learned.example/notes?id=42"});
     check(SuggestionUsageStore().learnedURLCandidates("ln").empty(), "Removing history destination removes learned prefix candidates");
     reopenedUsage.removeEntries(0);
@@ -451,6 +496,17 @@ int main(int argc, char** argv) {
     check(HistoryStore().entries().front().title == "Query", "Recent visit ordering persists");
     check(history.removeUrl("http://www.repeat.example/path/") &&
           history.entries().size() == visitsBefore + 4, "Normalized history deletion");
+    {
+        const auto historyDir = (dir / "imported-history").string();
+        const double first = 1700000123.75, second = first + 1;
+        HistoryStore imported(historyDir);
+        check(imported.mergeImported({{"https://earlier.example/", "Earlier", 1, first},
+                                      {"https://later.example/", "Later", 1, second}}), "Import fractional visit times");
+        HistoryStore reopened(historyDir);
+        check(reopened.entries().size() == 2 && reopened.entries()[0].lastVisitedUnix == second &&
+              reopened.entries()[1].lastVisitedUnix == first && reopened.clearSince(second) == 1 &&
+              reopened.entries().front().title == "Earlier", "Restart preserves imported visit times and clear boundaries");
+    }
 
     // AssetLoader.mergeImportedFavorites and mergeImportedReadingList.
     bookmarks.addBookmark("  Saved page  ", "https://www.saved.example/path/");
@@ -546,6 +602,9 @@ int main(int argc, char** argv) {
     TabGroupStore afterDelete;
     check(afterDelete.groups().at(afterDelete.activeIndex()).name == "Current",
           "Removing an earlier group keeps the same active group");
+    const int replacement = afterDelete.createGroup("Replacement");
+    check(afterDelete.groups()[replacement].id != afterDelete.groups()[replacement - 1].id,
+          "Creating a group right after deletion preserves distinct IDs");
 
     DownloadsStore downloads;
     downloads.recordDownload("file.pdf", "PDF Saved", "file.pdf", true);
@@ -614,6 +673,27 @@ int main(int argc, char** argv) {
     report.recordEvent("trackerBlocked", "example.org", "doubleclick.net", "advertising");
     report.clearReport(HistoryStore::cutoffForRange(ClearHistoryRange::LastHour));
     check(report.summary().trackersPrevented == 0, "Clear recent privacy events");
+
+    {
+        // Open a populated report and clear it while another refresh is
+        // reading it. Check the stored rows and the last published result.
+        if (sqlite3_open((dir / "privacy-report.sqlite").string().c_str(), &db) != SQLITE_OK) return 1;
+        check(sqlite3_exec(db,
+            "WITH RECURSIVE sites(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM sites WHERE n<2400) "
+            "INSERT INTO privacy_events(id,event_type,page_host,tracker_host,entity_domain,owner_name,category,detail,count,timestamp) "
+            "SELECT 'test-'||n,'trackerBlocked','site'||n||'.example','tracker.example','tracker.example',"
+            "'Tracker','other','',1,strftime('%s','now') FROM sites", nullptr, nullptr, nullptr) == SQLITE_OK,
+            "Prepare concurrent privacy report refresh");
+        sqlite3_close(db);
+        report.refreshSummary();
+        check(report.snapshot()->totalBlockedRequests == 2400, "Populated privacy report");
+        std::thread reader([&] { report.refreshSummary(); });
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        report.clearReport();
+        reader.join();
+        check(report.blockedCountForHost("site1.example") == 0 && report.snapshot()->totalBlockedRequests == 0,
+              "A concurrent privacy report refresh must neither block the clear nor restore stale counts");
+    }
 
     {
         // Verify non-web scheme rejection, visit deduplication, strict owner naming, and SXPrivacyEngine policy/session isolation.
@@ -745,6 +825,13 @@ int main(int argc, char** argv) {
               legacy.groups().front().tabs[0].backUrls.empty() &&
               legacy.groups().front().tabs[0].forwardUrls.empty(),
               "TabGroupStore loads legacy JSON without backURLs/forwardURLs");
+        std::ofstream(dir / "tab-groups-cpp.json")
+            << R"({"activeIndex":2,"groups":[{"id":"default"},{"id":"same","name":"A"},{"id":"same","name":"B"}]})";
+        TabGroupStore duplicate;
+        check(duplicate.groups().size() == 3 && duplicate.groups()[1].id != duplicate.groups()[2].id &&
+              duplicate.groups()[duplicate.activeIndex()].name == "B" && duplicate.save() &&
+              TabGroupStore().groups().at(2).id == duplicate.groups()[2].id,
+              "Legacy duplicate group IDs are separated without changing selection");
     }
     {
         // Bookmark description HTML meta discovery + entity decoding + store persistence.
@@ -762,6 +849,13 @@ int main(int argc, char** argv) {
             "<html><head><meta name=\"twitter:description\" content=\"Twitter card summary\"></head></html>";
         check(discoverPageDescription(htmlTw) == "Twitter card summary",
               "discoverPageDescription falls back to twitter:description");
+        auto description = [](const std::string& value) {
+            return discoverPageDescription("<meta name='description' content='" + value + "'>");
+        };
+        const auto full = std::string(276, 'x') + "🌍";
+        check(description("Café  ") == "Café" && description("&#x1F30D;") == "🌍" &&
+              description(full + "more") == full && description(std::string(278, 'x') + " 🌍") == std::string(278, 'x'),
+              "Descriptions keep complete final characters and omit partial ones at the byte limit");
 
         BookmarksStore bm;
         const std::string descUrl = "https://descriptions.example/article/1";
@@ -830,6 +924,162 @@ int main(int argc, char** argv) {
         check(psReloaded.deleteProfile(workId) && psReloaded.profiles().size() == 1 &&
               !fs::exists(psReloaded.dataDirectoryFor(workId)),
               "Deleting secondary profile removes its isolated directory");
+        ProfileStore stopped(dir.string());
+        check(!stopped.isEnabled() && stopped.find(personalId), "Stopping profiles retains Personal settings");
+    }
+    {
+        const auto root = dir / "retired-profiles";
+        ProfileStore profiles(root.string());
+        const auto original = profiles.createProfile("Work");
+        const auto cache = root / "ProfileCPP" / ProfileStore::cacheName(original);
+        fs::create_directories(cache);
+        std::ofstream(cache / "old") << "old";
+        check(profiles.deleteProfile(original), "Retire a profile with a live storage partition");
+        const auto replacement = profiles.createProfile("Work");
+        check(!replacement.empty() && replacement != original, "Do not reuse a retired storage partition");
+        const auto freshCache = cache.parent_path() / ProfileStore::cacheName(replacement);
+        fs::create_directories(freshCache);
+        std::ofstream(freshCache / "keep") << "keep";
+        ProfileStore restarted(root.string());
+        check(restarted.finishPendingDeletions() && !fs::exists(cache) && fs::exists(freshCache / "keep") &&
+              restarted.find(replacement), "Resume interrupted removal without touching a replacement profile");
+        fs::create_directories(cache);
+        check(ProfileStore(root.string()).finishPendingDeletions() && fs::exists(cache),
+              "A completed deletion must never run again");
+    }
+    {
+        // Both immediate and deferred cleanup must stay within the original
+        // profile tree if a directory was redirected between launches.
+        const auto root = dir / "moved-profiles";
+        ProfileStore profiles(root.string());
+        const auto id = profiles.createProfile("Work");
+        const auto data = root / "other-profiles" / id;
+        const auto cache = root / "other-cache" / ProfileStore::cacheName(id);
+        fs::create_directories(data);
+        fs::create_directories(cache);
+        std::ofstream(data / "visits") << "keep";
+        std::ofstream(cache / "state") << "keep";
+        fs::rename(root / "Profiles", root / "original");
+        std::error_code ec;
+        fs::create_directory_symlink(data.parent_path(), root / "Profiles", ec);
+        if (!ec) {
+            fs::create_directory_symlink(cache.parent_path(), root / "ProfileCPP");
+            check(profiles.deleteProfile(id) && fs::exists(data / "visits"),
+                  "Immediate removal preserves redirected browser data");
+            ProfileStore restarted(root.string());
+            check(!restarted.finishPendingDeletions() && fs::exists(cache / "state") && fs::exists(data / "visits"),
+                  "Deferred removal preserves redirected site and browser data");
+            fs::remove(root / "ProfileCPP");
+            fs::remove(root / "Profiles");
+            fs::rename(root / "original", root / "Profiles");
+            check(restarted.finishPendingDeletions() && !fs::exists(root / "Profiles" / id) &&
+                  fs::exists(cache / "state") && fs::exists(data / "visits"),
+                  "Cleanup resumes after the original directory is restored");
+        }
+    }
+    {
+        const auto root = (dir / "long-profiles").string();
+        ProfileStore profiles(root);
+        const std::string prefix(40, 'a');
+        const auto north = profiles.createProfile(prefix + " North");
+        const auto south = profiles.createProfile(prefix + " South");
+        const auto boundary = profiles.createProfile(std::string(39, 'b') + " Notes");
+        HistoryStore(profiles.dataDirectoryFor(north)).recordVisit("https://north.example/", "North");
+        check(profiles.dataDirectoryFor(north) != profiles.dataDirectoryFor(south) &&
+              HistoryStore(profiles.dataDirectoryFor(south)).entries().empty(), "Long profile names keep separate history");
+        ProfileStore reopened(root);
+        check(reopened.find(north) && reopened.find(south) && reopened.find(boundary) &&
+              reopened.profiles().size() == 4, "Long profile IDs and separator boundaries survive restart");
+        check(reopened.deleteProfile(south) && HistoryStore(reopened.dataDirectoryFor(north)).entries().size() == 1,
+              "Removing one long profile preserves its neighbor");
+        const auto name = std::string(47, 'c');
+        const auto id = reopened.createProfile(name + "🌍");
+        const auto* created = reopened.find(id);
+        auto edited = created ? *created : BrowserProfileConfig{};
+        check(edited.name == name, "Profile creation never saves a partial UTF-8 character");
+        edited.name = std::string(46, 'd') + "é!";
+        check(reopened.updateProfile(edited) && reopened.find(id)->name == std::string(46, 'd') + "é",
+              "Profile editing preserves a complete character ending exactly at the byte limit");
+        edited.name = name + "é";
+        check(reopened.updateProfile(edited) && reopened.find(id)->name == name,
+              "Profile editing never saves a partial UTF-8 character");
+    }
+    {
+        // A directory at the output path forces the final rename to fail on
+        // every platform, including when tests run with elevated permissions.
+        const auto root = dir / "blocked-profiles";
+        const auto path = root / "profiles.json";
+        fs::create_directories(path);
+        ProfileStore profiles(root.string());
+        check(profiles.startUsingProfiles().empty() && !profiles.isEnabled() && profiles.profiles().empty(),
+              "Failed profile setup stays disabled");
+        fs::remove(path);
+        const auto work = profiles.createProfile("Work");
+        const auto data = fs::path(profiles.dataDirectoryFor(work)) / "saved";
+        std::ofstream(data) << "keep";
+        const auto revision = profiles.revision();
+        fs::rename(path, root / "previous");
+        fs::create_directory(path);
+        const auto* created = profiles.find(work);
+        auto edited = created ? *created : BrowserProfileConfig{};
+        edited.name = "Changed";
+        check(!profiles.updateProfile(edited) && profiles.find(work)->name == "Work",
+              "Failed profile edit keeps the original name");
+        check(!profiles.setExtensionEnabled(work, "fixture", false) && profiles.isExtensionEnabled(work, "fixture"),
+              "Failed profile extension edit keeps the original state");
+        check(profiles.createProfile("Extra").empty() && profiles.profiles().size() == 2 &&
+              !fs::exists(profiles.dataDirectoryFor("extra")), "Failed creation leaves no phantom profile");
+        check(!profiles.disableProfiles() && profiles.isEnabled(), "Failed disable preserves active profiles");
+        check(!profiles.deleteProfile(work) && profiles.find(work) && fs::exists(data) && profiles.revision() == revision,
+              "A failed profile deletion preserves metadata, files and revision");
+        fs::remove(path);
+        fs::rename(root / "previous", path);
+        const bool updated = profiles.updateProfile(edited);
+        ProfileStore reopened(root.string());
+        check(updated && reopened.find(work) && reopened.find(work)->name == "Changed" &&
+              profiles.deleteProfile(work) && !fs::exists(data), "Profile changes recover once saving works");
+    }
+#ifndef _WIN32
+    {
+        // Force a short write without filling the volume or using a real profile.
+        const auto root = (dir / "short-write").string();
+        HistoryStore original(root);
+        original.recordVisit("https://kept.example/", "Kept");
+        const auto file = fs::path(root) / "browsing-history.json";
+        const auto ownerOnly = fs::perms::owner_read | fs::perms::owner_write;
+        fs::permissions(file, ownerOnly);
+        check(original.save() && fs::status(file).permissions() == ownerOnly,
+              "Saving a private history file preserves its permissions");
+        struct rlimit previous{};
+        if (getrlimit(RLIMIT_FSIZE, &previous) == 0 && previous.rlim_cur > 20) {
+            auto limit = previous;
+            limit.rlim_cur = 20;
+            auto handler = std::signal(SIGXFSZ, SIG_IGN);
+            const bool limited = setrlimit(RLIMIT_FSIZE, &limit) == 0;
+            const bool saved = limited && original.mergeImported({{"https://later.example/", "Later", 1, 1700000001}});
+            const bool restored = setrlimit(RLIMIT_FSIZE, &previous) == 0;
+            std::signal(SIGXFSZ, handler);
+            HistoryStore reopened(root);
+            check(limited && restored && !saved && original.entries().size() == 1 &&
+                  reopened.entries().size() == 1 && reopened.entries().front().title == "Kept" &&
+                  std::distance(fs::directory_iterator(root), fs::directory_iterator{}) == 1,
+                  "A failed history import leaves the old store intact and no partial file");
+        }
+    }
+#endif
+    {
+        // Linux streams can open a directory and fail on the first read.
+        for (const auto* name : {"NotifyMe.json", "tab-groups-cpp.json", "downloads-cpp.json"}) {
+            const auto path = dir / name;
+            if (fs::exists(path)) fs::rename(path, path.string() + ".saved");
+            fs::create_directory(path);
+        }
+        NotifyMeStore notices;
+        TabGroupStore groups;
+        DownloadsStore downloads;
+        check(!notices.load() && !notices.save() && !groups.load() && !downloads.load() &&
+              groups.groups().size() == 1 && downloads.entries().empty(),
+              "Unreadable stores report errors and leave usable defaults");
     }
     fs::remove_all(dir);
     std::cout << "Store tests: " << failed << " failures\n";

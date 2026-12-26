@@ -1,6 +1,7 @@
 #include "safarium_app.hpp"
 #include "json_lite.hpp"
 #ifdef __APPLE__
+#include "cef_surface_mac.hpp"
 #include "web_scroller_mac.hpp"
 #endif
 #include <algorithm>
@@ -193,13 +194,29 @@ void SafariumApp::rememberFrame(WebTabSlot& slot) {
     const float scale = slot.lastResizeScale > 0 ? slot.lastResizeScale : webDeviceScale();
     std::erase_if(snapshots_, [&](auto& s) { return s.slot == slot.slotId && s.entry == entry; });
     snapshots_.push_back({slot.slotId,entry,std::move(image),{frame.width()/scale,frame.height()/scale},slot.pageBackground,slot.url});
+#ifdef __APPLE__
+    if (auto surface = frame.nativeSurface())
+        snapshots_.back().encoded = macNavigationData(*surface);
+#endif
+    // Retain older full-resolution captures in their original encoded form
+    // before evicting entries. Count both representations against the budget.
+    constexpr size_t budget = 64 * 1024 * 1024;
+    if (snapshots_.size() > 6) snapshots_.erase(snapshots_.begin());
+    auto decodedBytes = [](const PageSnapshot& s) { return size_t(s.image.width()) * s.image.height() * 4; };
     size_t bytes = 0;
-    for (auto& s : snapshots_) bytes += size_t(s.image.width())*s.image.height()*4;
-    while (snapshots_.size() > 6 || (snapshots_.size() > 1 && bytes > 64*1024*1024)) {
-        auto& image = snapshots_.front().image;
-        bytes -= size_t(image.width())*image.height()*4;
+    for (const auto& s : snapshots_) bytes += decodedBytes(s) + (s.encoded ? s.encoded->size() : 0);
+    for (auto& s : snapshots_) {
+        if (bytes <= budget || &s == &snapshots_.back()) break;
+        if (!s.encoded || !s.image) continue;
+        bytes -= decodedBytes(s);
+        s.image = {};
+    }
+    while (bytes > budget && snapshots_.size() > 1) {
+        const auto& s = snapshots_.front();
+        bytes -= decodedBytes(s) + (s.encoded ? s.encoded->size() : 0);
         snapshots_.erase(snapshots_.begin());
     }
+    if (bytes > budget) snapshots_.back().encoded.reset();
 }
 
 // A load completion and a compositor paint can arrive in either order.
@@ -414,6 +431,7 @@ void SafariumApp::pageScroll(const InputEvent& ev, int x, int y) {
             if (elastic.residualDeltaY) dy = *elastic.residualDeltaY / wheelScale;
         }
     }
+    if (slot.releaseReloadOnScroll && (ev.dx || dy)) releaseNavigationCoverForInput(slot);
 #if defined(__APPLE__) || defined(_WIN32)
     if (ev.precise && !webFullscreen_) {
         // Chromium selects its scroll target at gesture begin and latches it.
@@ -482,13 +500,11 @@ void SafariumApp::configureGestures() {
                 if (idx < 0 || idx >= int(webTabs_.size()) || !webTabs_[idx].tab) return;
                 auto& s = webTabs_[idx];
                 if (idx == bar_.selected) bar_.beginImmediateReloadFeedback(s.slotId);
-                beginReloadHold(s);
-                s.tab->reload(false);
+                reloadWebTab(s);
             });
             return false;
         }
-        beginReloadHold(slot);
-        return slot.tab->reload(false);
+        return reloadWebTab(slot);
     };
     elastic_.onSyntheticScroll = [this](float delta,ScrollPhase phase) {
         if (activeTabIsStartPage()) {
@@ -568,8 +584,8 @@ void SafariumApp::configureGestures() {
                             break;
                         }
                     }
-                    if (!swipeDestination_.image)
-                        swipeDestination_.image = dest.frame ? dest.frame : dest.thumbnail;
+                    if (!swipeDestination_.image) swipeDestination_.image = returnPreview(destIdx);
+                    if (!swipeDestination_.image) swipeDestination_.image = dest.frame ? dest.frame : dest.thumbnail;
                 }
             }
             return;
@@ -579,12 +595,16 @@ void SafariumApp::configureGestures() {
         const bool forward = direction == SwipeDirection::forward;
         if (!activeTabIsStartPage() && !activeTabIsHistoryPage() &&
             (forward ? slot.canGoForward : slot.canGoBack)) {
-            for (const auto& s : snapshots_)
-                if (s.slot == slot.slotId && s.entry == entry) swipeDestination_ = s;
+            for (const auto& s : snapshots_) {
+                if (s.slot != slot.slotId || s.entry != entry) continue;
+                swipeDestination_ = s;
+                if (!s.image) swipeDestination_.image = historyImage(s);
+                break;
+            }
             // A few Retina pages can exhaust the full-size snapshot budget.
             if (!swipeDestination_.image && !privateMode_ && entry > 0 && entry <= int(slot.navigationEntries.size())) {
                 swipeDestination_.url = slot.navigationEntries[entry - 1].url;
-                swipeDestination_.image = profile_->thumbnailCache.get(swipeDestination_.url);
+                swipeDestination_.image = activeThumbnailCache().get(swipeDestination_.url);
             }
         } else if (bar_.selected < int(histories_.size())) {
             // Shell pages and restored entries live outside Chromium's active list.
@@ -596,7 +616,7 @@ void SafariumApp::configureGestures() {
                 if (url.empty()) swipeDestination_.native = NativePreview::start;
                 else if (url == "safarium://history") swipeDestination_.native = NativePreview::history;
                 else if (url == slot.url) swipeDestination_.image = slot.frame;
-                else if (!privateMode_) swipeDestination_.image = profile_->thumbnailCache.get(url);
+                else if (!privateMode_) swipeDestination_.image = activeThumbnailCache().get(url);
             } else {
                 const auto& restored = forward ? history.restoredForward : history.restoredBack;
                 if (restored.empty()) return;
@@ -604,7 +624,7 @@ void SafariumApp::configureGestures() {
                 if (url.empty()) swipeDestination_.native = NativePreview::start;
                 else if (url == "safarium://history") swipeDestination_.native = NativePreview::history;
                 else if (url == slot.url && slot.frame) swipeDestination_.image = slot.frame;
-                else if (!privateMode_) swipeDestination_.image = profile_->thumbnailCache.get(url);
+                else if (!privateMode_) swipeDestination_.image = activeThumbnailCache().get(url);
             }
         }
     };
@@ -697,6 +717,14 @@ bool SafariumApp::pageSwipe(const InputEvent& ev) {
 bool SafariumApp::drawSwipe(const ElementContext& ctx, DrawList& out, Rect pane, const WebTabSlot& slot) {
     auto v = swipe_.visuals();
     if (!v) return false;
+    // Native child views and Metal previews must share a device-pixel edge.
+    // Off-screen pages move together in a single draw list.
+    if (slot.tab && slot.tab->hasNativeChildView()) {
+        const float scale = slot.lastResizeScale > 0 ? slot.lastResizeScale : webDeviceScale();
+        v->currentX = std::round(v->currentX * scale) / scale;
+        v->destinationX = std::round(v->destinationX * scale) / scale;
+        v->shadowX = v->destinationAboveCurrent ? v->destinationX : v->currentX;
+    }
 
     auto clipRect = [&](Rect r) -> Rect {
         const float x0 = std::max(r.x, pane.x), y0 = std::max(r.y, pane.y);
@@ -951,9 +979,11 @@ void SafariumApp::pageMagnify(const InputEvent& event) {
                 direct ? WebPinchRoute::Direct : WebPinchRoute::WheelFirst;
             if (event.phase == ScrollPhase::Began)
                 slot.tab->sendPinch(WebPinchPhase::Begin, x, y, 1.f, route);
-            if (!ended && event.phase != ScrollPhase::MayBegin && result.forwardMagnification != 0)
+            if (!ended && event.phase != ScrollPhase::MayBegin && result.forwardMagnification != 0) {
+                releaseNavigationCoverForInput(slot);
                 slot.tab->sendPinch(WebPinchPhase::Update, x, y,
                                     std::clamp(1.f + result.forwardMagnification, .5f, 2.f), route);
+            }
         }
         if (ended)
             slot.tab->sendPinch(WebPinchPhase::End, x, y);

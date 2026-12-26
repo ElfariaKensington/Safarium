@@ -19,6 +19,7 @@
 #include <string>
 #include <vector>
 #include "cef_surface_mac.hpp"
+#include "thumbnail_filter.hpp"
 #include "web_engine.hpp"
 #include "renderer.hpp"
 #include "include/cef_application_mac.h"
@@ -1898,31 +1899,7 @@ bool downscaleMacNativeSurfaceRGBA(const lg::NativeImageSurface& surface,
             for (int y = 0; y < dh; ++y)
                 swapBgraRowToRgba(base + size_t(y) * srcStride, outRgba.data() + size_t(y) * size_t(dw) * 4u, dw);
         } else {
-            const double scaleX = double(sw) / double(dw);
-            const double scaleY = double(sh) / double(dh);
-            for (int y = 0; y < dh; ++y) {
-                const int y0 = std::clamp(int(std::floor(y * scaleY)), 0, sh - 1);
-                const int y1 = std::clamp(std::max(y0 + 1, int(std::ceil((y + 1) * scaleY))), 1, sh);
-                uint8_t* dstRow = outRgba.data() + size_t(y) * size_t(dw) * 4u;
-                for (int x = 0; x < dw; ++x) {
-                    const int x0 = std::clamp(int(std::floor(x * scaleX)), 0, sw - 1);
-                    const int x1 = std::clamp(std::max(x0 + 1, int(std::ceil((x + 1) * scaleX))), 1, sw);
-                    uint32_t b = 0, g = 0, r = 0, a = 0, n = 0;
-                    for (int sy = y0; sy < y1; ++sy) {
-                        const uint8_t* row = base + size_t(sy) * srcStride;
-                        for (int sx = x0; sx < x1; ++sx) {
-                            const uint8_t* p = row + size_t(sx) * 4u;
-                            b += p[0]; g += p[1]; r += p[2]; a += p[3];
-                            ++n;
-                        }
-                    }
-                    uint8_t* d = dstRow + size_t(x) * 4u;
-                    d[0] = uint8_t(r / n);
-                    d[1] = uint8_t(g / n);
-                    d[2] = uint8_t(b / n);
-                    d[3] = uint8_t(a / n);
-                }
-            }
+            downscaleThumbnailPixels(base, srcStride, sw, sh, outRgba.data(), dw, dh, true);
         }
     }
     IOSurfaceUnlock(readSurf, kIOSurfaceLockReadOnly, nullptr);
@@ -2293,7 +2270,8 @@ bool syncMacNativeTabContainer(uintptr_t containerHandle, uintptr_t hostWindowNu
     }
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
-    if (container.superview != underlay) [underlay addSubview:container];
+    const bool reparenting = container.superview != underlay;
+    if (reparenting) [underlay addSubview:container];
     for (NSView* sibling in underlay.subviews) {
         if (sibling != container && !sibling.isHidden) sibling.hidden = YES;
     }
@@ -2301,12 +2279,13 @@ bool syncMacNativeTabContainer(uintptr_t containerHandle, uintptr_t hostWindowNu
     const float clampedG = std::clamp(bgG, 0.f, 1.f);
     const float clampedB = std::clamp(bgB, 0.f, 1.f);
     const NSUInteger subCount = container.subviews.count;
-    const bool bgChanged = !container.hasCachedBg ||
+    // The color cache is per tab, but the layer exposed by overscroll is
+    // shared by the window. Restore it before showing a previously used tab.
+    const bool bgChanged = reparenting || container.isHidden || !container.hasCachedBg ||
                            std::fabs(container.cachedBgR - clampedR) > 0.001f ||
                            std::fabs(container.cachedBgG - clampedG) > 0.001f ||
                            std::fabs(container.cachedBgB - clampedB) > 0.001f ||
-                           container.cachedBgSubviewCount != subCount ||
-                           container.superview != underlay;
+                           container.cachedBgSubviewCount != subCount;
     if (bgChanged) {
         NSColor* nsBg = [NSColor colorWithSRGBRed:clampedR green:clampedG blue:clampedB alpha:1.0];
         CGColorRef cgBg = nsBg.CGColor;
@@ -2551,6 +2530,19 @@ bool buildMacCefKeyboardEvent(int windowsVk, uint32_t charCode, uint32_t cefMods
 }
 
 #ifdef SAFARIUM_HEADLESS_TESTS
+bool macUnderlayMatchesPageForTesting(uintptr_t windowNumber) {
+    NSView* root = [NSApp windowWithWindowNumber:static_cast<NSInteger>(windowNumber)].contentView;
+    for (NSView* underlay in root.subviews) {
+        if (![underlay isKindOfClass:[SXNativeWebUnderlayView class]] || underlay.hidden) continue;
+        for (NSView* tab in underlay.subviews) {
+            if (![tab isKindOfClass:[SXNativeTabContainerView class]] || tab.hidden) continue;
+            return underlay.layer.backgroundColor && tab.layer.backgroundColor &&
+                   CGColorEqualToColor(underlay.layer.backgroundColor, tab.layer.backgroundColor);
+        }
+    }
+    return false;
+}
+
 uintptr_t visibleMacPreviewForTesting(uintptr_t windowNumber, lg::Rect& box) {
     NSView* root = [NSApp windowWithWindowNumber:static_cast<NSInteger>(windowNumber)].contentView;
     for (NSView* child in root.subviews) {

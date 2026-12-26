@@ -10,6 +10,12 @@ import CryptoKit
 /// (`CFFIXED_USER_HOME`) to a throw-away directory. `testSandboxGuard` (see SandboxGuardTests) fails the whole
 /// run loudly if a test class bypasses this base class.
 class HermeticTestCase: XCTestCase {
+    /// Give each build its own output directory when comparing UI renders.
+    static let screenshotDirectory: String = {
+        if let path = ProcessInfo.processInfo.environment["SAFARIUM_TEST_SHOTS_DIR"], !path.isEmpty { return path }
+        return NSTemporaryDirectory() + "SafariumTestShots"
+    }()
+
     static let sandboxRoot: URL = {
         let root = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
             .appendingPathComponent("SafariumTests-\(ProcessInfo.processInfo.processIdentifier)", isDirectory: true)

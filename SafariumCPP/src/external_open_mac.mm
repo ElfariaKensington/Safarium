@@ -1,6 +1,7 @@
 #import <AppKit/AppKit.h>
 #import <CoreServices/CoreServices.h>
 #include "external_open_mac.hpp"
+#include "app_link.hpp"
 
 namespace {
 // A Finder internet location is a pointer to a web page. Never follow a
@@ -81,6 +82,29 @@ NSURL* browserURL(NSURL* url) {
 
 namespace safarium {
 static SXExternalOpen* receiver;
+
+std::optional<AppLinkTarget> resolveAppLink(const std::string& scheme, const std::string& url) {
+    NSURL* link = [NSURL URLWithString:@(url.c_str())];
+    if (!link || ![link.scheme.lowercaseString isEqualToString:@(scheme.c_str())]) return {};
+    NSWorkspace* workspace = NSWorkspace.sharedWorkspace;
+    NSURL* app = [workspace URLForApplicationToOpenURL:link];
+    if (!app || [app.URLByResolvingSymlinksInPath isEqual:NSBundle.mainBundle.bundleURL.URLByResolvingSymlinksInPath] ||
+        [[NSBundle bundleWithURL:app].bundleIdentifier isEqualToString:NSBundle.mainBundle.bundleIdentifier]) return {};
+    NSString* name = [NSFileManager.defaultManager displayNameAtPath:app.path];
+    if (!name.length) return {};
+    return AppLinkTarget{name.UTF8String, [workspace, link, app] {
+        [workspace openURLs:@[link] withApplicationAtURL:app configuration:[NSWorkspaceOpenConfiguration configuration]
+          completionHandler:^(NSRunningApplication*, NSError* error) {
+            if (!error) return;
+            dispatch_async(dispatch_get_main_queue(), ^{
+                // The system error can contain the entire authorization URL.
+                [NSApp presentError:[NSError errorWithDomain:error.domain code:error.code
+                    userInfo:@{NSLocalizedDescriptionKey: @"The application couldn’t open the link."}]];
+            });
+        }];
+        return true;
+    }};
+}
 
 static bool handlesScheme(NSString* scheme) {
     NSURL* sample = [NSURL URLWithString:[scheme stringByAppendingString:@"://example.com/"]];

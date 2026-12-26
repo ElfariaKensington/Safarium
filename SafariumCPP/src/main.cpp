@@ -2,6 +2,7 @@
 #include "fullscreen_controller.hpp"
 #include "safarium_app.hpp"
 #include "web_engine.hpp"
+#include <cstdio>
 
 #ifdef __APPLE__
 #include "external_open_mac.hpp"
@@ -11,7 +12,6 @@ extern "C" void SafariumStartFirstLaunchPermissions();
 #ifdef _WIN32
 #include "include/cef_sandbox_win.h"
 #include <ole2.h>
-#include <cstdio>
 
 extern "C" __declspec(dllexport) int RunWinMain(HINSTANCE instance, LPWSTR, int,
                                                void* sandbox, cef_version_info_t*) {
@@ -37,6 +37,8 @@ int main(int argc, char** argv) {
     if (!engine.initialize(argc, argv, sandbox, &app.privacyEngine(),
                            app.settingsStore().data().downloadsLocation)) {
         engine.enableMockFallback();
+    } else if (!app.browserProfile()->profiles.finishPendingDeletions()) {
+        std::fprintf(stderr, "[SafariumCPP] Could not finish removing a deleted profile. Will retry on restart.\n");
     }
 #ifdef __APPLE__
     safarium::installBrowserFullscreenToolbarHandling();

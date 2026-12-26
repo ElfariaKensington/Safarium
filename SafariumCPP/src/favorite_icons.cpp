@@ -111,7 +111,8 @@ void SafariumApp::requestReadingListPreview(const std::string& url) {
     if (privateMode_ || !WebEngine::shared().isAvailable() ||
         (!url.starts_with("http://") && !url.starts_with("https://")) ||
         !requestedReadingPreviews_.insert(url).second) return;
-    touchFetcher_.requestPagePreview(url, [this, url](std::vector<uint8_t> png, std::string desc) {
+    touchFetcher_.requestPagePreview(url, [this, url, profile = activeProfileId_](std::vector<uint8_t> png, std::string desc) {
+        if (profile != activeProfileId_) return;
         bool changed = false;
         if (!desc.empty() && bookmarksStore_.updateDescription(url, desc)) {
             savedPagesChanged();
@@ -121,7 +122,7 @@ void SafariumApp::requestReadingListPreview(const std::string& url) {
             bool backing = false;
             auto img = WebEngine::shared().decodeFavicon(png, backing);
             if (img) {
-                profile_->thumbnailCache.put(url, img, true);
+                activeThumbnailCache().put(url, img, true);
                 changed = true;
             }
         }
@@ -141,7 +142,7 @@ void SafariumApp::loadFavoriteIcons() {
     }
     for (const auto& rl : readingList_) {
         requestDomainFavicon(rl.summary, rl.domain);
-        if (rl.description.empty() || !profile_->thumbnailCache.get(rl.summary))
+        if (rl.description.empty() || !activeThumbnailCache().get(rl.summary))
             requestReadingListPreview(rl.summary);
     }
     for (const auto& favorite : favorites_) {

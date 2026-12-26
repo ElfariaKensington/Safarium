@@ -1,5 +1,6 @@
 #pragma once
 #include "glass_button_style.hpp"
+#include "scroll_units.hpp"
 #include <utility>
 
 namespace safarium {
@@ -133,7 +134,7 @@ public:
             return finishActionIndex(actions_.size() >= 3 ? size_t(hit) : size_t(1 - hit));
         }
         if (e.type == E::Scroll && body_.contains(point))
-            offset_ = clampf(offset_ - e.dy * (e.precise ? 1.f : 30.f), 0, limit_);
+            offset_ = clampf(offset_ - e.dy * (scrollUsesPoints(e) ? 1.f : 30.f), 0, limit_);
         if (field_ && (e.type != E::KeyDown ||
             (e.keyCode != KeyCode::Escape && e.keyCode != KeyCode::Return && e.keyCode != KeyCode::KeypadEnter &&
              e.keyCode != KeyCode::Tab))) {

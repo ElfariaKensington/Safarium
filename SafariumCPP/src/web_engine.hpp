@@ -161,6 +161,7 @@ struct WebTabCallbacks {
     std::function<void(bool hasEdge, float r, float g, float b)> onEdgeContentColor;
     std::function<void()> onNavigationReady;
     std::function<void()> onBeforeMainNavigation;
+    std::function<bool(const std::string&)> onAppLink;
     std::function<void(int,bool,float,float,bool)> onSpaceScroll;
     std::function<void(const std::string& title)> onTitleChange;
     std::function<void(const std::string&, const std::vector<uint8_t>&)> onFavicon;

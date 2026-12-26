@@ -155,6 +155,7 @@ bool macTextMenuPref(int kind);
 bool macToggleTextMenuPref(int kind);
 
 #ifdef SAFARIUM_HEADLESS_TESTS
+bool macUnderlayMatchesPageForTesting(uintptr_t windowNumber);
 uintptr_t visibleMacPreviewForTesting(uintptr_t windowNumber, lg::Rect& box);
 int runMacWindowTest(const std::function<int()>& test);
 #endif

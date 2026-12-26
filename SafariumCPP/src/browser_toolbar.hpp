@@ -140,6 +140,7 @@ class BrowserToolbar {
     std::function<void(const lg::ElementContext &, lg::DrawList &, lg::Rect)> drawAddressContent;
     std::function<void(const lg::InputEvent &, lg::Rect)> addressInput;
     std::function<void(const std::string&)> onAddressEdited;
+    std::function<bool(const std::string&)> onAppLink;
     std::function<bool(const lg::InputEvent&)> addressKey;
     bool showFullWebsiteAddress = false;
     bool overviewActive = false;

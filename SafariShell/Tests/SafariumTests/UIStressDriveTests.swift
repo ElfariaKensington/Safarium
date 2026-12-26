@@ -5,7 +5,7 @@ import AppKit
 /// Human-style, headless (never ordered on screen) UI drive & stress tests against MockBrowserEngine.
 @MainActor
 final class UIStressDriveTests: HermeticTestCase {
-    nonisolated var scratch: String { NSTemporaryDirectory() + "SafariumTestShots" }
+    nonisolated var scratch: String { HermeticTestCase.screenshotDirectory }
 
     override func setUp() {
         super.setUp()

@@ -145,7 +145,6 @@ void ProfilesSettingsPane::closeCreateModal() {
 void ProfilesSettingsPane::commitCreateModal(ProfileStore& store, const BookmarksStore& bookmarks) {
     const std::string name = trimProfileInput(createNameEdit_.text);
     if (name.empty()) return;
-    if (!store.isEnabled()) store.startUsingProfiles();
     std::string favFolder;
     if (createNewFolder_) {
         favFolder = name;
@@ -155,6 +154,7 @@ void ProfilesSettingsPane::commitCreateModal(ProfileStore& store, const Bookmark
             favFolder = createFolderOptions_[val - 1];
     }
     const std::string newId = store.createProfile(name, createSymbol_, createColorHex_, favFolder);
+    if (newId.empty()) return;
     selectedId_ = newId;
     detailTab_ = 0;
     closeCreateModal();
@@ -326,8 +326,7 @@ void ProfilesSettingsPane::commitName(ProfileStore& store) {
 }
 
 void ProfilesSettingsPane::completeDeleteProfile(const std::string& delId, ProfileStore& store, BookmarksStore& bookmarks) {
-    if (store.deleteProfile(delId)) {
-        if (onDeleteProfileData) onDeleteProfileData(delId);
+    if (onDeleteProfile ? onDeleteProfile(delId) : store.deleteProfile(delId)) {
         selectedId_ = store.defaultProfileId();
         selectedRowYSnapped_ = false;
         syncSelectedFields(store, bookmarks);

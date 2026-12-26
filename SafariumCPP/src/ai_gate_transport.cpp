@@ -431,8 +431,17 @@ std::optional<AIGateResponse> aiLocalRequest(const std::string& endpoint,const s
     std::atomic_bool active{true};
 #ifdef _WIN32
     if(!endpoint.starts_with("\\\\.\\pipe\\SafariumAI-"))return {};
-    auto pathW=wide(endpoint);if(!WaitNamedPipeW(pathW.c_str(),3000))return {};
-    Channel channel{CreateFileW(pathW.c_str(),GENERIC_READ|GENERIC_WRITE,0,nullptr,OPEN_EXISTING,0,nullptr)};
+    const auto pathW=wide(endpoint);
+    // A nonblocking pipe can be openable before WaitNamedPipe reports it
+    // ready. Try the open first, then wait only while the previous call drains.
+    Channel channel;
+    const auto deadline=Clock::now()+std::chrono::seconds(3);
+    do {
+        channel.handle=CreateFileW(pathW.c_str(),GENERIC_READ|GENERIC_WRITE,0,nullptr,OPEN_EXISTING,0,nullptr);
+        if(channel.handle!=INVALID_HANDLE_VALUE)break;
+        if(GetLastError()!=ERROR_PIPE_BUSY)return {};
+        if(!WaitNamedPipeW(pathW.c_str(),50)&&GetLastError()!=ERROR_SEM_TIMEOUT)return {};
+    } while(Clock::now()<deadline);
     ULONG serverPID=0;
     if(channel.handle==INVALID_HANDLE_VALUE||!GetNamedPipeServerProcessId(channel.handle,&serverPID)||!peerFor(serverPID)||!sendChannel(channel.handle,request))return {};
     auto raw=readChannel(channel.handle,active,maxResponse,false,125);

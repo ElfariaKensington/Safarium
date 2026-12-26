@@ -1,8 +1,9 @@
 #include "swift_bridge.hpp"
-#include "json_lite.hpp"
+#include "store_json.hpp"
 #include "distraction_scripts.hpp"
 #include "reader_mode.hpp"
 #include "safarium_app.hpp"
+#include "scroll_units.hpp"
 #include "browser_backdrop.hpp"
 #include "SXPrivacyEngine.h"
 #include "browser_ui_fonts.hpp"
@@ -657,16 +658,17 @@ Image SafariumApp::currentAppIcon() {
     return images_["appIcon"];
 }
 
-SafariumApp::SafariumApp(bool privateMode, std::shared_ptr<BrowserProfile> profile)
+SafariumApp::SafariumApp(bool privateMode, std::shared_ptr<BrowserProfile> profile, const std::string& profileId)
     : profile_(profile ? std::move(profile) : std::make_shared<BrowserProfile>()),
-      settingsStore_(profile_->settings), privacyEngine_(profile_->privacy), historyStore_(profile_->history),
-      bookmarksStore_(profile_->bookmarks), distractionStore_(profile_->distractionControl),
-      extensionStore_(profile_->extensions), tabGroupStore_(profile_->tabGroups),
+      settingsStore_(profile_->settings), privacyEngine_(profile_->privacy),
+      bookmarksStore_(profile_->bookmarks), extensionStore_(profile_->extensions),
       downloadsStore_(profile_->downloads), privateMode_(privateMode) {
+    if (!privateMode_ && profile_->profiles.isEnabled() && profile_->profiles.find(profileId))
+        activeProfileId_ = profileId;
     static std::atomic<uint64_t> nextWindowIdentity{1};
     windowIdentity_ = nextWindowIdentity.fetch_add(1, std::memory_order_relaxed);
     for (auto* alert : {&extensionManagementAlert_, &settingsUI_.helpAlert, &clearHistoryHelpAlert_,
-                        &jsAlert_, &aiGateAlert_, &privatePreferenceAlert_, &httpWarningAlert_, &formResubmitAlert_}) {
+                        &jsAlert_, &aiGateAlert_, &privatePreferenceAlert_, &httpWarningAlert_, &formResubmitAlert_, &appLinkAlert_}) {
         alert->icon = [this] { return currentAppIcon(); };
 #ifdef __APPLE__
         alert->nativeWindow = [this]() -> std::optional<intptr_t> {
@@ -773,7 +775,6 @@ SafariumApp::SafariumApp(bool privateMode, std::shared_ptr<BrowserProfile> profi
             }
         });
 #endif
-    configureWebsiteData(websiteData_);
     configureNotifications();
     profilesSettingsPane_.onProfilesChanged = [this] {
         syncProfileToolbarBadge();
@@ -794,14 +795,8 @@ SafariumApp::SafariumApp(bool privateMode, std::shared_ptr<BrowserProfile> profi
     profilesSettingsPane_.onOpenProfileWindow = [this](const std::string& pid) {
         openProfileWindow(pid);
     };
-    profilesSettingsPane_.onDeleteProfileData = [this](const std::string& pid) {
-        profile_->profileRuntimes.erase(pid);
-        WebEngine::shared().clearProfileData(pid);
-        for (auto* w : profile_->browserWindows) {
-            if (w && w->activeProfileId_ == pid) {
-                w->setActiveProfile(profile_->profiles.defaultProfileId());
-            }
-        }
+    profilesSettingsPane_.onDeleteProfile = [this](const std::string& pid) {
+        return deleteProfile(pid);
     };
     profilesSettingsPane_.onLayoutChanged = [this] {
         syncSettingsWindowHeight();
@@ -817,17 +812,17 @@ SafariumApp::SafariumApp(bool privateMode, std::shared_ptr<BrowserProfile> profi
             bar_.profileItems.push_back(std::move(hdr));
         }
         auto& groupStore = activeTabGroupStore();
-        const int activeGroupIdx = groupStore.activeIndex();
+        const int activeGroupIdx = activeTabGroupIndex();
         const auto& groups = groupStore.groups();
         for (int gi = 0; gi < int(groups.size()); ++gi) {
-            const int tabCount = (gi == activeGroupIdx) ? int(bar_.tabs.size()) : int(groups[gi].tabs.size());
+            const int tabCount = (gi == activeGroupIdx) ? int(bar_.tabs.size()) : int(tabGroupAt(gi).tabs.size());
             std::string label = (gi == 0)
                 ? (std::to_string(tabCount) + (tabCount == 1 ? " Tab" : " Tabs"))
                 : groups[gi].name;
             ContextMenu::Item row{std::move(label)};
             row.checked = (gi == activeGroupIdx);
             row.action = [this, gi] {
-                if (gi != activeTabGroupStore().activeIndex()) switchTabGroup(gi);
+                if (gi != activeTabGroupIndex()) switchTabGroup(gi);
             };
             bar_.profileItems.push_back(std::move(row));
         }
@@ -844,7 +839,7 @@ SafariumApp::SafariumApp(bool privateMode, std::shared_ptr<BrowserProfile> profi
             fromTabs.action = [this] {
                 saveSession();
                 auto& gs = activeTabGroupStore();
-                const auto curGroupTabs = gs.groups()[gs.activeIndex()].tabs;
+                const auto curGroupTabs = tabGroupAt(activeTabGroupIndex()).tabs;
                 const int idx = gs.createGroup("Untitled", curGroupTabs);
                 if (idx >= 0) switchTabGroup(idx);
             };
@@ -961,7 +956,10 @@ SafariumApp::SafariumApp(bool privateMode, std::shared_ptr<BrowserProfile> profi
     clearHistorySheet_.margin = 12.f;
     clearHistorySheet_.dismissOnEscape = true;
     clearHistorySheet_.dismissOnOutsideClick = false;
-    clearHistorySheet_.onDismiss = [this]() { clearHistorySheetOpen_ = false; };
+    clearHistorySheet_.onDismiss = [this]() {
+        clearHistorySheetOpen_ = false;
+        clearHistoryProfileId_.clear();
+    };
     historyActions_.cancel.config.onClick = [this] { setClearHistorySheetOpen(false); };
     historyActions_.primary.config.onClick = [this] { confirmClearHistory(); };
     historyActions_.auxiliary.config.onClick = [this] {
@@ -1059,6 +1057,7 @@ void SafariumApp::closeWebTabs(bool stopNotifications) {
     privatePreferenceAlert_.dismiss();
     httpWarningAlert_.dismiss();
     formResubmitAlert_.dismiss();
+    appLinkAlert_.dismiss();
     if (primaryWindow_ && stopNotifications) profile_->notifications.stop();
     if (nativeFileDialogPending_) cancelFileDialog();
     pendingJsDialogs_.clear();
@@ -1097,12 +1096,12 @@ void SafariumApp::openDefaultPage(const std::string& choice, const std::string& 
 
 void SafariumApp::openInitialTabs(bool restore, std::string sourcePage) {
     primaryWindow_ = restore;
-    auto& groupStore = activeTabGroupStore();
-    int active = std::clamp(groupStore.activeIndex(), 0, std::max(0, int(groupStore.groups().size()) - 1));
     if (restore && !privateMode_ && settingsStore_.data().restoreSessionOnLaunch) {
+        loadSecondaryWindowsSession();
+        auto& groupStore = activeTabGroupStore();
+        const int active = std::clamp(groupStore.activeIndex(), 0, std::max(0, int(groupStore.groups().size()) - 1));
         if (!groupStore.groups().empty() && !groupStore.groups()[active].tabs.empty()) loadTabGroup(active);
         else openDefaultPage(settingsStore_.data().newWindowsOpenWith, sourcePage);
-        loadSecondaryWindowsSession();
     } else if (!privateMode_) {
         openDefaultPage(settingsStore_.data().newWindowsOpenWith, sourcePage);
         if (!restore && profile_ && !profile_->terminating) {
@@ -1116,39 +1115,67 @@ void SafariumApp::openInitialTabs(bool restore, std::string sourcePage) {
     }
 }
 
+static Json encodeWindowTabs(const TabGroupRecord& group) {
+    Json result = Json::object();
+    result["selected"] = group.selectedIdx;
+    Json tabs = Json::array();
+    for (const auto& tab : group.tabs) {
+        Json item = Json::object();
+        item["title"] = tab.title;
+        item["url"] = tab.url;
+        item["pinned"] = tab.pinned;
+        Json back = Json::array(), forward = Json::array();
+        for (const auto& url : tab.backUrls) back.push(Json(url));
+        for (const auto& url : tab.forwardUrls) forward.push(Json(url));
+        item["backUrls"] = std::move(back);
+        item["forwardUrls"] = std::move(forward);
+        tabs.push(std::move(item));
+    }
+    result["tabs"] = std::move(tabs);
+    return result;
+}
+
+static TabGroupRecord decodeWindowTabs(const Json& value) {
+    TabGroupRecord group;
+    for (const auto& t : value.get("tabs").aval) {
+        if (!t.isObject()) continue;
+        TabGroupTab tab;
+        tab.title = t.get("title").asString();
+        tab.url = t.get("url").asString();
+        tab.pinned = t.get("pinned").asBool(false);
+        for (const auto& u : t.get("backUrls").aval) tab.backUrls.push_back(u.asString());
+        for (const auto& u : t.get("forwardUrls").aval) tab.forwardUrls.push_back(u.asString());
+        group.tabs.push_back(std::move(tab));
+    }
+    if (!group.tabs.empty())
+        group.selectedIdx = std::clamp(value.get("selected").asInt(0), 0, int(group.tabs.size()) - 1);
+    return group;
+}
+
 void SafariumApp::saveSecondaryWindowsSession() {
     if (privateMode_ || !profile_ || auxiliaryWindow_ != AuxiliaryWindow::None ||
         !pendingRestoredWindows_.empty()) return;
     Json root = Json::array();
+    // The primary window's tabs live in its own profile's group store.
+    // Older readers skip records without tabs.
+    if (activeProfileId_ != ProfileStore::kPersonalId) {
+        Json primary = Json::object();
+        primary["primaryProfileId"] = activeProfileId_;
+        root.aval.push_back(std::move(primary));
+    }
     for (auto* w : profile_->browserWindows) {
         if (!w || w == this || w->privateMode_ || w->auxiliaryWindow_ != AuxiliaryWindow::None) continue;
-        w->syncWebTabsSize();
-        w->syncHistoriesSize();
-        Json winObj = Json::object();
-        Json tabsArr = Json::array();
-        int selected = 0;
-        for (int i = 0; i < (int)w->bar_.tabs.size(); ++i) {
-            const auto& tab = w->bar_.tabs[i];
-            if (tab.address.starts_with("devtools:") || tab.address.starts_with("data:")) continue;
-            if (i == w->bar_.selected) selected = (int)tabsArr.aval.size();
-            auto [backUrls, forwardUrls] = w->persistedTabHistory(i);
-            Json t = Json::object();
-            t["title"] = Json(tab.title);
-            t["url"] = Json(tab.address);
-            t["pinned"] = Json(tab.pinned);
-            Json bk = Json::array(), fw = Json::array();
-            for (const auto& u : backUrls) bk.aval.push_back(Json(u));
-            for (const auto& u : forwardUrls) fw.aval.push_back(Json(u));
-            t["backUrls"] = std::move(bk);
-            t["forwardUrls"] = std::move(fw);
-            tabsArr.aval.push_back(std::move(t));
+        const auto current = w->captureWindowTabs(false);
+        if (current.tabs.empty()) continue;
+        Json winObj = encodeWindowTabs(current);
+        winObj["profileId"] = w->activeProfileId_;
+        if (w->activeTabGroupIndex() != 0) {
+            winObj["groupId"] = w->selectedGroupId_;
+            winObj["ungrouped"] = encodeWindowTabs(w->windowDefault_);
         }
-        if (tabsArr.aval.empty()) continue;
-        winObj["selected"] = Json(selected);
-        winObj["tabs"] = std::move(tabsArr);
         root.aval.push_back(std::move(winObj));
     }
-    Json::saveFile(BrowserSettingsStore::appSupportDir() + "/session-windows-cpp.json", root, 0);
+    saveStoreJson(BrowserSettingsStore::appSupportDir() + "/session-windows-cpp.json", root, 0);
 }
 
 void SafariumApp::loadSecondaryWindowsSession() {
@@ -1157,24 +1184,24 @@ void SafariumApp::loadSecondaryWindowsSession() {
     if (!Json::loadFile(BrowserSettingsStore::appSupportDir() + "/session-windows-cpp.json", root) || !root.isArray()) return;
     for (const auto& winObj : root.aval) {
         if (!winObj.isObject()) continue;
-        const auto& tabsJson = winObj.get("tabs");
-        if (!tabsJson.isArray() || tabsJson.aval.empty()) continue;
+        const auto primary = winObj.get("primaryProfileId").asString();
+        if (!primary.empty() && profile_->profiles.isEnabled() && profile_->profiles.find(primary)) {
+            // No outgoing session exists yet. Switching via setActiveProfile
+            // here would save the blank startup tab over Personal.
+            activeProfileId_ = primary;
+            syncProfileToolbarBadge();
+            syncRecentlyClosedFromProfile();
+            refreshExtensionButtons();
+            syncStoresToUi();
+            continue;
+        }
         RestoredWindowSession session;
-        session.selected = winObj.get("selected").asInt(0);
-        for (const auto& t : tabsJson.aval) {
-            if (!t.isObject()) continue;
-            TabGroupTab tab;
-            tab.title = t.get("title").asString();
-            tab.url = t.get("url").asString();
-            tab.pinned = t.get("pinned").asBool(false);
-            for (const auto& u : t.get("backUrls").aval) tab.backUrls.push_back(u.asString());
-            for (const auto& u : t.get("forwardUrls").aval) tab.forwardUrls.push_back(u.asString());
-            session.tabs.push_back(std::move(tab));
-        }
-        if (!session.tabs.empty()) {
-            session.selected = std::clamp(session.selected, 0, int(session.tabs.size()) - 1);
-            pendingRestoredWindows_.push_back(std::move(session));
-        }
+        session.current = decodeWindowTabs(winObj);
+        if (session.current.tabs.empty()) continue;
+        session.profileId = winObj.get("profileId").asString(ProfileStore::kPersonalId);
+        session.current.id = winObj.get("groupId").asString();
+        session.ungrouped = decodeWindowTabs(winObj.get("ungrouped"));
+        pendingRestoredWindows_.push_back(std::move(session));
     }
 }
 
@@ -1182,12 +1209,16 @@ void SafariumApp::restorePendingSecondaryWindows() {
     if (pendingRestoredWindows_.empty() || !profile_ || !profile_->nativeLifecycle) return;
     std::vector<RestoredWindowSession> remaining;
     for (auto& session : pendingRestoredWindows_) {
-        if (session.tabs.empty()) continue;
-        auto child = std::make_shared<SafariumApp>(false, profile_);
+        // Do not reopen pages from a deleted profile in Personal.
+        if (session.profileId != ProfileStore::kPersonalId &&
+            (!profile_->profiles.isEnabled() || !profile_->profiles.find(session.profileId))) continue;
+        auto child = std::make_shared<SafariumApp>(false, profile_, session.profileId);
+        child->selectedGroupId_ = session.current.id;
+        child->windowDefault_ = session.ungrouped;
         child->bar_.tabs.clear();
         child->webTabs_.clear();
         child->histories_.clear();
-        for (const auto& t : session.tabs) {
+        for (const auto& t : session.current.tabs) {
             BrowserTab bt;
             bt.title = t.title;
             bt.address = t.url;
@@ -1203,7 +1234,7 @@ void SafariumApp::restorePendingSecondaryWindows() {
             for (const auto& u : t.forwardUrls) h.stack.push_back(u);
             child->histories_.push_back(std::move(h));
         }
-        child->bar_.selected = std::clamp(session.selected, 0, int(child->bar_.tabs.size()) - 1);
+        child->bar_.selected = session.current.selectedIdx;
         if (!openApplicationWindow(child)) {
             remaining.push_back(std::move(session));
             continue;
@@ -1219,8 +1250,45 @@ void SafariumApp::restorePendingSecondaryWindows() {
     if (pendingRestoredWindows_.empty()) saveSecondaryWindowsSession();
 }
 
+TabGroupRecord SafariumApp::captureWindowTabs(bool saveThumbnails) {
+    syncWebTabsSize();
+    syncHistoriesSize();
+    TabGroupRecord group;
+    for (int i = 0; i < (int)bar_.tabs.size(); ++i) {
+        const auto& tab = bar_.tabs[i];
+        if (tab.address.starts_with("devtools:") || tab.address.starts_with("data:")) continue;
+        if (saveThumbnails && !tab.address.empty() && !tab.address.starts_with("safarium://") && i < int(webTabs_.size())) {
+            if (webTabs_[i].tab) webTabs_[i].tab->consumeFrame(webTabs_[i].frame);
+            updateAndPersistThumbnail(i, true);
+        }
+        if (i == bar_.selected) group.selectedIdx = int(group.tabs.size());
+        auto [backUrls, forwardUrls] = persistedTabHistory(i);
+        group.tabs.push_back({tab.title, tab.address, tab.pinned, std::move(backUrls), std::move(forwardUrls)});
+    }
+    return group;
+}
+
+void SafariumApp::saveCurrentTabGroup() {
+    auto current = captureWindowTabs(true);
+    const int index = activeTabGroupIndex();
+    if (!primaryWindow_ && profile_->nativeLifecycle && index == 0) {
+        windowDefault_ = std::move(current);
+        return;
+    }
+    auto& store = activeTabGroupStore();
+    if (primaryWindow_) {
+        // A secondary window may have become primary after a close or detach.
+        if (index && !windowDefault_.tabs.empty())
+            store.updateGroupTabs(0, windowDefault_.tabs, windowDefault_.selectedIdx);
+        windowDefault_ = {};
+        if (store.activeIndex() != index) store.setActiveIndex(index);
+    }
+    store.updateGroupTabs(index, current.tabs, current.selectedIdx);
+}
+
 void SafariumApp::saveSession() {
     if (privateMode_ || (profile_ && profile_->terminating)) return;
+    saveCurrentTabGroup();
     if (!primaryWindow_) {
         if (profile_) {
             for (auto* w : profile_->browserWindows) {
@@ -1229,23 +1297,6 @@ void SafariumApp::saveSession() {
         }
         return;
     }
-    syncWebTabsSize();
-    syncHistoriesSize();
-    std::vector<TabGroupTab> tabs;
-    int selected = 0;
-    for (int i = 0; i < (int)bar_.tabs.size(); ++i) {
-        const auto& tab = bar_.tabs[i];
-        if (tab.address.starts_with("devtools:") || tab.address.starts_with("data:")) continue;
-        if (!tab.address.empty() && !tab.address.starts_with("safarium://") && i < int(webTabs_.size())) {
-            if (webTabs_[i].tab) webTabs_[i].tab->consumeFrame(webTabs_[i].frame);
-            updateAndPersistThumbnail(i, true);
-        }
-        if (i == bar_.selected) selected = (int)tabs.size();
-        auto [backUrls, forwardUrls] = persistedTabHistory(i);
-        tabs.push_back({tab.title, tab.address, tab.pinned, std::move(backUrls), std::move(forwardUrls)});
-    }
-    auto& groupStore = activeTabGroupStore();
-    groupStore.updateGroupTabs(groupStore.activeIndex(), tabs, selected);
     saveSecondaryWindowsSession();
 }
 
@@ -1622,7 +1673,7 @@ void SafariumApp::setupToolbar() {
             !webTabs_[idx].readerAvailable && webTabs_[idx].readerCheckRequest == 0) {
             refreshReaderAvailability(idx, false);
         }
-        const size_t hiddenCount = web ? distractionStore_.hiddenCountForHost(extractDomain(bar_.tabs[idx].address)) : 0;
+        const size_t hiddenCount = web ? activeDistractionStore().hiddenCountForHost(extractDomain(bar_.tabs[idx].address)) : 0;
         const bool canDescribe = !privateMode_ && WebEngine::shared().isAvailable();
         const bool canNotify = !privateMode_ && WebEngine::shared().isAvailable() && web && isNotifyPageURL(bar_.tabs[idx].address);
         const bool pipActive = isPictureInPictureActive();
@@ -1849,14 +1900,14 @@ void SafariumApp::setupToolbar() {
             if (id == 13 || !slot.pickerHost.empty()) {
                 finishDistractionControl(id == 1);
             } else if (id == 12) {
-                slot.tab->executeJavaScript(distraction::showHiddenItemsScript(selectorJson(distractionStore_, host)));
-                if (!privateMode_) distractionStore_.clearHost(host);
+                slot.tab->executeJavaScript(distraction::showHiddenItemsScript(selectorJson(activeDistractionStore(), host)));
+                if (!privateMode_) activeDistractionStore().clearHost(host);
                 syncDistractionControls();
             } else if (!host.empty()) {
                 dismissPopovers();
                 slot.pickerHost = host;
                 slot.pendingSelectors.clear();
-                slot.tab->executeJavaScript(distraction::enterPickerScript(selectorJson(distractionStore_, host)));
+                slot.tab->executeJavaScript(distraction::enterPickerScript(selectorJson(activeDistractionStore(), host)));
                 slot.tab->setFocus(true);
                 syncDistractionControls();
             }
@@ -2002,12 +2053,12 @@ void SafariumApp::setupToolbar() {
         if (!privateMode_) {
             ContextMenu::Item groups{"Move to Tab Group"};
             ContextMenu::Item create{"New Tab Group with This Tab"};
-            create.action = [this, index] { moveTabToGroup(index, tabGroupStore_.createGroup("")); };
+            create.action = [this, index] { moveTabToGroup(index, activeTabGroupStore().createGroup("")); };
             groups.children.push_back(std::move(create));
-            const auto& all = tabGroupStore_.groups();
+            const auto& all = activeTabGroupStore().groups();
             for (int i = 0; i < (int)all.size(); ++i) {
                 ContextMenu::Item group{all[i].name};
-                group.checked = i == tabGroupStore_.activeIndex();
+                group.checked = i == activeTabGroupIndex();
                 group.enabled = !group.checked;
                 group.action = [this, index, i] { moveTabToGroup(index, i); };
                 groups.children.push_back(std::move(group));
@@ -2025,6 +2076,11 @@ void SafariumApp::setupToolbar() {
     // 6. Address Bar Focus Panel (Safarium Favorites / Recently Viewed / Reading List inside BrowserToolbar's native panel!)
     bar_.addressPanelHeight = 460.0f;
     bar_.onAddressEdited = [this](const std::string& text) { updateAddressSuggestions(text); };
+    // Intercept before the editor replaces the current tab's saved address.
+    bar_.onAppLink = [this](const std::string& text) {
+        if (text.find(':') == text.npos) return false;
+        return promptForAppLink(resolveShellInput(settingsStore_.data().effectiveSearchEngine(privateMode_), text));
+    };
     bar_.addressKey = [this](const InputEvent& ev) { return handleAddressKey(ev); };
     bar_.drawAddressContent = [this](const ElementContext& ctx, DrawList& out, Rect b) {
         drawAddressPanelContent(ctx, out, b);
@@ -2198,6 +2254,7 @@ void SafariumApp::setupToolbar() {
             break;
         }
         case A::Select:
+            if (appLinkSlotId_ && findTabIndexBySlotId(appLinkSlotId_) != bar_.selected) appLinkAlert_.dismiss();
             resetGestures();
             if (fullscreenHost_) {
                 uint64_t selSid = (bar_.selected >= 0 && bar_.selected < int(webTabs_.size())) ? webTabs_[bar_.selected].slotId : 0;
@@ -2537,7 +2594,7 @@ void SafariumApp::applyRestoredDestination(int index, const std::string& targetA
     } else {
         auto domain = extractDomain(targetAddr);
         std::string foundTitle;
-        for (const auto& entry : historyStore_.entries()) {
+        for (const auto& entry : activeHistoryStore().entries()) {
             if (entry.url == targetAddr && !entry.title.empty()) { foundTitle = entry.title; break; }
         }
         tab.title = !foundTitle.empty() ? foundTitle : (slot.url == targetAddr && !slot.pageTitle.empty() ? slot.pageTitle : domain);
@@ -2819,7 +2876,7 @@ void SafariumApp::prepareHistoryMenu(bool forward, bool alternate, std::vector<C
             text = alternate ? "safarium://history" : "History";
         } else {
             std::string foundTitle;
-            for (const auto& entry : historyStore_.entries()) {
+            for (const auto& entry : activeHistoryStore().entries()) {
                 if (entry.url == decoded && !entry.title.empty()) { foundTitle = entry.title; break; }
             }
             text = label(foundTitle, decoded);
@@ -3029,6 +3086,7 @@ void SafariumApp::beginReloadHold(WebTabSlot& slot, const Image* preview) {
         setMacNavigationCover(slot.tab->nativeChildViewHandle(), slot.reloadHoldFrame.nativeSurface());
 #endif
     slot.reloadHold = true;
+    slot.releaseReloadOnScroll = false;
     slot.nativeRevealUntil = 0.f;
     slot.reloadHoldCommitted = preview != nullptr;
     slot.reloadHoldStartedAt = time_;
@@ -3058,11 +3116,65 @@ void SafariumApp::clearReloadHold(WebTabSlot& slot) {
     slot.nativeRevealUntil = 0.f;
     slot.reloadHold = false;
     slot.reloadHoldCommitted = false;
+    slot.releaseReloadOnScroll = false;
     slot.reloadHoldFrame = {};
     slot.reloadHoldStartedAt = 0.f;
     slot.reloadHoldNextCapture = 0.f;
     slot.reloadHoldStartNavRev = 0;
     slot.reloadHoldCommitPaintRev = 0;
+}
+
+void SafariumApp::releaseNavigationCoverForInput(WebTabSlot& slot) {
+#ifdef __APPLE__
+    if (!slot.reloadHoldFrame || slot.historyHold || slot.shellCover != WebTabSlot::ShellCover::none ||
+        !slot.tab || !slot.tab->hasNativeChildView()) return;
+    if (slot.reloadHoldCommitted) {
+        clearReloadHold(slot);
+    } else {
+        // Keep the pending hold until commit. This prevents load callbacks
+        // from putting the cover back over the moving native page.
+        setMacNavigationCover(slot.tab->nativeChildViewHandle(), {});
+        slot.reloadHoldFrame = {};
+        slot.releaseReloadOnScroll = false;
+    }
+#endif
+}
+
+bool SafariumApp::promptForAppLink(const std::string& url, uint64_t source) {
+    const auto scheme = appLinkScheme(url);
+    if (scheme.empty()) return false;
+    auto target = profile_->appLinkResolver(scheme, url);
+    if (!target) return false;
+    // Consume background and repeated handoffs without queuing a prompt
+    // for a different tab or letting Chromium store the callback as a page.
+    if (source && findTabIndexBySlotId(source) != bar_.selected) return true;
+    if (bar_.selected < 0 || bar_.selected >= int(bar_.tabs.size()) || privateLocked_ || !bar_.active() ||
+        (profile_->nativeLifecycle && profile_->activeKeyWindow != this) || tabOverviewOpen_ ||
+        settingsSheetOpen_ || privacySheetOpen_ || clearHistorySheetOpen_ || isFileDialogOpen() ||
+        isPermissionDialogOpen() || jsAlert_.isOpen() || appLinkAlert_.isOpen() ||
+        httpWarningAlert_.isOpen() || formResubmitAlert_.isOpen()) return true;
+    if (!source) syncWebTabsSize();
+    auto& slot = webTabs_[bar_.selected];
+    if (source) clearReloadHold(slot);
+    const auto sid = slot.slotId;
+    AlertOptions options;
+    options.headline = "Open " + target->name + "?";
+    options.informativeText = "This will send the “" + scheme + "” link to " + target->name + ".";
+    options.actions = {{1, "Open", AlertActionRole::Default}, {2, "Cancel", AlertActionRole::Cancel}};
+    appLinkSlotId_ = sid;
+    appLinkAlert_.present(std::move(options), [this, sid, open = std::move(target->open)](AlertResult result) {
+        appLinkSlotId_ = 0;
+        if (result.kind != AlertResultKind::Action || result.actionID != 1 || privateLocked_ ||
+            bar_.selected < 0 || findTabIndexBySlotId(sid) != bar_.selected) return;
+        if (!open()) {
+            AlertOptions error;
+            error.headline = "The application couldn’t open the link.";
+            error.actions = {{1, "OK", AlertActionRole::Default}};
+            appLinkAlert_.present(std::move(error), [](AlertResult) {});
+        }
+    });
+    wakeDisplay();
+    return true;
 }
 
 void SafariumApp::confirmFormResubmission(std::function<void()> onSend) {
@@ -3261,6 +3373,12 @@ void SafariumApp::performMacLookUpAtPoint(float winX, float winY) {
 }
 #endif
 
+bool SafariumApp::reloadWebTab(WebTabSlot& slot, bool ignoreCache) {
+    beginReloadHold(slot);
+    slot.releaseReloadOnScroll = slot.reloadHold && slot.tab->hasNativeChildView();
+    return slot.tab->reload(ignoreCache);
+}
+
 void SafariumApp::reloadTabs(bool ignoreCache) {
     syncWebTabsSize();
     auto reload = [&](int i, bool confirmedPost = false) {
@@ -3276,8 +3394,7 @@ void SafariumApp::reloadTabs(bool ignoreCache) {
                 if (!s.tab) return;
                 if (idx == bar_.selected) bar_.beginImmediateReloadFeedback(s.slotId);
                 s.navigationPrivacy = {};
-                beginReloadHold(s);
-                s.tab->reload(ignoreCache);
+                reloadWebTab(s, ignoreCache);
             });
             return;
         }
@@ -3288,8 +3405,7 @@ void SafariumApp::reloadTabs(bool ignoreCache) {
             slot.failure.beginRetry();
             slot.tab->navigate(target.empty() ? url : target);
         } else if (slot.tab) {
-            beginReloadHold(slot);
-            slot.tab->reload(ignoreCache);
+            reloadWebTab(slot, ignoreCache);
         }
         else ensureWebTabFor(i, url);
     };
@@ -4470,7 +4586,8 @@ void SafariumApp::triggerWebContextMenuAction(int actionId) {
         break;
     case 121: // Open Link in New Window
         if (!webContextParams_.linkUrl.empty()) {
-            auto child = std::make_shared<SafariumApp>(privateMode_, profile_);
+            if (promptForAppLink(webContextParams_.linkUrl)) break;
+            auto child = std::make_shared<SafariumApp>(privateMode_, profile_, activeProfileId_);
             if (openWindow(child, WindowKind::Independent)) child->navigateActiveTab(webContextParams_.linkUrl);
         }
         break;
@@ -4559,7 +4676,7 @@ void SafariumApp::triggerWebContextMenuAction(int actionId) {
         break;
     case 143: // Open Image in New Window
         if (!webContextParams_.sourceUrl.empty()) {
-            auto child = std::make_shared<SafariumApp>(privateMode_, profile_);
+            auto child = std::make_shared<SafariumApp>(privateMode_, profile_, activeProfileId_);
             if (openWindow(child, WindowKind::Independent)) child->navigateActiveTab(webContextParams_.sourceUrl);
         }
         break;
@@ -4778,7 +4895,7 @@ void SafariumApp::dismissJsDialog(uint64_t sid) {
 }
 
 void SafariumApp::showNextJsDialog() {
-    if (privateLocked_ || jsAlert_.isOpen() || isPermissionDialogOpen()) return;
+    if (privateLocked_ || jsAlert_.isOpen() || appLinkAlert_.isOpen() || isPermissionDialogOpen()) return;
     while (!pendingJsDialogs_.empty()) {
         auto [sid, request] = std::move(pendingJsDialogs_.front());
         pendingJsDialogs_.pop_front();
@@ -4826,7 +4943,7 @@ void SafariumApp::dismissPermission(uint64_t slot, uint64_t id) {
 }
 
 void SafariumApp::showNextPermission() {
-    if (privateLocked_ || isPermissionDialogOpen() || jsAlert_.isOpen() || !bar_.active() || isFileDialogOpen() ||
+    if (privateLocked_ || isPermissionDialogOpen() || jsAlert_.isOpen() || appLinkAlert_.isOpen() || !bar_.active() || isFileDialogOpen() ||
         settingsSheetOpen_ || privacySheetOpen_ || tabOverviewOpen_ || bar_.selected < 0 ||
         bar_.selected >= static_cast<int>(webTabs_.size())) return;
     std::erase_if(pendingPermissions_, [&](const auto& item) { return findTabIndexBySlotId(item.slot) < 0; });
@@ -5079,7 +5196,7 @@ void SafariumApp::finishProfileImport() {
         bookmarkFileError_ = "Could not save imported bookmarks. Try again.";
         return;
     }
-    if (importSelection_[1] && !historyStore_.mergeImported(importScan_->history)) {
+    if (importSelection_[1] && !activeHistoryStore().mergeImported(importScan_->history)) {
         savedPagesChanged();
         bookmarkFileError_ = "Could not save imported history. Try again.";
         return;
@@ -5205,7 +5322,9 @@ WebTabCallbacks SafariumApp::callbacksForTab(uint64_t sid) {
         pendingDevToolsActions_.emplace_back(sid, "closed");
         wakeDisplay();
     };
+    cbs.onAppLink = [this, sid](const std::string& url) { return promptForAppLink(url, sid); };
     cbs.onBeforeMainNavigation = [this, sid] {
+        if (appLinkSlotId_ == sid) appLinkAlert_.dismiss();
         const int i = findTabIndexBySlotId(sid);
         if (i < 0 || i != bar_.selected || webFullscreen_ || swipe_.visuals() ||
             activeTabIsStartPage() || activeTabIsHistoryPage()) return;
@@ -5396,7 +5515,7 @@ WebTabCallbacks SafariumApp::callbacksForTab(uint64_t sid) {
             return;
         }
         activeHistoryStore().recordVisit(tab.address, tab.title);
-        profile_->suggestionUsage.recordPassiveVisit(tab.address, tab.title, privateMode_);
+        activeSuggestionUsage().recordPassiveVisit(tab.address, tab.title, privateMode_);
         savedPagesChanged();
     };
     cbs.onTitleChange = [this, sid](const std::string& title) {
@@ -5407,8 +5526,8 @@ WebTabCallbacks SafariumApp::callbacksForTab(uint64_t sid) {
         if (tab.address.empty() || tab.address.starts_with("safarium://")) return;
         tab.title = title;
         if (idx == bar_.selected) syncWindowTitle();
-        if (tab.isWebPage()) profile_->suggestionUsage.updateStoredTitle(tab.address, title, privateMode_);
-        if (!privateMode_ && tab.isWebPage() && historyStore_.updateTitle(tab.address, title))
+        if (tab.isWebPage()) activeSuggestionUsage().updateStoredTitle(tab.address, title, privateMode_);
+        if (!privateMode_ && tab.isWebPage() && activeHistoryStore().updateTitle(tab.address, title))
             savedPagesChanged();
         wakeDisplay();
     };
@@ -5500,8 +5619,8 @@ WebTabCallbacks SafariumApp::callbacksForTab(uint64_t sid) {
                 bar_.tabs[idx].address.starts_with("safarium://")) return;
             if (webTabs_[idx].tab && idx < (int)bar_.tabs.size()) {
                 std::string host = extractDomain(bar_.tabs[idx].address);
-                if (distractionStore_.hiddenCountForHost(host)) {
-                    webTabs_[idx].tab->executeJavaScript(distraction::applyRulesScript(selectorJson(distractionStore_, host)));
+                if (activeDistractionStore().hiddenCountForHost(host)) {
+                    webTabs_[idx].tab->executeJavaScript(distraction::applyRulesScript(selectorJson(activeDistractionStore(), host)));
                 }
                 SiteSettings ss = settingsStore_.siteSettingsForHost(host);
                 refreshReaderAvailability(idx, true);
@@ -6098,7 +6217,7 @@ void SafariumApp::hydrateThumbnailFromCache(int index) {
     if (!isThumbnailableTabUrl(bar_.tabs[index].address)) return;
     auto& slot = webTabs_[index];
     if (slot.thumbnail || (slot.frame && isMeaningfulThumbnailFrame(slot.frame))) return;
-    if (auto cached = profile_->thumbnailCache.get(bar_.tabs[index].address)) {
+    if (auto cached = activeThumbnailCache().get(bar_.tabs[index].address)) {
         slot.thumbnail = std::move(cached);
     }
 }
@@ -6120,7 +6239,7 @@ void SafariumApp::updateAndPersistThumbnail(int index, bool forceDisk) {
         slot.thumbnailStale = false;
         return;
     }
-    if (auto stored = profile_->thumbnailCache.put(url, slot.frame, true)) {
+    if (auto stored = activeThumbnailCache().put(url, slot.frame, true)) {
         slot.thumbnail = std::move(stored);
         slot.persistedThumbnailUrl = url;
         slot.thumbnailPaintRev = rev;
@@ -6240,7 +6359,7 @@ void SafariumApp::restoreZoomForActiveTab() {
 void SafariumApp::moveTabsToWindow(const std::set<int>& indices, bool placeAtCursor) {
     if (indices.empty() || *indices.begin() < 0 || *indices.rbegin() >= int(bar_.tabs.size()) ||
         indices.size() >= bar_.tabs.size()) return;
-    auto child = std::make_shared<SafariumApp>(privateMode_, profile_);
+    auto child = std::make_shared<SafariumApp>(privateMode_, profile_, activeProfileId_);
     child->setDarkMode(darkMode_, true);
     // Match source window dimensions so the transferred CEF WebContents needs zero resize/re-layout.
     if (vpW_ >= Metrics::kWindowMinW && vpH_ >= Metrics::kWindowMinH) {
@@ -6623,6 +6742,7 @@ int SafariumApp::swipeBackCloseDestinationTab(int idx) const {
 }
 
 void SafariumApp::openLinkInTab(uint64_t opener, const std::string& url, bool activate) {
+    if (promptForAppLink(url, opener)) return;
     if (!activate) return openBackgroundLinks(opener, {&url, 1});
     int parent = findTabIndexBySlotId(opener);
     if (parent < 0 || url.empty()) return;
@@ -6790,7 +6910,7 @@ static std::string closedTabDisplayLabel(const ClosedTab& t) {
 void SafariumApp::syncRecentlyClosedFromProfile() {
     bar_.recentlyClosed.clear();
     if (privateMode_ || !profile_) return;
-    for (const auto& entry : profile_->recentlyClosedEntries) {
+    for (const auto& entry : activeClosedEntries()) {
         if (entry.tabs.empty()) continue;
         if (entry.kind == RecentlyClosedEntry::Kind::Tab) {
             bar_.recentlyClosed.push_back(entry.tabs.front());
@@ -6827,15 +6947,15 @@ void SafariumApp::broadcastRecentlyClosedChanged() {
 }
 
 void SafariumApp::clearRecentlyClosed() {
-    if (profile_) profile_->recentlyClosedEntries.clear();
+    if (profile_) activeClosedEntries().clear();
     broadcastRecentlyClosedChanged();
 }
 
 void SafariumApp::pushRecentlyClosedEntry(RecentlyClosedEntry entry) {
     if (privateMode_ || !profile_ || entry.tabs.empty()) return;
-    profile_->recentlyClosedEntries.insert(profile_->recentlyClosedEntries.begin(), std::move(entry));
-    if (profile_->recentlyClosedEntries.size() > 50)
-        profile_->recentlyClosedEntries.resize(50);
+    auto& entries = activeClosedEntries();
+    entries.insert(entries.begin(), std::move(entry));
+    if (entries.size() > 50) entries.resize(50);
     broadcastRecentlyClosedChanged();
 }
 
@@ -6992,7 +7112,7 @@ bool SafariumApp::reopenProfileClosedEntry(const std::shared_ptr<BrowserProfile>
                                            int entryIndex,
                                            int subTabIndex,
                                            SafariumApp* preferredTarget) {
-    if (!profile || entryIndex < 0 || entryIndex >= int(profile->recentlyClosedEntries.size())) return false;
+    if (!profile || entryIndex < 0) return false;
     if (preferredTarget && preferredTarget->privateMode_) return false;
 
     auto isBrowser = [](const SafariumApp* w) {
@@ -7007,6 +7127,9 @@ bool SafariumApp::reopenProfileClosedEntry(const std::shared_ptr<BrowserProfile>
         return nullptr;
     };
 
+    auto* owner = findOpenTarget();
+    auto& entries = owner ? owner->activeClosedEntries() : profile->recentlyClosedEntries;
+    if (entryIndex >= int(entries.size())) return false;
     auto syncAll = [&]() {
         // The caller can own the Start Page before it has a native window.
         if (preferredTarget && preferredTarget->profile_ == profile) {
@@ -7031,7 +7154,7 @@ bool SafariumApp::reopenProfileClosedEntry(const std::shared_ptr<BrowserProfile>
     };
 
     auto openWindow = [&](std::span<ClosedTab> tabs, int selected) {
-        auto child = std::make_shared<SafariumApp>(false, profile);
+        auto child = std::make_shared<SafariumApp>(false, profile, owner ? owner->activeProfileId_ : ProfileStore::kPersonalId);
         child->bar_.tabs.clear();
         child->histories_.clear();
         child->webTabs_.clear();
@@ -7060,12 +7183,12 @@ bool SafariumApp::reopenProfileClosedEntry(const std::shared_ptr<BrowserProfile>
     };
 
     if (subTabIndex >= 0) {
-        auto& entry = profile->recentlyClosedEntries[entryIndex];
+        auto& entry = entries[entryIndex];
         if (subTabIndex >= int(entry.tabs.size())) return false;
         ClosedTab picked = std::move(entry.tabs[subTabIndex]);
         entry.tabs.erase(entry.tabs.begin() + subTabIndex);
         if (entry.tabs.empty()) {
-            profile->recentlyClosedEntries.erase(profile->recentlyClosedEntries.begin() + entryIndex);
+            entries.erase(entries.begin() + entryIndex);
         } else {
             entry.selectedIdx = std::clamp(entry.selectedIdx, 0, int(entry.tabs.size()) - 1);
             if (entry.kind == RecentlyClosedEntry::Kind::Window && entry.tabs.size() == 1)
@@ -7075,8 +7198,8 @@ bool SafariumApp::reopenProfileClosedEntry(const std::shared_ptr<BrowserProfile>
         return openSingleTab(std::move(picked));
     }
 
-    RecentlyClosedEntry entry = std::move(profile->recentlyClosedEntries[entryIndex]);
-    profile->recentlyClosedEntries.erase(profile->recentlyClosedEntries.begin() + entryIndex);
+    RecentlyClosedEntry entry = std::move(entries[entryIndex]);
+    entries.erase(entries.begin() + entryIndex);
     syncAll();
     if (entry.tabs.empty()) return false;
 
@@ -7092,18 +7215,19 @@ bool SafariumApp::reopenProfileClosedEntry(const std::shared_ptr<BrowserProfile>
         }
         const int sel = std::clamp(entry.selectedIdx, 0, int(groupTabs.size()) - 1);
         const std::string name = entry.groupName.empty() ? "Untitled" : entry.groupName;
-        const int newIdx = profile->tabGroups.createGroup(name, groupTabs);
+        auto& groups = owner ? owner->activeTabGroupStore() : profile->tabGroups;
+        const int newIdx = groups.createGroup(name, groupTabs);
         if (newIdx < 0) return false;
-        profile->tabGroups.updateGroupTabs(newIdx, groupTabs, sel);
+        groups.updateGroupTabs(newIdx, groupTabs, sel);
         if (SafariumApp* target = findOpenTarget()) {
             target->switchTabGroup(newIdx);
             if (profile->nativeLifecycle) target->activateWindow();
             return true;
         }
         if (!profile->nativeLifecycle) return true;
-        auto child = std::make_shared<SafariumApp>(false, profile);
-        child->loadTabGroup(newIdx);
+        auto child = std::make_shared<SafariumApp>(false, profile, owner ? owner->activeProfileId_ : ProfileStore::kPersonalId);
         child->primaryWindow_ = true; // No open browser was available for this group.
+        child->loadTabGroup(newIdx);
         child->syncRecentlyClosedFromProfile();
         return openApplicationWindow(child);
     }
@@ -7159,20 +7283,26 @@ int SafariumApp::duplicateTab(int idx) {
 }
 
 bool SafariumApp::moveTabToGroup(int tabIdx, int targetGroupIdx) {
-    const auto& groups = tabGroupStore_.groups();
-    int curGrp = tabGroupStore_.activeIndex();
+    const auto& groups = activeTabGroupStore().groups();
+    int curGrp = activeTabGroupIndex();
     if (privateMode_ || tabIdx < 0 || tabIdx >= (int)bar_.tabs.size()) return false;
     if (targetGroupIdx < 0 || targetGroupIdx >= (int)groups.size() || targetGroupIdx == curGrp) return false;
 
     const auto& moving = bar_.tabs[tabIdx];
     auto [backUrls, forwardUrls] = persistedTabHistory(tabIdx);
-    auto targetTabs = groups[targetGroupIdx].tabs;
-    int selected = groups[targetGroupIdx].selectedIdx;
+    const auto& target = tabGroupAt(targetGroupIdx);
+    auto targetTabs = target.tabs;
+    int selected = target.selectedIdx;
     auto at = moving.pinned ? std::find_if(targetTabs.begin(), targetTabs.end(),
         [](const auto& t) { return !t.pinned; }) : targetTabs.end();
     if (!targetTabs.empty() && at - targetTabs.begin() <= selected) ++selected;
     targetTabs.insert(at, TabGroupTab{moving.title, moving.address, moving.pinned, std::move(backUrls), std::move(forwardUrls)});
-    tabGroupStore_.updateGroupTabs(targetGroupIdx, targetTabs, selected);
+    if (targetGroupIdx == 0 && !primaryWindow_ && profile_->nativeLifecycle) {
+        windowDefault_.tabs = std::move(targetTabs);
+        windowDefault_.selectedIdx = selected;
+    } else {
+        activeTabGroupStore().updateGroupTabs(targetGroupIdx, targetTabs, selected);
+    }
 
     if (bar_.tabs.size() == 1) bar_.tabs.push_back({"Start Page", {}});
     removeTab(tabIdx, false);
@@ -7397,7 +7527,7 @@ void SafariumApp::finishDistractionControlForTab(int index, bool commit) {
     auto& slot = webTabs_[index];
     if (slot.pickerHost.empty()) return;
     if (commit && !privateMode_ && slot.pickerHost == extractDomain(slot.url)) {
-        for (const auto& selector : slot.pendingSelectors) distractionStore_.addSelector(slot.pickerHost, selector);
+        for (const auto& selector : slot.pendingSelectors) activeDistractionStore().addSelector(slot.pickerHost, selector);
     }
     slot.pickerHost.clear();
     slot.pendingSelectors.clear();
@@ -7416,7 +7546,7 @@ void SafariumApp::syncDistractionControls() {
     const auto& tab = bar_.tabs[bar_.selected];
     const bool picking = slot.tab && !slot.pickerHost.empty() && tab.isWebPage();
     bar_.setDistractionControlMode(picking,slot.pendingSelectors.size());
-    bar_.setHiddenDistractingItemsCount(tab.isWebPage() ? distractionStore_.hiddenCountForHost(extractDomain(tab.address)) : 0);
+    bar_.setHiddenDistractingItemsCount(tab.isWebPage() ? activeDistractionStore().hiddenCountForHost(extractDomain(tab.address)) : 0);
     syncTranslateControls();
 }
 
@@ -7651,33 +7781,44 @@ void SafariumApp::savedPagesChanged() {
     syncStoresToUi();
 }
 
+BrowserProfile::ProfileRuntime* SafariumApp::activeRuntime() const {
+    if (privateMode_ || !profile_->profiles.isEnabled()) return nullptr;
+    return profile_->secondaryProfileRuntime(activeProfileId_);
+}
+
+TabThumbnailCache& SafariumApp::activeThumbnailCache() const {
+    if (auto* rt = activeRuntime()) return rt->thumbnailCache;
+    return profile_->thumbnailCache;
+}
+
 HistoryStore& SafariumApp::activeHistoryStore() {
-    if (!privateMode_ && profile_->profiles.isEnabled()) {
-        if (auto* rt = profile_->secondaryProfileRuntime(activeProfileId_)) return rt->history;
-    }
-    return historyStore_;
+    if (auto* rt = activeRuntime()) return rt->history;
+    return profile_->history;
 }
 
 const HistoryStore& SafariumApp::activeHistoryStore() const {
-    if (!privateMode_ && profile_->profiles.isEnabled()) {
-        auto it = profile_->profileRuntimes.find(activeProfileId_);
-        if (it != profile_->profileRuntimes.end() && it->second) return it->second->history;
-    }
-    return historyStore_;
+    if (auto* rt = activeRuntime()) return rt->history;
+    return profile_->history;
 }
 
-TabGroupStore& SafariumApp::activeTabGroupStore() {
-    if (!privateMode_ && profile_->profiles.isEnabled()) {
-        if (auto* rt = profile_->secondaryProfileRuntime(activeProfileId_)) return rt->tabGroups;
-    }
+TabGroupStore& SafariumApp::activeTabGroupStore() const {
+    if (auto* rt = activeRuntime()) return rt->tabGroups;
     return profile_->tabGroups;
 }
 
 DistractionControlStore& SafariumApp::activeDistractionStore() {
-    if (!privateMode_ && profile_->profiles.isEnabled()) {
-        if (auto* rt = profile_->secondaryProfileRuntime(activeProfileId_)) return rt->distractionControl;
-    }
-    return distractionStore_;
+    if (auto* rt = activeRuntime()) return rt->distractionControl;
+    return profile_->distractionControl;
+}
+
+SuggestionUsageStore& SafariumApp::activeSuggestionUsage() {
+    if (auto* rt = activeRuntime()) return rt->suggestionUsage;
+    return profile_->suggestionUsage;
+}
+
+std::vector<RecentlyClosedEntry>& SafariumApp::activeClosedEntries() {
+    if (auto* rt = activeRuntime()) return rt->recentlyClosedEntries;
+    return profile_->recentlyClosedEntries;
 }
 
 void SafariumApp::syncProfileToolbarBadge() {
@@ -7702,37 +7843,24 @@ void SafariumApp::syncProfileToolbarBadge() {
 }
 
 void SafariumApp::setActiveProfile(const std::string& profileId) {
-    if (privateMode_ || !profile_->profiles.isEnabled()) return;
+    if (privateMode_ || (!profile_->profiles.isEnabled() && profileId != ProfileStore::kPersonalId)) return;
     const auto* target = profile_->profiles.activeOrDefault(profileId);
     if (!target || target->id == activeProfileId_) return;
-    // Persist the outgoing profile's open tabs (including titles, URLs, pinned state, and history)
-    // before switching so switching profiles never loses open tabs.
-    {
-        syncWebTabsSize();
-        syncHistoriesSize();
-        std::vector<TabGroupTab> outgoingTabs;
-        int outgoingSelected = 0;
-        for (int i = 0; i < int(bar_.tabs.size()); ++i) {
-            const auto& tab = bar_.tabs[i];
-            if (tab.address.starts_with("devtools:") || tab.address.starts_with("data:")) continue;
-            if (!tab.address.empty() && !tab.address.starts_with("safarium://") && i < int(webTabs_.size())) {
-                if (webTabs_[i].tab) webTabs_[i].tab->consumeFrame(webTabs_[i].frame);
-                updateAndPersistThumbnail(i, true);
-            }
-            if (i == bar_.selected) outgoingSelected = int(outgoingTabs.size());
-            auto [backUrls, forwardUrls] = persistedTabHistory(i);
-            outgoingTabs.push_back({tab.title, tab.address, tab.pinned, std::move(backUrls), std::move(forwardUrls)});
-        }
-        auto& outgoingStore = activeTabGroupStore();
-        outgoingStore.updateGroupTabs(outgoingStore.activeIndex(), outgoingTabs, outgoingSelected);
-    }
+    // A deleted profile must not be recreated or overwrite Personal.
+    if (profile_->profiles.find(activeProfileId_)) saveCurrentTabGroup();
     activeProfileId_ = target->id;
+    requestedReadingPreviews_.clear();
+    selectedGroupId_.clear();
+    windowDefault_ = {};
+    historyOutlineRevision_ = uint64_t(-1);
+    syncRecentlyClosedFromProfile();
     dismissPopovers();
     bar_.input(InputEvent::signal(InputEvent::Cancel));
     auto& incomingStore = activeTabGroupStore();
     const int incomingIdx = std::clamp(incomingStore.activeIndex(), 0,
                                        std::max(0, int(incomingStore.groups().size()) - 1));
-    if (!loadTabGroup(incomingIdx)) {
+    // The outgoing frames belonged to the previous profile and were saved above.
+    if (!loadTabGroup(incomingIdx, false)) {
         closeWebTabs(false);
         bar_.tabs.clear();
         webTabs_.clear();
@@ -7747,16 +7875,22 @@ void SafariumApp::setActiveProfile(const std::string& profileId) {
     wakeDisplay();
 }
 
-void SafariumApp::openProfileWindow(const std::string& profileId) {
-    auto child = std::make_shared<SafariumApp>(false, profile_);
-    if (profile_->profiles.isEnabled()) {
-        if (const auto* target = profile_->profiles.activeOrDefault(profileId)) {
-            child->activeProfileId_ = target->id;
-        }
+bool SafariumApp::deleteProfile(std::string profileId) {
+    // Finish writes before the store removes this profile's directory.
+    if (auto it = profile_->profileRuntimes.find(profileId); it != profile_->profileRuntimes.end())
+        it->second->thumbnailCache.flushDiskWrites();
+    if (!profile_->profiles.deleteProfile(profileId)) return false;
+    if (activeProfileId_ == profileId) setActiveProfile(profile_->profiles.defaultProfileId());
+    for (auto* w : profile_->browserWindows) {
+        if (w && w->activeProfileId_ == profileId) w->setActiveProfile(profile_->profiles.defaultProfileId());
     }
-    child->syncProfileToolbarBadge();
-    child->refreshExtensionButtons();
-    child->syncStoresToUi();
+    profile_->profileRuntimes.erase(profileId);
+    WebEngine::shared().clearProfileData(profileId);
+    return true;
+}
+
+void SafariumApp::openProfileWindow(const std::string& profileId) {
+    auto child = std::make_shared<SafariumApp>(false, profile_, profileId);
     child->openInitialTabs(false);
     openWindow(child, WindowKind::Independent);
 }
@@ -7997,7 +8131,7 @@ void SafariumApp::addToReadingList(const std::string& title, const std::string& 
         const auto& slot = webTabs_[bar_.selected];
         if (slot.url == url) {
             const auto& frame = (slot.frame && isMeaningfulThumbnailFrame(slot.frame)) ? slot.frame : slot.thumbnail;
-            if (frame && isMeaningfulThumbnailFrame(frame)) profile_->thumbnailCache.put(url, frame, true);
+            if (frame && isMeaningfulThumbnailFrame(frame)) activeThumbnailCache().put(url, frame, true);
         }
     }
     requestReadingListPreview(url);
@@ -8010,29 +8144,40 @@ bool SafariumApp::removeFromReadingList(const std::string& url) {
     return removed;
 }
 
+int SafariumApp::activeTabGroupIndex() const {
+    if (selectedGroupId_.empty()) return 0;
+    const auto& groups = activeTabGroupStore().groups();
+    for (int i = 1; i < int(groups.size()); ++i)
+        if (groups[i].id == selectedGroupId_) return i;
+    return 0;
+}
+
+const TabGroupRecord& SafariumApp::tabGroupAt(int index) const {
+    if (index == 0 && !windowDefault_.tabs.empty()) return windowDefault_;
+    return activeTabGroupStore().groups()[index];
+}
+
 int SafariumApp::createTabGroup(const std::string& name) {
     if (privateMode_) return -1;
     std::vector<TabGroupTab> init;
     init.push_back({"Start Page", "", false});
-    return tabGroupStore_.createGroup(name, init);
+    return activeTabGroupStore().createGroup(name, init);
 }
 
 bool SafariumApp::switchTabGroup(int groupIdx) {
-    if (groupIdx < 0 || groupIdx >= (int)tabGroupStore_.groups().size()) return false;
-    if (privateMode_ || groupIdx == tabGroupStore_.activeIndex()) return false;
+    if (groupIdx < 0 || groupIdx >= (int)activeTabGroupStore().groups().size()) return false;
+    if (privateMode_ || groupIdx == activeTabGroupIndex()) return false;
     saveSession();
     return loadTabGroup(groupIdx);
 }
 
-bool SafariumApp::loadTabGroup(int groupIdx) {
+bool SafariumApp::loadTabGroup(int groupIdx, bool saveOutgoingThumbnails) {
     auto& groupStore = activeTabGroupStore();
     if (privateMode_ || groupIdx < 0 || groupIdx >= int(groupStore.groups().size())) return false;
     // Persist current live thumbnails and close current live CEF webTabs cleanly
     syncWebTabsSize();
     for (int i = 0; i < int(webTabs_.size()); ++i) {
-        if (!privateMode_ && i < int(bar_.tabs.size()) &&
-            !bar_.tabs[i].address.empty() && !bar_.tabs[i].address.starts_with("safarium://") &&
-            !bar_.tabs[i].address.starts_with("devtools:") && !bar_.tabs[i].address.starts_with("data:")) {
+        if (saveOutgoingThumbnails && i < int(bar_.tabs.size()) && isThumbnailableTabUrl(bar_.tabs[i].address)) {
             if (webTabs_[i].tab) webTabs_[i].tab->consumeFrame(webTabs_[i].frame);
             updateAndPersistThumbnail(i, true);
         }
@@ -8042,8 +8187,9 @@ bool SafariumApp::loadTabGroup(int groupIdx) {
     histories_.clear();
     bar_.tabs.clear();
 
-    groupStore.setActiveIndex(groupIdx);
-    const auto& grp = groupStore.groups()[groupIdx];
+    if (primaryWindow_) groupStore.setActiveIndex(groupIdx);
+    const auto& grp = tabGroupAt(groupIdx);
+    selectedGroupId_ = groupIdx ? grp.id : "";
     if (grp.tabs.empty()) {
         bar_.tabs.push_back({"Start Page", "", {}});
         histories_.push_back(TabHistory{{"" }, 0, {}, {}});
@@ -8068,12 +8214,18 @@ bool SafariumApp::loadTabGroup(int groupIdx) {
 }
 
 bool SafariumApp::deleteTabGroup(int groupIdx) {
-    if (privateMode_ || groupIdx <= 0 || groupIdx >= (int)tabGroupStore_.groups().size()) return false;
-    if (groupIdx == tabGroupStore_.activeIndex()) {
+    if (privateMode_ || groupIdx <= 0 || groupIdx >= (int)activeTabGroupStore().groups().size()) return false;
+    // An open group in a different window must not turn into that window's
+    // default group when its ID disappears. Capture its tabs for Reopen too.
+    for (auto* w : profile_->browserWindows) {
+        if (w && w != this && !w->privateMode_ && w->activeProfileId_ == activeProfileId_ &&
+            w->activeTabGroupIndex() == groupIdx) w->switchTabGroup(0);
+    }
+    if (groupIdx == activeTabGroupIndex()) {
         switchTabGroup(0);
     }
-    if (groupIdx > 0 && groupIdx < (int)tabGroupStore_.groups().size()) {
-        const auto grp = tabGroupStore_.groups()[groupIdx];
+    if (groupIdx > 0 && groupIdx < (int)activeTabGroupStore().groups().size()) {
+        const auto grp = activeTabGroupStore().groups()[groupIdx];
         RecentlyClosedEntry entry;
         entry.kind = RecentlyClosedEntry::Kind::TabGroup;
         entry.groupName = grp.name;
@@ -8088,7 +8240,7 @@ bool SafariumApp::deleteTabGroup(int groupIdx) {
         }
         if (!entry.tabs.empty()) pushRecentlyClosedEntry(std::move(entry));
     }
-    return tabGroupStore_.removeGroup(groupIdx);
+    return activeTabGroupStore().removeGroup(groupIdx);
 }
 
 bool SafariumApp::activeTabIsHistoryPage() const {
@@ -8467,7 +8619,7 @@ void SafariumApp::setSettingsSheetOpen(bool open, bool snap) {
         }
         auto currentPage = profile_->settingsCurrentPage;
         auto openHosts = profile_->settingsOpenHosts;
-        auto child = std::make_shared<SafariumApp>(privateMode_, profile_);
+        auto child = std::make_shared<SafariumApp>(privateMode_, profile_, activeProfileId_);
         // Child construction initializes its empty browser before configuring the auxiliary host.
         profile_->settingsCurrentPage = std::move(currentPage);
         profile_->settingsOpenHosts = std::move(openHosts);
@@ -8500,8 +8652,13 @@ void SafariumApp::setSettingsSheetOpen(bool open, bool snap) {
 }
 
 void SafariumApp::setClearHistorySheetOpen(bool open, bool snap) {
+    if (open && clearHistorySheet_.isOpen()) return;
     clearHistorySheetOpen_ = open;
     if (open) {
+        // Settings is shared across browser windows. Keep the owner fixed
+        // until the user confirms or cancels, even if focus changes.
+        const auto* browser = auxiliaryWindow_ == AuxiliaryWindow::Settings ? profile_->activeBrowserWindow : this;
+        clearHistoryProfileId_ = browser ? browser->activeProfileId_ : activeProfileId_;
         clearHistoryRangeIdx_=0;
         historyActions_.reset();
         clearHistoryRangePopup_.setValue(1);
@@ -8521,6 +8678,7 @@ void SafariumApp::navigateActiveTab(const std::string& urlOrQuery, const std::st
     PagePrivacy navigationPrivacy;
     if (!url.empty()) {
         url = resolveShellInput(settingsStore_.data().effectiveSearchEngine(privateMode_), url);
+        if (promptForAppLink(url)) return;
         // Keep the normalizer lossless. Dispatch internal pages and privacy checks case-insensitively.
         auto scheme = url.find(':');
         if (scheme != std::string::npos)
@@ -9115,7 +9273,7 @@ bool SafariumApp::isMaximizeButton(float x, float y) const {
     if (privacyPopoverOpen_ || websiteSettingsOpen_ || editPopoverOpen_ || activeExtensionPopoverIdx_ >= 0 ||
         notifyPanel_.isOpen() || notifyBanner_.menuOpen() || describeSheet_.isOpen() || describedEditorSheet_.isOpen() ||
         extensionManagementAlert_.isOpen() || customizeSheet_.isOpen() || settingsSheetOpen_ || privacySheetOpen_ ||
-        favoriteSheet_.isOpen() || clearHistorySheetOpen_ || isFileDialogOpen() || jsAlert_.isOpen() ||
+        favoriteSheet_.isOpen() || clearHistorySheetOpen_ || isFileDialogOpen() || jsAlert_.isOpen() || appLinkAlert_.isOpen() ||
         isPermissionDialogOpen() || bar_.menuOpen() || bar_.downloads.isOpen() ||
         webContextMenu_.isOpen() || sidebarMenu_.isOpen() || favoritesMenu_.isOpen() || historyMenu_.isOpen() ||
         startMenu_.isOpen() || shareMenu_.isOpen() || addExtensionsMenu_.isOpen())
@@ -9683,7 +9841,7 @@ bool SafariumApp::hasActiveGlassOverlay() const {
         describeSheet_.isOpen() || describedEditorSheet_.isOpen() ||
         extensionManagementAlert_.isRendered() ||
         customizeSheet_.isOpen() || settingsSheetOpen_ || privacySheetOpen_ ||
-        jsAlert_.isRendered() || formResubmitAlert_.isRendered() ||
+        jsAlert_.isRendered() || formResubmitAlert_.isRendered() || appLinkAlert_.isRendered() ||
         httpWarningAlert_.isRendered() || isPermissionDialogOpen();
 }
 
@@ -9814,8 +9972,10 @@ void SafariumApp::tick(float dt) {
     idleSleepRequested_ = false;
     tickPrivateLock(dt);
     tickAIGate();
+    if (appLinkSlotId_ && (privateLocked_ || bar_.selected < 0 || findTabIndexBySlotId(appLinkSlotId_) != bar_.selected))
+        appLinkAlert_.dismiss();
     for (auto* alert : {&extensionManagementAlert_, &settingsUI_.helpAlert, &clearHistoryHelpAlert_,
-                        &jsAlert_, &aiGateAlert_, &privatePreferenceAlert_, &httpWarningAlert_, &formResubmitAlert_}) alert->tryPresent();
+                        &jsAlert_, &aiGateAlert_, &privatePreferenceAlert_, &httpWarningAlert_, &formResubmitAlert_, &appLinkAlert_}) alert->tryPresent();
     tickExtensionInstall();
     tickDescribedGeneration();
     tickDescribePanel(dt);
@@ -9945,7 +10105,8 @@ void SafariumApp::tick(float dt) {
             auto& settings = settingsStore_.data();
             if (where == OpenDisposition::Window || where == OpenDisposition::PrivateWindow ||
                 (where == OpenDisposition::Default && settings.openPagesInTabs == 2)) {
-                auto child = std::make_shared<SafariumApp>(privateMode_ || where == OpenDisposition::PrivateWindow, profile_);
+                auto child = std::make_shared<SafariumApp>(privateMode_ || where == OpenDisposition::PrivateWindow,
+                                                           profile_, activeProfileId_);
                 if (openWindow(child,WindowKind::Independent)) { child->navigateActiveTab(u); continue; }
                 if (where == OpenDisposition::PrivateWindow && !privateMode_) continue;
             }
@@ -10258,7 +10419,7 @@ std::vector<std::string> dropOpenUrlsFromDragData(const DragData& data) {
 bool SafariumApp::blocksContentDrop() const {
     return auxiliaryWindow_ != AuxiliaryWindow::None || privateLocked_ || tabOverviewOpen_ ||
         overviewAnimating_ || settingsSheetOpen_ || privacySheetOpen_ || customizeSheet_.isOpen() ||
-        websiteData_.isOpen() || notifyPanel_.isOpen() || isFileDialogOpen() || jsAlert_.isOpen() ||
+        websiteData_.isOpen() || notifyPanel_.isOpen() || isFileDialogOpen() || jsAlert_.isOpen() || appLinkAlert_.isOpen() ||
         isPermissionDialogOpen() || clearHistorySheetOpen_ || describeSheet_.isOpen() ||
         describedEditorSheet_.isOpen();
 }
@@ -10440,8 +10601,7 @@ bool SafariumApp::transientPopoverInput(const InputEvent& ev) {
                     WebEngine::shared().applySettings(settingsStore_.data());
                     if (bar_.selected >= 0 && bar_.selected < int(webTabs_.size()) && webTabs_[bar_.selected].tab) {
                         if (idx == 0) {
-                            beginReloadHold(webTabs_[bar_.selected]);
-                            webTabs_[bar_.selected].tab->reload();
+                            reloadWebTab(webTabs_[bar_.selected]);
                         } else executeActiveTabJs(wsAdaptiveDark_
                             ? "(function(){if(!document.getElementById('sx-adaptive-dark')){var s=document.createElement('style');s.id='sx-adaptive-dark';s.textContent='html{filter:invert(0.92) hue-rotate(180deg)!important;background:#111!important;}img,video,picture,canvas,svg{filter:invert(1) hue-rotate(180deg)!important;}';(document.head||document.documentElement).appendChild(s);}})();"
                             : "(function(){var el=document.getElementById('sx-adaptive-dark');if(el)el.remove();})();");
@@ -10493,7 +10653,7 @@ bool SafariumApp::transientPopoverInput(const InputEvent& ev) {
                 } else if (inside && webR.contains(local) && ev.type == E::MouseMove) {
                     extensionPopupTab_->sendMouseMove(lx, ly, false);
                 } else if (inside && webR.contains(local) && ev.type == E::Scroll) {
-                    const float scale = ev.precise ? 1.f : 40.f;
+                    const float scale = scrollUsesPoints(ev) ? 1.f : 40.f;
                     extensionPopupTab_->sendMouseWheel(lx, ly, int(std::round(ev.dx * scale)), int(std::round(ev.dy * scale)));
                 }
             }
@@ -10518,7 +10678,7 @@ bool SafariumApp::transientPopoverInput(const InputEvent& ev) {
         if (gallery.contains(local)) {
             const float delta = std::abs(ev.dx) > .001f ? ev.dx : ev.dy;
             const float maxOffset = std::max(0.f, 104.f + wallpapers_.size() * 114.f - gallery.w);
-            wallpaperOffset_ = clampf(wallpaperOffset_ - delta * (ev.precise ? 1.f : 40.f), 0.f, maxOffset);
+            wallpaperOffset_ = clampf(wallpaperOffset_ - delta * (scrollUsesPoints(ev) ? 1.f : 40.f), 0.f, maxOffset);
         }
         return true;
     }
@@ -10752,7 +10912,7 @@ void SafariumApp::onInput(const InputEvent& ev) {
         describeSheet_.isOpen() || describedEditorSheet_.isOpen() || extensionManagementAlert_.isOpen() ||
         settingsSheet_.isOpen() || privacySheet_.isOpen() || clearHistorySheet_.isOpen() ||
         fileDialogSheet_.isOpen() || customizeSheet_.isOpen() || websiteData_.isOpen() ||
-        jsAlert_.isOpen() || isPermissionDialogOpen() || tabOverviewOpen_;
+        jsAlert_.isOpen() || appLinkAlert_.isOpen() || isPermissionDialogOpen() || tabOverviewOpen_;
     if (webHoverSlot_ && (ev.type == E::PointerLeave || ev.type == E::FocusLost ||
         ev.type == E::Cancel || (ev.type == E::MouseMove && (blocksWebPointer || !webBounds().contains({ev.x, ev.y}))))) {
         const int index = findTabIndexBySlotId(std::exchange(webHoverSlot_, 0));
@@ -10787,6 +10947,7 @@ void SafariumApp::onInput(const InputEvent& ev) {
     if (privatePreferenceAlert_.isOpen()) { privatePreferenceAlert_.input(ev, time_); return; }
     if (httpWarningAlert_.isOpen()) { httpWarningAlert_.input(ev, time_); return; }
     if (formResubmitAlert_.isOpen()) { formResubmitAlert_.input(ev, time_); return; }
+    if (appLinkAlert_.isOpen()) { appLinkAlert_.input(ev, time_); return; }
     if (ev.type == InputEvent::PointerLeave) mouse_ = {-100, -100};
     if (ev.type == E::ContextMenu || ev.type == E::MiddleMouseDown || ev.type == E::MiddleMouseUp)
         mouse_ = {ev.x, ev.y};
@@ -11587,7 +11748,7 @@ void SafariumApp::onInput(const InputEvent& ev) {
                 const int count = int(overviewVisibleTabs().size()) + (overviewSearchEdit_.text.empty() ? 1 : 0);
                 const float current = pageTop() + 63.f - grid.topY;
                 const float maxScroll = count ? std::max(0.f, grid.cardRect(count - 1).bottom() + current + 60.f - vpH_) : 0.f;
-                overviewScrollY_ = clampf(current - ev.dy * (ev.precise ? 1.f : 40.f), 0.f, maxScroll);
+                overviewScrollY_ = clampf(current - ev.dy * (scrollUsesPoints(ev) ? 1.f : 40.f), 0.f, maxScroll);
             }
             return;
         }
@@ -11599,13 +11760,13 @@ void SafariumApp::onInput(const InputEvent& ev) {
                 if (dx && (ev.shift || std::abs(dx) > std::abs(ev.dy))) {
                     for (auto* shelf : {&bookmarkTopics_, &bookmarkRecent_}) {
                         if (shelf->limit > 0 && shelf->frame.contains({ev.x, ev.y})) {
-                            shelf->scrollImmediate(-dx * (ev.precise ? 1.f : 40.f));
+                            shelf->scrollImmediate(-dx * (scrollUsesPoints(ev) ? 1.f : 40.f));
                             return;
                         }
                     }
                 }
             }
-            sidebarScroll_ = clampf(sidebarScroll_ - ev.dy * (ev.precise ? 1.f : Metrics::kSidebarRowH),
+            sidebarScroll_ = clampf(sidebarScroll_ - ev.dy * (scrollUsesPoints(ev) ? 1.f : Metrics::kSidebarRowH),
                                     0, sidebarLayout_.maxScroll);
             return;
         }
@@ -11625,11 +11786,18 @@ void SafariumApp::onInput(const InputEvent& ev) {
         }
         if (!bar_.editing() && !webFullscreen_ && !pinch_.active() &&
             !elastic_.isOverscrolling() && !pullRefresh_.isOwningGesture() && pageSwipe(pageEvent)) return;
-        if (activeTabIsStartPage()) {
-            startPageScroll(pageEvent);
-        } else if (activeTabIsHistoryPage()) {
+        if (activeTabIsHistoryPage()) {
             // Ordinary content wheel events were handled by the outline.
             if (bar_.editing()) historyPageInput(pageEvent);
+            return;
+        }
+        // Both page handlers and pull-to-refresh take discrete wheel steps.
+        if (!pageEvent.precise && scrollUsesPoints(pageEvent)) {
+            pageEvent.dx /= 40.f;
+            pageEvent.dy /= 40.f;
+        }
+        if (activeTabIsStartPage()) {
+            startPageScroll(pageEvent);
         } else if (webTab) {
             if (!web.contains({pageEvent.x, pageEvent.y}) && !elastic_.isElasticInteractionActive() &&
                 !pullRefresh_.isOwningGesture() &&
@@ -11708,7 +11876,7 @@ void SafariumApp::onInput(const InputEvent& ev) {
         if (mod && !ev.alt && ev.shift && c == 'l')  { if (!tabOverviewOpen_) setSidebarOpen(!sidebarOpen_); return; }
         if (mod && !ev.alt && ev.shift && c == '\\') { setTabOverviewOpen(!tabOverviewOpen_); return; }
         if (mod && !ev.alt && c == 'n') {
-            auto child = std::make_shared<SafariumApp>(ev.shift, profile_);
+            auto child = std::make_shared<SafariumApp>(ev.shift, profile_, activeProfileId_);
             const bool canUsePage = ev.shift == privateMode_ && bar_.selected >= 0 && bar_.selected < int(bar_.tabs.size());
             child->openInitialTabs(false, canUsePage ? bar_.tabs[bar_.selected].address : std::string{});
             openWindow(child, WindowKind::Independent);
@@ -12146,7 +12314,7 @@ void SafariumApp::updateAddressSuggestions(const std::string& text) {
         if (tab.isWebPage()) open.push_back({webTabs_[i].slotId, tab.title, tab.address, i == bar_.selected});
     }
     auto engine = settingsStore_.data().effectiveSearchEngine(privateMode_);
-    auto results = SuggestionEngine::suggest(text, historyStore_, bookmarksStore_, engine, 9, privateMode_, open, &profile_->suggestionUsage);
+    auto results = SuggestionEngine::suggest(text, activeHistoryStore(), bookmarksStore_, engine, 9, privateMode_, open, &activeSuggestionUsage());
 
     // AddressBarPopoverView: each section shares a header. Use these same
     // row positions for drawing, pointer hits, and the panel's fitted height.
@@ -12229,19 +12397,28 @@ bool SafariumApp::handleAddressKey(const InputEvent& ev) {
 void SafariumApp::commitAddressRow(int index) {
     if (index < 0 || index >= int(addressRows_.size())) return;
     const auto item = addressRows_[index].item;
+    // Bare localhost, about:blank, etc. have no separate domain row.
+    const auto& input = item.kind == SuggestionKind::Search && index == 0 ? item.title : item.url;
+    // The selected row handles Return before the editor's normal submit path.
+    // Finish editing without learning the callback as a search or URL.
+    if (item.kind != SuggestionKind::SwitchToTab && bar_.onAppLink && bar_.onAppLink(input)) {
+        if (bar_.editing()) {
+            auto esc = InputEvent::signal(InputEvent::KeyDown);
+            esc.keyCode = KeyCode::Escape;
+            bar_.input(esc);
+        }
+        return;
+    }
     if (item.kind == SuggestionKind::Search)
-        profile_->suggestionUsage.recordSearchSelection(addressQuery_, item.title, privateMode_);
+        activeSuggestionUsage().recordSearchSelection(addressQuery_, item.title, privateMode_);
     else
-        profile_->suggestionUsage.recordURLSelection(addressQuery_, item.url, item.title, privateMode_);
+        activeSuggestionUsage().recordURLSelection(addressQuery_, item.url, item.title, privateMode_);
     if (item.kind == SuggestionKind::SwitchToTab) {
         const int target = findTabIndexBySlotId(item.slotId);
         if (target >= 0) selectTab(target);
         else navigateActiveTab(item.url);
-    } else if (item.kind == SuggestionKind::Search && index == 0) {
-        // Bare localhost, about:blank, etc. have no separate domain row.
-        navigateActiveTab(item.title);
     } else {
-        navigateActiveTab(item.url);
+        navigateActiveTab(input);
     }
 }
 
@@ -12666,7 +12843,7 @@ void SafariumApp::drawAddressPanelContent(const ElementContext& ctx, DrawList& o
             out.uiOverlayRects.push_back(makeRectCmd(ctx, card, 20.f, pressed(5, int(i), card) ? pressedFill : rowFill,
                                                      rowBorder, 0.5f, {}, 0, 0, boxClip));
             Rect thumb{card.x + thumbPad, card.y + thumbPad, thumbSz, thumbSz};
-            Image thumbImg = (!privateMode_ && !entry.summary.empty()) ? profile_->thumbnailCache.get(entry.summary) : Image{};
+            Image thumbImg = (!privateMode_ && !entry.summary.empty()) ? activeThumbnailCache().get(entry.summary) : Image{};
             if (thumbImg) {
                 ImageStyle st;
                 st.layer = ImageLayer::Overlay;
@@ -12910,7 +13087,8 @@ void SafariumApp::drawBackdrop(const ElementContext& ctx, DrawList& out, Rendere
         ? profile_->profiles.activeOrDefault(activeProfileId_) : nullptr;
     const bool profileThemedStart = showStartBackground && !wallpaper && activeProf &&
                                     !activeProf->isPersonal() && activeProf->colorHex != 0;
-    const bool blur = showStartBackground && !wallpaper && !profileThemedStart && !webFullscreen_ && !swipe_.visuals();
+    // The Start Page keeps its window material through a drag and cancellation.
+    const bool blur = showStartBackground && !wallpaper && !profileThemedStart && !webFullscreen_;
     configureBrowserBackdrop(out.backdrop, blur, 0.f, time_);
     if (blur) return;
 
@@ -13796,9 +13974,11 @@ void SafariumApp::drawWebView(const ElementContext& ctx, DrawList& out, std::opt
                 topColor = chromeColor;
                 out.backdropRects[chromeIndex].fillColor = edgeColor.displayed;
             }
-            // Keep the live document clipped to the web bounds so the native
-            // webview and toolbar never invade each other.
-            const Rect frameClip{webR.x, webR.y, webR.w, webR.bottom() - webR.y};
+            // During a bottom bounce the off-screen frame supplies the pixels
+            // behind compact refractive glass. Native children own their inset.
+            const bool glassBounce = !nativeChild && underToolbar && underlap > 0.f && shiftY < 0.f;
+            const float clipTop = glassBounce ? 0.f : webR.y;
+            const Rect frameClip{webR.x, clipTop, webR.w, webR.bottom() - clipTop};
             st.clipRect = {frameClip.x, frameClip.y, frameClip.w, frameClip.h};
             bool punchedNative = false;
 #ifdef __APPLE__
@@ -13899,6 +14079,9 @@ void SafariumApp::drawWebView(const ElementContext& ctx, DrawList& out, std::opt
                     slot.navigationRevision, slot.viewport.y, freezeChromeColor, notificationTime(), fallbackBg);
                 initChromeColor = Vec4::rgba(resolved.r, resolved.g, resolved.b, resolved.a);
                 topColor = initChromeColor;
+                // A warm native tab is visible before its first new capture.
+                // Keep its backing color and controls on the same document.
+                toolbarReflection_.beginDocument(slotTopEdgeKey(this, slot.slotId, slot.navigationRevision));
             }
             const bool returning = slot.reloadHold && slot.reloadHoldFrame;
             const bool holdCover = (returning || overviewExitCoverFrames_ > 0) && !webFullscreen_ && !swipe_.visuals();
@@ -13936,6 +14119,8 @@ void SafariumApp::drawWebView(const ElementContext& ctx, DrawList& out, std::opt
                     configureLiveToolbarBackdropRects(initChromeColor, pageBg);
                 }
             }
+            if (topColor && webR.y > 1.f && !nativeLiveToolbarActive_)
+                out.backdropRects.push_back(makeRectCmd(ctx, {webR.x, 0.f, webR.w, webR.y}, 0.f, *topColor));
             drawRefreshGap(shiftY, pageBg);
             return;
         }
@@ -14173,7 +14358,7 @@ void SafariumApp::buildSidebarModel(const ElementContext& ctx, Renderer& rendere
         sidebarItems_.push_back(std::move(rl));
 
         // 4. `Tab Groups` section (shown when multiple tab groups exist)
-        const auto& groups = tabGroupStore_.groups();
+        const auto& groups = activeTabGroupStore().groups();
         if (!privateMode_ && groups.size() > 1) {
             SidebarItem grpHdr = SidebarItem::sectionHeader("Tab Groups");
             grpHdr.style.height = 30.0f;
@@ -14183,11 +14368,11 @@ void SafariumApp::buildSidebarModel(const ElementContext& ctx, Renderer& rendere
             grpHdr.style.labelColor = secondaryInk;
             sidebarItems_.push_back(std::move(grpHdr));
 
-            int activeGrp = tabGroupStore_.activeIndex();
+            int activeGrp = activeTabGroupIndex();
             for (int gi = 0; gi < (int)groups.size(); ++gi) {
                 SidebarItem gr;
                 gr.id = "tabgroup:" + std::to_string(gi);
-                int cnt = (gi == activeGrp) ? (int)bar_.tabs.size() : std::max(1, (int)groups[gi].tabs.size());
+                int cnt = (gi == activeGrp) ? (int)bar_.tabs.size() : std::max(1, (int)tabGroupAt(gi).tabs.size());
                 gr.label = ellipsizeLabel(groups[gi].name, 15) + " (" + std::to_string(cnt) + ")";
                 gr.customLeading = makeSymbolLeading(
                     gi == activeGrp ? "sf:square.stack.fill" : "sf:square.stack",
@@ -15955,7 +16140,7 @@ void SafariumApp::buildDrawList(DrawList& out, Renderer& renderer) {
     }
     bar_.showTabPreviews = !notifyPanel_.isOpen() && !notifyBanner_.menuOpen() && !describeSheet_.isOpen() && !describedEditorSheet_.isOpen() &&
         !extensionManagementAlert_.isOpen() && !customizeSheet_.isOpen() && !privacyPopoverOpen_ && !tabOverviewOpen_ && !settingsSheetOpen_ && !privacySheetOpen_ &&
-        !favoriteSheet_.isOpen() && !isFileDialogOpen() && !jsAlert_.isOpen() && !isPermissionDialogOpen() &&
+        !favoriteSheet_.isOpen() && !isFileDialogOpen() && !jsAlert_.isOpen() && !appLinkAlert_.isOpen() && !isPermissionDialogOpen() &&
         !clearHistorySheetOpen_ && !startMenu_.isOpen() && !editPopoverOpen_ && !websiteSettingsOpen_;
     if (!bar_.showTabPreviews) bar_.dismissTabPreview();
     layoutAlternateTabs();
@@ -16125,6 +16310,7 @@ void SafariumApp::buildDrawList(DrawList& out, Renderer& renderer) {
     if (privatePreferenceAlert_.isRendered()) privatePreferenceAlert_.draw(ctx, out, renderer);
     if (httpWarningAlert_.isRendered()) httpWarningAlert_.draw(ctx, out, renderer);
     if (formResubmitAlert_.isRendered()) formResubmitAlert_.draw(ctx, out, renderer);
+    if (appLinkAlert_.isRendered()) appLinkAlert_.draw(ctx, out, renderer);
     if (aiGateAlert_.isRendered()) aiGateAlert_.draw(ctx,out,renderer);
     if (privateLockExit_.value > .001f) drawPrivateLock(ctx,out,renderer);
 #if !defined(__APPLE__)
@@ -16201,7 +16387,7 @@ bool SafariumApp::hasActiveCheckboxAnimations() const {
         return true;
     if (permissionAlert_.isAnimating()) return true;
     if (jsAlert_.isAnimating() || aiGateAlert_.isAnimating() ||
-        privatePreferenceAlert_.isAnimating() || httpWarningAlert_.isAnimating() || formResubmitAlert_.isAnimating() ||
+        privatePreferenceAlert_.isAnimating() || httpWarningAlert_.isAnimating() || formResubmitAlert_.isAnimating() || appLinkAlert_.isAnimating() ||
         extensionManagementAlert_.isAnimating() || clearHistoryHelpAlert_.isAnimating()) {
         return true;
     }

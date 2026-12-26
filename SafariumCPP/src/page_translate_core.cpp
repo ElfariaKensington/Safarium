@@ -10,6 +10,7 @@
 
 #if defined(_WIN32)
 #include <windows.h>
+#include <shellapi.h>
 #endif
 
 namespace safarium {
@@ -391,6 +392,10 @@ const char* pageTranslateScript() {
     stopObserver();
     pendingBatches.clear();
     nodeMap.forEach(function(rec) {
+      // The same DOM nodes can be translated again after restore or a
+      // language switch. Their old IDs no longer have entries in nodeMap.
+      nodeIdByRef.delete(rec.node);
+      translatedNodes.delete(rec.node);
       try {
         if (rec.node && rec.node.isConnected !== false) {
           rec.node.nodeValue = rec.orig;

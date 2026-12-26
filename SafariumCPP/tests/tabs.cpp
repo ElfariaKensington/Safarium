@@ -22,11 +22,13 @@
 #include "download_popover.hpp"
 #include "toolbar_menu_style.hpp"
 #include "tab_thumbnail_cache.hpp"
+#include "toolbar_glass_backing.hpp"
 #include "separate_strip.hpp"
 #include "vertical_rail.hpp"
 #include "safarium_metrics.hpp"
 #include "sheet_actions.hpp"
 #include "tab_drop_window.hpp"
+#include <algorithm>
 #include <cmath>
 #include <iostream>
 
@@ -53,6 +55,42 @@ int main() {
     auto check = [&](bool good, const char* what) {
         if (!good) { ++failures; std::cerr << what << '\n'; }
     };
+#ifndef __APPLE__
+    // Metal has the equivalent native-surface case in exerciseZoomScrollFlicker.
+    for (float dpr : {1.f, 1.25f, 1.5f, 2.f}) {
+        const int w = int(320 * dpr), h = int(240 * dpr);
+        auto frame = [&](uint8_t value) {
+            std::vector<uint8_t> data(size_t(w) * h * 4, 255);
+            for (size_t i = 0; i < data.size(); i += 4) data[i] = value;
+            return Image::fromPixels(w, h, data, PixelFormat::PremultipliedRGBA8);
+        };
+        const auto before = frame(40), after = frame(200);
+        safarium::ToolbarGlassBacking backing;
+        safarium::ToolbarGlassBacking::FrameParams p;
+        p.slotId = 1;
+        p.webR = {0, 48, 320, 240};
+        p.viewport.height = p.webR.h;
+        p.pixelScale = dpr;
+        p.underToolbar = p.pinching = true;
+        backing.beginPinch(before, p);
+        p.viewport.scale = 1.5f;
+        p.viewport.y = 90;
+        DrawList output;
+        backing.updateAndDraw(after, p, output);
+        // The top of the toolbar is 48 / 1.5 CSS pixels above the viewport.
+        check(output.images.size() == 1 && std::abs(output.images[0].style.source.y - 58 * dpr) < .01f &&
+              output.images[0].image.pixels().front() == 40, "First zoom frame must sample the original page");
+        ++p.navRevision;
+        p.viewport.y = 0;
+        output.clear();
+        backing.updateAndDraw(after, p, output);
+        p.viewport.y = 40;
+        output.clear();
+        backing.updateAndDraw(after, p, output);
+        check(output.images.size() == 1 && output.images[0].image.pixels().front() == 200,
+              "A new document must not reuse the old pinch snapshot");
+    }
+#endif
     {
         auto mask = [](const char* name) {
             std::vector<uint8_t> alpha;
@@ -1880,6 +1918,32 @@ int main() {
         rail.layout({0, 0, safarium::VerticalRail::width, 800}, stripBar);
         checkDragWithoutShine(rail, stripBar, {0.f, 20.f});
 
+        // The rail should move by a single step, even when X11 supplies
+        // the step as a pixel distance rather than a detent count.
+        stripBar.tabs.resize(48);
+        rail.layout({0, 0, safarium::VerticalRail::width, 525}, stripBar);
+        auto wheel = InputEvent::signal(InputEvent::Scroll);
+        wheel.x = 20;
+        wheel.y = 300;
+#ifdef __linux__
+        wheel.dy = -42;
+        const float step = 42;
+#else
+        wheel.dy = -1;
+        const float step = safarium::VerticalRail::rowSize + safarium::VerticalRail::rowSpacing;
+#endif
+        const auto firstY = rail.tabRect(3).y;
+        check(rail.input(wheel, stripBar) && rail.tabRect(3).y == firstY - step,
+              "One discrete wheel must move the tab rail one step");
+        wheel.dy = -wheel.dy;
+        check(rail.input(wheel, stripBar) && rail.tabRect(3).y == firstY,
+              "Reversing the wheel returns the tab rail to its first row");
+        wheel.precise = true;
+        wheel.phase = ScrollPhase::Began;
+        wheel.dy = -8.5f;
+        check(rail.input(wheel, stripBar) && rail.tabRect(3).y == firstY - 8.5f,
+              "The rail preserves fractional touchpad distances");
+
         // Regression: ModalSheet plays symmetric close animation while isRendered() remains true.
         ModalSheet sheet;
         sheet.open();
@@ -1950,11 +2014,20 @@ int main() {
             panel.input(InputEvent::signal(InputEvent::FocusLost));
             panel.input(InputEvent::signal(InputEvent::FocusGained));
             check(y() == 0, "Focus loss clears panel scrolling");
+            auto escape = InputEvent::signal(InputEvent::KeyDown);
+            escape.keyCode = KeyCode::Escape;
+            panel.tick(.3f);
+            check(wheel(-48, P::Unspecified) && y() == 48 && panel.hasActiveAnimation(),
+                  "An in-bounds wheel scroll keeps the panel ticking until release");
+            panel.tick(1.f / 60);
+            panel.input(escape);
+            for (int i = 0; i < 120; ++i) panel.tick(1.f / 60);
+            check(!panel.editing() && !panel.hasActiveAnimation(),
+                  "Closing the panel before wheel release lets the toolbar settle");
+            panel.focusAddress();
             panel.setReducedMotion(true);
             check(wheel(-140, P::Began) && y() == 100, "Reduced motion scrolls without rubber banding");
             wheel(0, P::Ended);
-            auto escape = InputEvent::signal(InputEvent::KeyDown);
-            escape.keyCode = KeyCode::Escape;
             panel.input(escape);
             panel.focusAddress();
             check(y() == 0, "Reopened panel starts at rest");
@@ -2155,6 +2228,22 @@ int main() {
             for (size_t i = 0; i < bands.size(); i += 4) std::swap(bands[i], bands[i + 2]);
             bgra.update(bands, lg::PixelFormat::PremultipliedBGRA8);
             check(!safarium::isMeaningfulThumbnailFrame(bgra), "BGRA blue contrast stays below threshold");
+
+            // At 65x5 -> 32x2, pixel (2, 2) belongs to four overlapping 3x3 boxes.
+            std::vector<uint8_t> edges(65 * 5 * 4);
+            const uint8_t shared[] = {23, 48, 8, 91};
+            const uint8_t corner[] = {4, 6, 1, 17};
+            std::copy_n(shared, 4, edges.data() + (2 * 65 + 2) * 4);
+            std::copy_n(corner, 4, edges.data());
+            auto odd = lg::Image::fromPixels(65, 5, edges, lg::PixelFormat::PremultipliedRGBA8);
+            auto reduced = safarium::downscaleThumbnail(odd, 32);
+            const auto pixels = reduced.pixels();
+            const uint8_t top[] = {3, 6, 1, 12, 2, 5, 0, 10};
+            const uint8_t bottom[] = {2, 5, 0, 10, 2, 5, 0, 10};
+            check(reduced.width() == 32 && reduced.height() == 2 && pixels.size() == 32 * 2 * 4 &&
+                  std::equal(top, top + 8, pixels.begin()) &&
+                  std::equal(bottom, bottom + 8, pixels.begin() + 32 * 4),
+                  "Fractional thumbnail boxes include shared edges and round only after both axes");
 
             const int rw = 1120, rh = 700;
             std::vector<uint8_t> rich(size_t(rw) * size_t(rh) * 4u, 255);

@@ -109,9 +109,9 @@ std::string PrivacyEngine::sanitizeStoredHost(std::string_view raw, bool require
 }
 
 void PrivacyEngine::pruneExpired() {
-    if (dbPath_.empty()) return;
+    if (state_->dbPath.empty()) return;
     sqlite3* db = nullptr;
-    if (sqlite3_open(dbPath_.c_str(), &db) != SQLITE_OK) {
+    if (sqlite3_open(state_->dbPath.c_str(), &db) != SQLITE_OK) {
         if (db) sqlite3_close(db);
         return;
     }
@@ -130,14 +130,12 @@ void PrivacyEngine::pruneExpired() {
 }
 
 void PrivacyEngine::load() {
-    {
-        std::lock_guard lock(visitMu_);
-        lastVisitedHost_.clear();
-    }
+    std::lock_guard lock(state_->databaseMu);
+    state_->lastVisitedHost.clear();
     std::filesystem::create_directories(BrowserSettings::appSupportDir());
-    dbPath_ = BrowserSettings::appSupportDir() + "/privacy-report.sqlite";
+    state_->dbPath = BrowserSettings::appSupportDir() + "/privacy-report.sqlite";
     sqlite3* db = nullptr;
-    if (sqlite3_open(dbPath_.c_str(), &db) == SQLITE_OK) {
+    if (sqlite3_open(state_->dbPath.c_str(), &db) == SQLITE_OK) {
         sqlite3_busy_timeout(db, 1000);
         const char* initSql =
             "CREATE TABLE IF NOT EXISTS privacy_events ("
@@ -153,7 +151,7 @@ void PrivacyEngine::load() {
         sqlite3_close(db);
     }
     pruneExpired();
-    refreshSummary();
+    state_->refreshLocked();
 }
 
 std::vector<size_t> PrivacySummary::filtered(bool trackers, std::string query) const {
@@ -291,37 +289,36 @@ std::shared_ptr<PrivacySummary> PrivacyEngine::computeSummary(const std::string&
     return result;
 }
 
-void PrivacyEngine::refreshSummary() {
-    if (auto result = computeSummary(dbPath_)) {
-        std::lock_guard lock(state_->mu);
-        state_->summary = std::move(result);
+void PrivacyEngine::SharedState::refreshLocked() {
+    if (auto result = computeSummary(dbPath)) {
+        std::lock_guard lock(mu);
+        summary = std::move(result);
     }
+}
+
+void PrivacyEngine::refreshSummary() {
+    std::lock_guard lock(state_->databaseMu);
+    state_->refreshLocked();
 }
 
 void PrivacyEngine::refreshSummaryAsync() {
     bool expected = false;
     if (!state_->inFlight.compare_exchange_strong(expected, true)) return;
-    auto state = state_;
-    std::string path = dbPath_;
-    std::thread([state = std::move(state), path = std::move(path)]() {
-        if (auto result = computeSummary(path)) {
-            std::lock_guard lock(state->mu);
-            state->summary = std::move(result);
-        }
+    std::thread([state = state_] {
+        std::lock_guard lock(state->databaseMu);
+        state->refreshLocked();
         state->inFlight.store(false);
     }).detach();
 }
 
 void PrivacyEngine::recordPageVisit(const std::string& host) {
     std::string h = sanitizeStoredHost(host, true);
-    if (h.empty() || dbPath_.empty()) return;
-    {
-        std::lock_guard lock(visitMu_);
-        if (h == lastVisitedHost_) return;
-        lastVisitedHost_ = h;
-    }
+    if (h.empty()) return;
+    std::lock_guard lock(state_->databaseMu);
+    if (state_->dbPath.empty() || h == state_->lastVisitedHost) return;
+    state_->lastVisitedHost = h;
     sqlite3* db = nullptr;
-    if (sqlite3_open(dbPath_.c_str(), &db) != SQLITE_OK) {
+    if (sqlite3_open(state_->dbPath.c_str(), &db) != SQLITE_OK) {
         if (db) sqlite3_close(db);
         return;
     }
@@ -334,17 +331,18 @@ void PrivacyEngine::recordPageVisit(const std::string& host) {
         sqlite3_finalize(st);
     }
     sqlite3_close(db);
-    refreshSummary();
+    state_->refreshLocked();
 }
 
 void PrivacyEngine::recordEvent(const std::string& eventType, const std::string& pageHost,
                                 const std::string& trackerHost, const std::string& category, const std::string& detail, int count) {
-    if (dbPath_.empty()) return;
     std::string ph = sanitizeStoredHost(pageHost, true);
     std::string th = sanitizeStoredHost(trackerHost, false);
     if (ph.empty() && th.empty()) return;
+    std::lock_guard lock(state_->databaseMu);
+    if (state_->dbPath.empty()) return;
     sqlite3* db = nullptr;
-    if (sqlite3_open(dbPath_.c_str(), &db) != SQLITE_OK) {
+    if (sqlite3_open(state_->dbPath.c_str(), &db) != SQLITE_OK) {
         if (db) sqlite3_close(db);
         return;
     }
@@ -372,14 +370,15 @@ void PrivacyEngine::recordEvent(const std::string& eventType, const std::string&
         sqlite3_finalize(st);
     }
     sqlite3_close(db);
-    refreshSummary();
+    state_->refreshLocked();
 }
 
 int PrivacyEngine::blockedCountForHost(const std::string& pageHost) const {
     std::string ph = sanitizeStoredHost(pageHost, true);
-    if (ph.empty() || dbPath_.empty()) return 0;
+    std::lock_guard lock(state_->databaseMu);
+    if (ph.empty() || state_->dbPath.empty()) return 0;
     sqlite3* db = nullptr;
-    if (sqlite3_open(dbPath_.c_str(), &db) != SQLITE_OK) {
+    if (sqlite3_open(state_->dbPath.c_str(), &db) != SQLITE_OK) {
         if (db) sqlite3_close(db);
         return 0;
     }
@@ -398,13 +397,11 @@ int PrivacyEngine::blockedCountForHost(const std::string& pageHost) const {
 }
 
 void PrivacyEngine::clearReport(double cutoff) {
-    {
-        std::lock_guard lock(visitMu_);
-        lastVisitedHost_.clear();
-    }
-    if (dbPath_.empty()) return;
+    std::lock_guard lock(state_->databaseMu);
+    state_->lastVisitedHost.clear();
+    if (state_->dbPath.empty()) return;
     sqlite3* db = nullptr;
-    if (sqlite3_open(dbPath_.c_str(), &db) == SQLITE_OK) {
+    if (sqlite3_open(state_->dbPath.c_str(), &db) == SQLITE_OK) {
         sqlite3_busy_timeout(db, 1000);
         bool ok = sqlite3_exec(db, "BEGIN IMMEDIATE", nullptr, nullptr, nullptr) == SQLITE_OK;
         for (auto sql : {"DELETE FROM privacy_events WHERE timestamp >= ?",
@@ -417,7 +414,7 @@ void PrivacyEngine::clearReport(double cutoff) {
         sqlite3_exec(db, ok ? "COMMIT" : "ROLLBACK", nullptr, nullptr, nullptr);
         sqlite3_close(db);
     }
-    refreshSummary();
+    state_->refreshLocked();
 }
 
 std::string PrivacyEngine::sanitizeURL(const std::string& rawUrl, bool httpsOnly, bool stripParams,

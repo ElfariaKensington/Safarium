@@ -2355,6 +2355,7 @@ bool BrowserToolbar::input(const InputEvent &e) {
         if (edit_.handleKey(e, time_) == TextEditAction::Submitted) {
             editing_ = false;
             if (!edit_.text.empty()) {
+                if (onAppLink && onAppLink(edit_.text)) return true;
                 if (edit_.text != editableAddress(tabs[selected].address)) tabs[selected].address = edit_.text;
                 send(Action::Navigate, selected);
             }
@@ -2859,8 +2860,8 @@ bool BrowserToolbar::hasActiveAnimation() const {
     if (!dropFromSlots_.empty() || departing_ >= 0) return true;
     if (loadProgressActive_ || loadProgressVisible_ || loadProgressWidth_.running() || loadProgressOpacity_.running())
         return true;
-    if (wheelReleaseTime_ > 0.f) return true;
-    if (editing_ && active_ && (addressScroll_.isAnimatingRubberBand() ||
+    if (editing_ && active_ && (wheelReleaseTime_ > 0.f ||
+                                addressScroll_.isAnimatingRubberBand() ||
                                 addressScroll_.isAnimatingKeyboardScroll() ||
                                 addressScroll_.isOverscrolling()))
         return true;

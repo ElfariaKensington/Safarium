@@ -3,7 +3,7 @@
 #include "browser_settings.hpp"
 #include "web_engine.hpp"
 #include "include/cef_cookie.h"
-#include "include/cef_request_context.h"
+#include "profile_context_cef.hpp"
 #include "include/cef_task.h"
 #include <algorithm>
 #include <map>
@@ -14,9 +14,8 @@ using Completion = std::function<void(bool)>;
 using Records = std::vector<WebsiteDataRecord>;
 using Fetch = std::function<void(Records)>;
 
-CefRefPtr<CefCookieManager> globalManager() {
-    if (!WebEngine::shared().isAvailable()) return nullptr;
-    auto context = CefRequestContext::GetGlobalContext();
+CefRefPtr<CefCookieManager> profileManager(const std::string& profileId) {
+    auto context = profileRequestContext(profileId);
     return context ? context->GetCookieManager(nullptr) : nullptr;
 }
 
@@ -81,11 +80,13 @@ public:
 
 class Cleared final : public CefDeleteCookiesCallback {
     CefRefPtr<CefCookieManager> manager_;
+    std::filesystem::path directory_;
     Completion done_;
 public:
-    Cleared(CefRefPtr<CefCookieManager> manager,Completion done) : manager_(manager),done_(std::move(done)) {}
+    Cleared(CefRefPtr<CefCookieManager> manager, std::filesystem::path directory, Completion done)
+        : manager_(manager), directory_(std::move(directory)), done_(std::move(done)) {}
     void OnComplete(int deleted) override {
-        if (deleted < 0 || !site_storage::schedule(std::filesystem::path(BrowserSettingsStore::appSupportDir())/"ProfileCPP")) {
+        if (deleted < 0 || !site_storage::schedule(directory_)) {
             done_(false);
             return;
         }
@@ -95,24 +96,29 @@ public:
 };
 }
 
-void clearWebsiteData(Completion done) {
-    auto manager = globalManager();
-    if (!manager || !manager->DeleteCookies({}, {}, new Cleared(manager,done))) done(false);
+void clearWebsiteData(const std::string& profileId, Completion done) {
+    auto context = profileRequestContext(profileId);
+    auto manager = context ? context->GetCookieManager(nullptr) : nullptr;
+    if (!manager) return done(false);
+    const auto directory = profileId.empty() || profileId == "personal"
+        ? std::filesystem::path(BrowserSettingsStore::appSupportDir()) / "ProfileCPP"
+        : std::filesystem::path(context->GetCachePath().ToString());
+    if (!manager->DeleteCookies({}, {}, new Cleared(manager, directory, done))) done(false);
 }
 
-void configureWebsiteData(WebsiteDataSheet& sheet) {
-    sheet.fetchRecords = [](Fetch fetch) {
-        if (auto manager = globalManager()) manager->VisitAllCookies(new Domains(std::move(fetch)));
+void configureWebsiteData(WebsiteDataSheet& sheet, const std::string& profileId) {
+    sheet.fetchRecords = [profileId](Fetch fetch) {
+        if (auto manager = profileManager(profileId)) manager->VisitAllCookies(new Domains(std::move(fetch)));
         else fetch({});
     };
-    sheet.removeDomains = [](std::vector<std::string> domains, Completion done) {
+    sheet.removeDomains = [profileId](std::vector<std::string> domains, Completion done) {
         if (domains.empty()) return done(true);
         for (auto& host : domains) host = site_storage::domain(std::move(host));
-        auto manager = globalManager();
+        auto manager = profileManager(profileId);
         if (!manager) return done(false);
         CefRefPtr<Domains> visitor = new Domains(std::move(domains),std::move(done),manager);
         if (!manager->VisitAllCookies(visitor)) visitor->rejected();
     };
-    sheet.removeAll = clearWebsiteData;
+    sheet.removeAll = [profileId](Completion done) { clearWebsiteData(profileId, std::move(done)); };
 }
 } // namespace safarium

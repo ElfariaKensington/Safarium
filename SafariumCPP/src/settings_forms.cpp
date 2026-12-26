@@ -331,7 +331,13 @@ void SafariumApp::configureSettingsForms() {
     };
 
     styleBtn(settingsUI_.manageDataBtn, "Manage Website Data…");
-    settingsUI_.manageDataBtn.config.onClick = [this] { websiteData_.open(); };
+    settingsUI_.manageDataBtn.config.onClick = [this] {
+        // A shared Settings window follows the browser that opened it.
+        // Keep that profile fixed for the lifetime of this sheet.
+        auto* browser = auxiliaryWindow_ == AuxiliaryWindow::Settings ? profile_->activeBrowserWindow : this;
+        configureWebsiteData(websiteData_, browser ? browser->activeProfileId_ : activeProfileId_);
+        websiteData_.open();
+    };
 
     styleBtn(settingsUI_.clearAllDataBtn, "Clear All Data…");
     settingsUI_.clearAllDataBtn.config.onClick = [this] {

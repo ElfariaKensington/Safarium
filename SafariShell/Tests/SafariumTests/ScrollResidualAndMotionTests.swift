@@ -125,7 +125,12 @@ final class ScrollResidualAndMotionTests: HermeticTestCase {
             let now = 0, frames = [], timers = [], reports = [];
             const performance = {now: () => now}, sxTopInset = {};
             const window = {innerHeight: 600, innerWidth: 800, visualViewport: {scale: 1}};
-            const document = {scrollingElement: {scrollHeight: 600, scrollWidth: 800}};
+            const document = {
+                scrollingElement: {scrollHeight: 600, scrollWidth: 800},
+                hidden: false,
+                listeners: {},
+                addEventListener(type, listener) { this.listeners[type] = listener; }
+            };
             const lastCanUp = false, lastCanDown = false, lastCanInnerLeft = false, lastCanInnerRight = false;
             function requestAnimationFrame(fn) { frames.push(fn); }
             function setTimeout(fn, delay) { return timers.push(fn); }
@@ -151,6 +156,16 @@ final class ScrollResidualAndMotionTests: HermeticTestCase {
         XCTAssertNil(ctx.exception)
         XCTAssertEqual(ctx.evaluateScript("offsets.join(',')")?.toString(), "0,10,80,140,140")
         XCTAssertEqual(ctx.evaluateScript("reports.join(',')")?.toString(), "false,true,true,true,false")
+
+        ctx.evaluateScript("document.hidden = true; window.visualViewport.offsetLeft = 160; scheduleMetrics(); scheduleMetrics();")
+        XCTAssertEqual(ctx.evaluateScript("frames.length")?.toInt32(), 0)
+        ctx.evaluateScript("document.hidden = false; document.listeners.visibilitychange();")
+        XCTAssertEqual(ctx.evaluateScript("frames.length")?.toInt32(), 1)
+        ctx.evaluateScript("scheduleMetrics(); frames.shift()();")
+        XCTAssertNil(ctx.exception)
+        XCTAssertEqual(ctx.evaluateScript("frames.length")?.toInt32(), 0)
+        XCTAssertEqual(ctx.evaluateScript("offsets.join(',')")?.toString(), "0,10,80,140,140,160")
+        XCTAssertEqual(ctx.evaluateScript("reports.join(',')")?.toString(), "false,true,true,true,false,false")
     }
 
     func testLateImageOnlyRechecksVisibleEdgeWhileIdle() throws {

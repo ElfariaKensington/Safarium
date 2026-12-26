@@ -1,5 +1,7 @@
 # Safarium
 
+See the [project map](docs/project-map.md) for the C++ desktop and Swift macOS entry points, gesture paths, platform differences, and targeted tests.
+
 **Safarium** is a native macOS browser built with Swift and AppKit on top of a custom-patched Chromium 158 (CEF) engine. It pairs macOS 26/27 Liquid Glass design, 120 Hz Safari trackpad physics, and built-in tracker protection with Chromium's web compatibility and Chrome extension support.
 
 <p align="center">

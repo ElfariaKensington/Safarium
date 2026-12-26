@@ -1,5 +1,6 @@
 #pragma once
 #include "utf8.hpp"
+#include <charconv>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -110,8 +111,9 @@ struct Json {
                 out += buf;
             } else {
                 char buf[48];
-                std::snprintf(buf, sizeof(buf), "%.6g", nval);
-                out += buf;
+                // Preserve fractional timestamps across a save and reload.
+                const auto result = std::to_chars(buf, buf + sizeof(buf), nval);
+                out.append(buf, result.ptr);
             }
             break;
         }
@@ -287,17 +289,30 @@ struct Json {
         return p.parseValue(out, 0);
     }
 
-    static bool loadFile(const std::string& path, Json& out) {
-        std::ifstream ifs(path);
+    static bool readFile(const std::string& path, std::string& txt) {
+        std::ifstream ifs(path, std::ios::binary);
         if (!ifs) return false;
-        std::string txt((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
-        return parse(txt, out);
+        // Reading the raw stream buffer can throw on an unreadable store
+        // even with stream exceptions disabled. Check the stream's error bits.
+        txt.clear();
+        char buffer[8192];
+        do {
+            ifs.read(buffer, sizeof(buffer));
+            txt.append(buffer, size_t(ifs.gcount()));
+        } while (ifs);
+        return ifs.eof() && !ifs.bad();
+    }
+
+    static bool loadFile(const std::string& path, Json& out) {
+        std::string txt;
+        return readFile(path, txt) && parse(txt, out);
     }
 
     static bool saveFile(const std::string& path, const Json& val, int indent = 2) {
         std::ofstream ofs(path, std::ios::trunc);
         if (!ofs) return false;
         ofs << val.dump(indent) << "\n";
+        ofs.close();
         return ofs.good();
     }
 };

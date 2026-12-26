@@ -133,7 +133,7 @@ public:
         bool isStrongDomainHabit = false;
         bool prefersSearchOverURL = false;
     };
-    SuggestionUsageStore();
+    explicit SuggestionUsageStore(const std::string& storageDir = "");
     void recordURLSelection(const std::string& query, const std::string& url, const std::string& title, bool isPrivate, double now = -1);
     void recordSearchSelection(const std::string& query, const std::string& searchQuery, bool isPrivate, double weight = 1, double now = -1);
     void recordPassiveVisit(const std::string& url, const std::string& title, bool isPrivate, double now = -1);
@@ -152,6 +152,10 @@ public:
 private:
     using Bucket = std::unordered_map<std::string, Entry>;
     using PrefixBuckets = std::unordered_map<std::string, Bucket>;
+    friend class SuggestionEngine;
+    struct PrefixMatches;
+    bool prefersSearchPrefix(const std::string& prefix, double now) const;
+    Boost learnedBoost(const PrefixMatches& matches, const std::string& url, const std::string& host, double now) const;
     struct Intent { double urlScore = 0, searchScore = 0, lastUpdated = 0; };
     std::string filePath_;
     Bucket urlStats_, domainStats_, searchStats_;

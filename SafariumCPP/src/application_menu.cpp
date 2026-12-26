@@ -52,7 +52,10 @@ void SafariumApp::onWindowClosed() {
     unpublishAllDownloadDockProgress();
     recordWindowClosedEntries();
     const bool wasPrimary = primaryWindow_;
-    if (wasPrimary && !(profile_ && profile_->terminating)) saveSession();
+    if (!privateMode_ && auxiliaryWindow_ == AuxiliaryWindow::None && !profile_->terminating) {
+        if (wasPrimary) saveSession();
+        else if (activeTabGroupIndex() != 0) saveCurrentTabGroup();
+    }
     unregisterBrowserWindow();
     if (!wasPrimary && !(profile_ && profile_->terminating)) {
         for (auto* w : profile_->browserWindows) {
@@ -191,7 +194,10 @@ AppLifecycleConfig SafariumApp::configureNativeApplication() {
         child->primaryWindow_ = true;
         openApplicationWindow(child);
     };
-    lifecycle.onWillTerminate = [profile] {
+    // Windows and Linux detach windows before onWillTerminate. Save once
+    // while the complete set is still available, before close callbacks run.
+    auto saveForQuit = [profile] {
+        if (profile->terminating) return;
         SafariumApp* sessionOwner = nullptr;
         for (auto* w : profile->browserWindows) {
             if (w && !w->privateMode_ && w->primaryWindow_) { sessionOwner = w; break; }
@@ -203,6 +209,13 @@ AppLifecycleConfig SafariumApp::configureNativeApplication() {
         }
         if (sessionOwner) sessionOwner->saveSession();
         profile->terminating = true;
+    };
+    lifecycle.onQuitRequested = [saveForQuit] {
+        saveForQuit();
+        return true;
+    };
+    lifecycle.onWillTerminate = [profile, saveForQuit] {
+        saveForQuit();
         profile->aiGate->stop();
         profile->notifications.stop();
     };
@@ -355,10 +368,12 @@ void SafariumApp::installApplicationMenu() {
         result.onAction = [weak, active, privateMode] {
             if (auto profile = weak.lock()) {
                 std::string sourcePage;
-                if (auto* source = active(); source && source->privateMode_ == privateMode &&
+                auto* source = active();
+                if (source && source->privateMode_ == privateMode &&
                     source->bar_.selected >= 0 && source->bar_.selected < int(source->bar_.tabs.size()))
                     sourcePage = source->bar_.tabs[source->bar_.selected].address;
-                auto child = std::make_shared<SafariumApp>(privateMode, profile);
+                auto child = std::make_shared<SafariumApp>(privateMode, profile,
+                    source ? source->activeProfileId_ : ProfileStore::kPersonalId);
                 child->openInitialTabs(false, std::move(sourcePage));
                 if (profile->browserWindows.size() == 1 && !privateMode) child->primaryWindow_ = true;
                 openApplicationWindow(child);
@@ -378,10 +393,11 @@ void SafariumApp::installApplicationMenu() {
         auto profile = weak.lock();
         auto* app = active();
         const bool blockedByPrivate = (app && app->privateMode_);
-        const bool hasEntries = profile && !profile->recentlyClosedEntries.empty() && !blockedByPrivate;
+        const auto* entries = app ? &app->activeClosedEntries() : profile ? &profile->recentlyClosedEntries : nullptr;
+        const bool hasEntries = entries && !entries->empty() && !blockedByPrivate;
         state.enabled = hasEntries;
         if (hasEntries) {
-            switch (profile->recentlyClosedEntries.front().kind) {
+            switch (entries->front().kind) {
                 case RecentlyClosedEntry::Kind::Window:   state.title = "Reopen Last Closed Window"; break;
                 case RecentlyClosedEntry::Kind::TabGroup: state.title = "Reopen Last Closed Tab Group"; break;
                 case RecentlyClosedEntry::Kind::Tab:      state.title = "Reopen Last Closed Tab"; break;
@@ -475,8 +491,7 @@ void SafariumApp::installApplicationMenu() {
                 const std::string pid = p.id;
                 item.onAction = [weak, pid] {
                     if (auto prof = weak.lock()) {
-                        auto child = std::make_shared<SafariumApp>(false, prof);
-                        child->setActiveProfile(pid);
+                        auto child = std::make_shared<SafariumApp>(false, prof, pid);
                         child->openInitialTabs(false);
                         openApplicationWindow(child);
                     }
@@ -651,8 +666,9 @@ void SafariumApp::installApplicationMenu() {
                 std::string host = BrowserSettingsStore::normalizeHost(t.address);
                 return host.empty() ? t.address : host;
             };
-            for (int i = 0; i < int(profile->recentlyClosedEntries.size()); ++i) {
-                const auto& entry = profile->recentlyClosedEntries[i];
+            const auto& entries = curApp ? curApp->activeClosedEntries() : profile->recentlyClosedEntries;
+            for (int i = 0; i < int(entries.size()); ++i) {
+                const auto& entry = entries[i];
                 if (entry.tabs.empty()) continue;
                 auto makeClosedAction = [weak, active, i](std::string title, int subIdx = -1) {
                     AppMenuItem mi;
@@ -699,7 +715,7 @@ void SafariumApp::installApplicationMenu() {
         if (auto* app = active()) {
             if (!app->privateMode_) {
                 items.push_back(separator);
-                for (const auto& entry : app->historyStore_.search("", 15))
+                for (const auto& entry : app->activeHistoryStore().search("", 15))
                     items.push_back(item(entry.title.empty() ? entry.url : entry.title, [url = entry.url](SafariumApp& a) { a.navigateActiveTab(url); }));
             }
         }

@@ -18,7 +18,7 @@ class ProfilesSettingsPane {
 public:
     std::function<void()> onProfilesChanged;
     std::function<void(const std::string& profileId)> onOpenProfileWindow;
-    std::function<void(const std::string& profileId)> onDeleteProfileData;
+    std::function<bool(const std::string& profileId)> onDeleteProfile;
     std::function<void()> onLayoutChanged;
 
     void reset(ProfileStore& store, const BookmarksStore& bookmarks);

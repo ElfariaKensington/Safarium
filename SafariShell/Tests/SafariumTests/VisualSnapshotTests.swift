@@ -7,7 +7,7 @@ import SwiftUI
 /// asserts structural layout invariants (no NaN/negative frames, no subview escaping min-size layouts, text not empty).
 @MainActor
 final class VisualSnapshotTests: HermeticTestCase {
-    static let outDir = NSTemporaryDirectory() + "SafariumTestShots"
+    static let outDir = HermeticTestCase.screenshotDirectory
 
     override func setUp() {
         super.setUp()

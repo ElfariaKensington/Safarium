@@ -1,4 +1,5 @@
 #include "tab_thumbnail_cache.hpp"
+#include "thumbnail_filter.hpp"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -128,30 +129,7 @@ lg::Image downscaleThumbnail(const lg::Image& source, int maxWidth) {
     const int dw = maxWidth;
     const int dh = std::max(1, int(std::lround(double(sh) * double(dw) / double(sw))));
     std::vector<uint8_t> dst(size_t(dw) * size_t(dh) * 4u, 255);
-    const double scaleX = double(sw) / double(dw);
-    const double scaleY = double(sh) / double(dh);
-    for (int y = 0; y < dh; ++y) {
-        const int y0 = std::clamp(int(std::floor(y * scaleY)), 0, sh - 1);
-        const int y1 = std::clamp(std::max(y0 + 1, int(std::ceil((y + 1) * scaleY))), 1, sh);
-        for (int x = 0; x < dw; ++x) {
-            const int x0 = std::clamp(int(std::floor(x * scaleX)), 0, sw - 1);
-            const int x1 = std::clamp(std::max(x0 + 1, int(std::ceil((x + 1) * scaleX))), 1, sw);
-            uint32_t r = 0, g = 0, b = 0, a = 0, n = 0;
-            for (int sy = y0; sy < y1; ++sy) {
-                const uint8_t* row = src.data() + size_t(sy) * size_t(sw) * 4u;
-                for (int sx = x0; sx < x1; ++sx) {
-                    const uint8_t* p = row + size_t(sx) * 4u;
-                    r += p[0]; g += p[1]; b += p[2]; a += p[3];
-                    ++n;
-                }
-            }
-            const size_t di = (size_t(y) * size_t(dw) + size_t(x)) * 4u;
-            dst[di + 0] = uint8_t(r / n);
-            dst[di + 1] = uint8_t(g / n);
-            dst[di + 2] = uint8_t(b / n);
-            dst[di + 3] = uint8_t(a / n);
-        }
-    }
+    downscaleThumbnailPixels(src.data(), size_t(sw) * 4u, sw, sh, dst.data(), dw, dh, false);
     return lg::Image::fromPixels(dw, dh, dst, format);
 }
 

@@ -70,6 +70,24 @@ struct ToolbarGlassBacking::Impl {
     float snapOriginX = 0.f, snapOriginY = 0.f, snapScale = 1.f, snapPpc = 2.f;
     int snapW = 0, snapH = 0;
     lg::Image snapImage;
+
+    // Establish the document and geometry before capturing the unzoomed
+    // frame. The first paint may already have a different scale and origin.
+    void prepare(const FrameParams& p, int w, int h) {
+        const int rows = std::max(16, int(std::ceil((p.webR.y + 140.f) * std::max(1.f, p.pixelScale))));
+        if (slotId == p.slotId && navRevision == p.navRevision && zoomPercent == p.zoomPercent &&
+            texW == w && texH == h && stripH == rows) return;
+        *this = Impl{};
+        slotId = p.slotId;
+        navRevision = p.navRevision;
+        zoomPercent = p.zoomPercent;
+        texW = w;
+        texH = h;
+        stripH = rows;
+        lastVx = p.viewport.x;
+        lastVy = p.viewport.y;
+        lastScale = std::max(1.f, p.viewport.scale);
+    }
 };
 
 inline ToolbarGlassBacking::ToolbarGlassBacking() : impl_(std::make_unique<Impl>()) {}
@@ -82,10 +100,8 @@ inline void ToolbarGlassBacking::beginPinch(const lg::Image& liveFrame, const Fr
     const int w = liveFrame.width(), h = liveFrame.height();
     const float ppc = params.viewport.height > 1.f ? float(h) / params.viewport.height : std::max(1.f, params.pixelScale);
     const float curScale = std::max(1.f, params.viewport.scale);
-    if (s.snapValid && s.slotId == params.slotId && s.navRevision == params.navRevision &&
-        s.zoomPercent == params.zoomPercent && s.snapScale <= 1.005f && s.snapW == w) {
-        return;
-    }
+    s.prepare(params, w, h);
+    if (s.snapValid && s.snapScale <= 1.005f && s.snapW == w) return;
     auto px = liveFrame.pixels();
     const size_t stride = size_t(w) * 4u;
     if (px.size() < stride * size_t(h)) return;
@@ -108,9 +124,6 @@ inline void ToolbarGlassBacking::beginPinch(const lg::Image& liveFrame, const Fr
     s.snapOriginY = params.viewport.y - float(above) / std::max(0.01f, curScale * ppc);
     s.snapScale = curScale;
     s.snapPpc = ppc;
-    s.slotId = params.slotId;
-    s.navRevision = params.navRevision;
-    s.zoomPercent = params.zoomPercent;
 }
 
 inline void ToolbarGlassBacking::updateAndDraw(const lg::Image& liveFrame, const FrameParams& params, lg::DrawList& out) {
@@ -121,23 +134,10 @@ inline void ToolbarGlassBacking::updateAndDraw(const lg::Image& liveFrame, const
     const float dpr = std::max(1.f, params.pixelScale);
     const float ppc = params.viewport.height > 1.f ? float(h) / params.viewport.height : dpr;
     const float scale = std::max(1.f, params.viewport.scale);
-    const int wantStripH = std::max(16, int(std::ceil((params.webR.y + 140.f) * dpr)));
     const size_t stride = size_t(w) * 4u;
 
-    if (s.slotId != params.slotId || s.navRevision != params.navRevision ||
-        s.zoomPercent != params.zoomPercent || s.texW != w || s.texH != h || s.stripH != wantStripH) {
-        reset();
-        s.slotId = params.slotId;
-        s.navRevision = params.navRevision;
-        s.zoomPercent = params.zoomPercent;
-        s.texW = w;
-        s.texH = h;
-        s.stripH = wantStripH;
-        s.lastVx = params.viewport.x;
-        s.lastVy = params.viewport.y;
-        s.lastScale = scale;
-        s.stripPixels.assign(stride * size_t(wantStripH), 0);
-    }
+    s.prepare(params, w, h);
+    if (s.stripPixels.empty()) s.stripPixels.assign(stride * size_t(s.stripH), 0);
 
     if (scale > 1.005f && !s.snapValid) beginPinch(liveFrame, params);
 

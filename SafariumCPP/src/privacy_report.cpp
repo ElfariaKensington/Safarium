@@ -1,4 +1,5 @@
 #include "safarium_app.hpp"
+#include "scroll_units.hpp"
 #include <algorithm>
 #include <cctype>
 #include <tuple>
@@ -67,7 +68,7 @@ bool SafariumApp::privacyReportInput(const InputEvent& ev) {
         return true;
     }
     if (ev.type == InputEvent::Scroll) {
-        float delta = ev.dy * (ev.precise ? 1.f : 44.f);
+        float delta = ev.dy * (scrollUsesPoints(ev) ? 1.f : 44.f);
         if (reportList_.contains({ev.x,ev.y})) reportListScroll_ = clampf(reportListScroll_ - delta, 0, reportListMax_);
         if (reportDetail_.contains({ev.x,ev.y})) reportDetailScroll_ = clampf(reportDetailScroll_ - delta, 0, reportDetailMax_);
         return true;

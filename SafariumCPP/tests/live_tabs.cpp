@@ -6,6 +6,10 @@
 #include "cef_surface_mac.hpp"
 #include "json_lite.hpp"
 #include "notify_live_cases.hpp"
+#include "profile_window_cases.hpp"
+#include "profile_data_cases.hpp"
+#include "page_tool_cases.hpp"
+#include "app_link_cases.hpp"
 #include "trackpad_replay.hpp"
 #include <CoreFoundation/CFRunLoop.h>
 #ifndef _WIN32
@@ -1290,12 +1294,19 @@ static int exerciseTabs(SafariumApp& app, const fs::path& page, Renderer& render
             else drawToolbarSurface(context, reference, hdr.tabRect(0));
             hdr.draw(context, frame, renderer);
             const auto* pill = selected();
-            const auto& expected = reference.glassMain.back();
+            auto expected = reference.glassMain.back();
+            // The compact light pill has a calibrated 262-nit reflection.
+            // Separate and vertical layouts use the stock toolbar surface.
+            if (hdr.tabLayout == "compact") {
+                expected.hdrRestingExposure = 1.29f;
+                expected.hdrRestingRimStrength = .96f;
+                expected.hdrRestingSheenOpacity = .20f;
+            }
             if (!pill || pill->hdrRestingExposure != expected.hdrRestingExposure ||
                 pill->hdrRestingRimStrength != expected.hdrRestingRimStrength ||
                 pill->hdrRestingSheenOpacity != expected.hdrRestingSheenOpacity ||
                 pill->hdrRestingExposure <= 1.f || pill->hdrRestingRimStrength <= 0.f || pill->tintColor.w > .001f)
-                materialFailure = fail("Unfocused address pill must use LiquidGlassCPP's calibrated HDR material");
+                materialFailure = fail("Unfocused address pill has the wrong HDR material for this layout");
             auto holdAddress = InputEvent::signal(InputEvent::MouseDown);
             holdAddress.x = anchor.x;
             holdAddress.y = anchor.y;
@@ -1627,6 +1638,9 @@ static int exerciseTabs(SafariumApp& app, const fs::path& page, Renderer& render
         if (!until([&] { return findLabel("Starts With").x > 0; }))
             return fail("Find match popup did not open");
         special(KeyCode::Escape);
+        if (!app.isFindBarOpen()) return fail("Escape dismissed Find along with its match popup");
+        // Dismissal retains the painted menu for its 150 ms fade.
+        for (int i = 0; i < 10 && findLabel("Starts With").x > 0; ++i) app.tick(1.f / 60);
         if (!app.isFindBarOpen() || findLabel("Starts With").x > 0)
             return fail("Escape should close the match popup before the find bar");
         hit(done.x, done.y);
@@ -2082,7 +2096,12 @@ static int exerciseTabs(SafariumApp& app, const fs::path& page, Renderer& render
         return rect.x == 0.f && rect.y == gesturePageTop && rect.w == 1200.f && rect.h > 0.f && rect.h < 104.f;
     };
     auto hasSplitReveal = [&](const DrawList& frame) {
-        return std::any_of(frame.backdropRects.begin(), frame.backdropRects.end(), isReveal) ||
+        // The spinner gap is painted in the optical backdrop. It must match
+        // the sampled color and must never cover the glass in the foreground.
+        const auto color = chromeColor(frame);
+        return std::any_of(frame.backdropRects.begin(), frame.backdropRects.end(), [&](const auto& rect) {
+                   return isReveal(rect) && (rect.fillColor.w != 1.f || difference(rect.fillColor, color) > .001f);
+               }) ||
                std::any_of(frame.uiMainRects.begin(), frame.uiMainRects.end(), isReveal);
     };
     const auto pageBackground = std::find_if(pulledFrame.backdropRects.begin(), pulledFrame.backdropRects.end(),
@@ -3065,29 +3084,34 @@ static int exerciseTabs(SafariumApp& app, const fs::path& page, Renderer& render
     if (more.x < 0) return fail("Bookmarks sidebar header menu button missing");
     const auto backHeader = headerPoint("sf:chevron.backward");
     if (backHeader.x < 0) return fail("Bookmarks sidebar back button missing");
-    auto headerPress = [&](Vec2 point) {
-        for (const auto& glass : draw().glassOverlay) {
-            const auto& shape = glass.shapes[0];
-            if (glass.shapeCount == 1 && shape.hx == 13 && shape.hy == 13 && shape.radius == 13 &&
-                std::abs(shape.cx - point.x) < 1 && std::abs(shape.cy - point.y) < 1 &&
-                glass.fillColor.w == glassButtonWhiteTint(glass.darkMode).w)
-                return glass.pressAmount;
+    auto headerOpacity = [&](Vec2 point) {
+        for (const auto& rect : draw().uiOverlayRects) {
+            if (rect.w == 26 && rect.h == 26 && rect.radius == 13 &&
+                std::abs(rect.x + 13 - point.x) < 1 && std::abs(rect.y + 13 - point.y) < 1)
+                return rect.fillColor.w;
         }
         return -1.f;
     };
-    if (headerPress(backHeader) != 0 || headerPress(more) != 0)
-        return fail("Bookmarks header buttons must share circular glass at rest");
+    pointer(InputEvent::MouseMove, 400, 420);
+    const float resting = headerOpacity(backHeader);
+    if ((resting != .085f && resting != .11f) || headerOpacity(more) != resting)
+        return fail("Bookmarks header buttons must share the same circular fill at rest");
+    pointer(InputEvent::MouseMove, more.x, more.y);
+    const float hovered = headerOpacity(more);
+    if (hovered <= resting || headerOpacity(backHeader) != resting)
+        return fail("Only the hovered sidebar button should highlight");
     pointer(InputEvent::MouseDown, more.x, more.y);
-    const float headerPressed = headerPress(more);
-    if (headerPressed <= 0 || headerPress(backHeader) != 0)
+    const float headerPressed = headerOpacity(more);
+    if (headerPressed <= hovered || headerOpacity(backHeader) != resting)
         return fail("Only the pressed sidebar button should highlight");
     if (has(draw(), "Show Favorites")) return fail("Sidebar More should wait for mouse up");
     pointer(InputEvent::MouseUp, more.x, more.y);
     if (!has(draw(), "Show Favorites")) return fail("Sidebar More did not activate on mouse up");
     special(KeyCode::Escape);
-    if (headerPress(more) != 0) return fail("Closing More should restore its background");
+    if (headerOpacity(more) != hovered) return fail("Closing More should restore its hover background");
     pointer(InputEvent::MouseDown, backHeader.x, backHeader.y);
-    if (headerPress(backHeader) != headerPressed) return fail("Back and More should share a pressed style");
+    if (headerOpacity(backHeader) != headerPressed || headerOpacity(more) != resting)
+        return fail("Back and More should share a pressed style");
     if (headerPoint("sf:chevron.backward").x < 0) return fail("Sidebar Back should wait for mouse up");
     pointer(InputEvent::MouseUp, backHeader.x, backHeader.y);
     if (headerPoint("sf:chevron.backward").x >= 0) return fail("Sidebar Back did not activate on mouse up");
@@ -3137,7 +3161,7 @@ static int exerciseTabs(SafariumApp& app, const fs::path& page, Renderer& render
     };
     app.setSettingsTab(0);
     app.setSettingsSheetOpen(true);
-    if (!preferenceWindow || preferenceWindow->windowConfig().defaultWidth != 820 ||
+    if (!preferenceWindow || preferenceWindow->windowConfig().defaultWidth != 880 ||
         preferenceWindow->windowConfig().resizable || app.isSettingsSheetOpen())
         return fail("Settings did not create the source independent preferences window");
     preferenceWindow->setSettingsTab(1);
@@ -5475,7 +5499,7 @@ html, body { margin: 0; padding: 0; background: #ffffff; font-family: system-ui,
                 }
 #ifdef __APPLE__
                 if (!safariumVerifyExtensionPullToRefreshGuardForTesting()) {
-                    std::cerr << "SXCEFPullToRefreshOverlay attached spinner inside SXExtensionPopupView!\n";
+                    std::cerr << "CEF attached a duplicate spinner to a page or extension popup\n";
                     return 1;
                 }
 #endif
@@ -6263,13 +6287,16 @@ body{background:#fff;min-height:3600px;}
             dl.clear();
             app.buildDrawList(dl, renderer);
             const std::string p = (shotDir / ("frame_" + std::to_string(step * 2 + sub) + ".png")).string();
-            renderer.captureNextFrameToPNG(p);
-            renderer.renderImmediate(dl, true);
+            if (!renderer.captureNextFrameToPNG(p) || !renderer.renderImmediate(dl, true))
+                return fail("Could not capture a zoomed scroll frame");
             std::this_thread::sleep_for(std::chrono::milliseconds(6));
 
             auto img = loadImageFile(p);
-            if (!img) continue;
+            if (!img || img.width() <= 200 || img.height() < 22)
+                return fail("Missing or undersized zoomed scroll frame");
             auto px = img.pixels();
+            if (px.size() < size_t(img.width()) * 22 * 4)
+                return fail("Could not read toolbar pixels");
             // Measure toolbar open band (y=2..18px, x=40..120px left of pills) and color across top lip
             double sumL = 0, sumSq = 0;
             int cnt = 0, maxChroma = 0;
@@ -7376,6 +7403,55 @@ static int exerciseNativeGestures(SafariumApp& app, Renderer& renderer, const fs
             return fail("Video scroll did not refresh the full-size history frame after settling");
         return 0;
     }
+    if (const auto* mode = std::getenv("SAFARIUM_TEST_NATIVE_GESTURES"); mode && std::string_view(mode) == "tab-colors") {
+        if (!safariumVerifyExtensionPullToRefreshGuardForTesting())
+            return fail("CEF attached a duplicate spinner to a page or extension popup");
+        renderer.resize(2400, 1600, 2);
+        for (bool dark : {false, true}) {
+            const char* name = dark ? "Dark" : "Light";
+            const auto page = dir / (std::string(name) + ".html");
+            std::ofstream(page) << "<!doctype html><title>" << name << "</title>"
+                "<style>html,body{margin:0;height:3000px;background:" << (dark ? "#191919" : "white") <<
+                "}header{position:fixed;inset:0 0 auto;height:52px;background:"
+                << (dark ? "#292929" : "white") << "}</style><header></header>";
+            if (dark) app.toolbar().newTab();
+            app.navigateActiveTab("file://" + page.string());
+            if (!until(name)) return fail("Cannot load contrasting tab");
+            for (int i = 0; i < 120; ++i) {
+                draw();
+                const auto& slot = app.activeWebSlotForTesting();
+                if (slot.frame && slot.pageBackground.w > 0 && (slot.pageBackground.x < .5f) == dark &&
+                    slot.darkPage == dark) break;
+                if (i == 119) return fail("Page colors did not settle");
+            }
+        }
+        for (bool glass : {false, true}) {
+            app.settingsStore().data().refractiveGlassToolbar = glass;
+            for (int i = 0; i < 30; ++i) draw();
+            for (int index : {0, 1}) {
+                app.selectTab(index);
+                // Capture synchronously, before the selected child can send another image.
+                DrawList first;
+                app.buildDrawList(first, renderer);
+                if (first.underlayPunchoutRect.w != 1200 ||
+                    !macUnderlayMatchesPageForTesting(app.nativeWindowHandleForTesting()))
+                    return fail("Warm tab exposed the previous page's background");
+                const auto path = dir / "first-toolbar.png";
+                if (!renderer.captureNextFrameToPNG(path.string()) || !renderer.renderImmediate(first, true))
+                    return fail("Cannot render first toolbar frame");
+                const auto image = loadImageFile(path);
+                if (!image) return fail("Cannot read first toolbar frame");
+                auto pixels = image.pixels();
+                int sum = 0;
+                for (int x = 0; x < image.width(); ++x) sum += pixels[(image.width() * 8 + x) * 4];
+                const int mean = sum / image.width();
+                if ((index == 0 && mean < 175) || (index == 1 && mean > 100))
+                    return fail("First toolbar frame retained the previous tab's tint");
+                for (int i = 0; i < 30; ++i) draw();
+            }
+        }
+        return 0;
+    }
     if (const auto* mode = std::getenv("SAFARIUM_TEST_NATIVE_GESTURES"); mode && std::string_view(mode) == "toolbar") {
         // Two pinned navigation rows cover the moving cards. Inspect the
         // composited frost above the controls, including the return trip.
@@ -7720,7 +7796,8 @@ static int exerciseNativeGestures(SafariumApp& app, Renderer& renderer, const fs
     for (auto name : {"previous", "loading"}) {
         auto file = dir / (std::string(name) + ".html");
         std::ofstream(file) << "<!doctype html><title>" << name << "</title>"
-            "<style>body{margin:0;height:3000px;background:linear-gradient(red,blue)}</style>";
+            "<style>body{margin:0;height:3000px;background:linear-gradient(red,blue)}</style>"
+            "<script>addEventListener('wheel',()=>window.sawWheel=true,{passive:true})</script>";
         app.navigateActiveTab("file://" + file.string());
         if (!until(name)) return fail("Missing native page");
     }
@@ -7894,11 +7971,22 @@ static int exerciseNativeGestures(SafariumApp& app, Renderer& renderer, const fs
     gesture(InputEvent::Scroll, ScrollPhase::Changed, 650);
     for (int i = 0; i < 8; ++i) {
         const auto preview = drawFrame();
-        if (preview.underlayPunchoutRect.x < 600 ||
-            std::none_of(preview.images.begin(), preview.images.end(), [](const auto& cmd) {
-                return cmd.style.layer == ImageLayer::Backdrop && cmd.image.width() == 2400 &&
-                    cmd.frame.h > 600 && cmd.style.clipRect.z > 500;
-            })) return fail("Swipe used an overview thumbnail or replaced the moving live child");
+        // Metal can composite both pages in one frame, with a native child
+        // fallback when the outgoing capture is unavailable. Check each side.
+        const auto hole = preview.underlayPunchoutRect;
+        bool childVisible = hole.x >= 600 && hole.w > 0 && hole.right() == 1200;
+        bool openerVisible = false;
+        for (const auto& cmd : preview.images) {
+            if (cmd.style.layer != ImageLayer::Backdrop || cmd.frame.h < 600 || cmd.frame.w < 1199) continue;
+            if (cmd.image.width() != 2400 || cmd.image.height() < 1496 || !isMeaningfulThumbnailFrame(cmd.image))
+                return fail("Swipe used a blank or reduced-resolution page");
+            if (cmd.frame.x < 0 && cmd.style.clipRect.x == 0 && cmd.style.clipRect.z > 500)
+                openerVisible = true;
+            if (cmd.frame.x >= 600 && cmd.style.clipRect.x == cmd.frame.x &&
+                cmd.style.clipRect.z > 0 && cmd.style.clipRect.x + cmd.style.clipRect.z == 1200)
+                childVisible = true;
+        }
+        if (!openerVisible || !childVisible) return fail("Swipe lost the opener or the moving child");
     }
     gesture(InputEvent::Scroll, ScrollPhase::Ended, 0);
     bool sawCover = false, resumed = false;
@@ -8082,7 +8170,8 @@ static int exerciseNativeGestures(SafariumApp& app, Renderer& renderer, const fs
     }
     gesture(InputEvent::Scroll, ScrollPhase::Ended, 0);
     if (!until("previous")) return fail("Scrolled reload did not finish");
-    app.executeActiveTabJs("requestAnimationFrame(() => document.title = scrollY > 0 ? 'moved' : 'stuck')");
+    // Restoring the previous document's offset alone can also yield a positive scrollY.
+    app.executeActiveTabJs("requestAnimationFrame(() => document.title = window.sawWheel && scrollY > 0 ? 'moved' : 'stuck')");
     if (!until("moved")) return fail("Renderer lost scroll input across reload");
 
     // A typed URL or favorite can replace the native child before OnLoadStart.
@@ -8285,8 +8374,8 @@ static int exerciseDownloads(SafariumApp& app, Renderer& renderer, const fs::pat
     WebEngine::shared().setDownloadsDirectory(dir.string());
     auto& bar = app.toolbar();
     app.setViewport(1200, 800);
-    auto until = [&](auto ready) {
-        auto deadline = std::chrono::steady_clock::now() + 8s;
+    auto until = [&](auto ready, std::chrono::seconds timeout = 8s) {
+        auto deadline = std::chrono::steady_clock::now() + timeout;
         while (std::chrono::steady_clock::now() < deadline) {
             app.tick(.01f);
             // Chromium can report received bytes while the isolated test
@@ -8312,10 +8401,19 @@ static int exerciseDownloads(SafariumApp& app, Renderer& renderer, const fs::pat
                bar.downloads.entries.front().progress < 1.f;
     };
     auto finished = [&](const std::string& name) {
-        if (!until([&] {
-            const auto& entry = bar.downloads.entries.front();
-            return entry.progress == 1.f && entry.receivedBytes == 64 * 16384 && !entry.canceled;
-        })) return false;
+        const auto& entries = bar.downloads.entries;
+        if (entries.empty()) return false;
+        const auto id = entries.front().id;
+        auto interrupted = [&] { return entries.empty() || entries.front().id != id || entries.front().canceled; };
+        // Keep the transfer deadline. Chromium can report all bytes and leave
+        // the row at 99% while the OS finishes processing the downloaded file.
+        if (!until([&] { return interrupted() || entries.front().receivedBytes == 64 * 16384; }) ||
+            interrupted()) return false;
+        if (!until([&] { return interrupted() || entries.front().progress == 1.f; }, 15s)) {
+            std::cerr << "Downloads: All bytes received, still awaiting completion of " << name << '\n';
+            return false;
+        }
+        if (interrupted() || entries.front().receivedBytes != 64 * 16384) return false;
         std::ifstream file(dir / name, std::ios::binary);
         std::string bytes(16384, ' ');
         for (int i = 0; i < 64; ++i)
@@ -8334,7 +8432,7 @@ static int exerciseDownloads(SafariumApp& app, Renderer& renderer, const fs::pat
     app.openHistoryPage();
     if (bar.tabs.size() != 1 || bar.tabs[0].address != "safarium://history")
         return fail("Show All History did not stay in the current tab");
-    if (!finished("attachment.bin")) return fail("Transfer stopped after opening History");
+    if (!finished("attachment.bin")) return fail("Download failed after opening History");
     bar.onAction(BrowserToolbar::Action::Back, -1);
     if (!until(loaded)) return fail("Back from History did not restore the opener");
 
@@ -8379,7 +8477,7 @@ static int exerciseDownloads(SafariumApp& app, Renderer& renderer, const fs::pat
     entries.front().onResumeAttempt();
     auto resume = entries.front().setPaused;
     resume(false);
-    if (!finished("second.bin")) return fail("Transfer stopped after closing the source tab");
+    if (!finished("second.bin")) return fail("Download failed after closing the source tab");
     if (entries.front().id != id || entries.size() != 2)
         return fail("A slow resume restarted the transfer or duplicated the row");
 
@@ -9110,6 +9208,11 @@ int main(int argc, char** argv) {
     safarium::configureUI();
     auto dir = fs::temp_directory_path() / ("SafariumLive-" + std::to_string(std::random_device{}()));
     if (!fs::create_directory(dir) || setenv("SAFARIUM_PROFILE_DIR", dir.c_str(), 1)) return 1;
+    if (argc == 2 && std::string_view(argv[1]) == "--verify-profiles") {
+        const bool ok = exerciseProfileWindows();
+        fs::remove_all(dir);
+        return ok ? 0 : 1;
+    }
     if (argc >= 2 && std::string_view(argv[1]) == "--verify-menu-fade") {
         const int result = exerciseMenuDismissal(argc >= 3 ? fs::path(argv[2]) : fs::path{});
         fs::remove_all(dir);
@@ -9179,6 +9282,13 @@ int main(int argc, char** argv) {
         favorites.push(std::move(item));
     }
     if (!Json::saveFile((dir / "bookmarks-cpp.json").string(), favorites, 0)) return 1;
+    if (const auto* base = std::getenv("SAFARIUM_TEST_PROFILE_DATA")) {
+        // Only the loopback fixture owns and removes the shared profile.
+        const fs::path root(base);
+        if (!root.filename().string().starts_with("SafariumNotify-") ||
+            !fs::equivalent(root.parent_path(), dir.parent_path()) || fs::is_symlink(root) ||
+            setenv("SAFARIUM_PROFILE_DIR", root.c_str(), 1)) return 1;
+    }
     SafariumApp app;
     auto& engine = WebEngine::shared();
     int result = 1;
@@ -9199,12 +9309,18 @@ int main(int argc, char** argv) {
                 return exerciseGlassReflection(app, page, renderer, glassDir);
             if (const char* zoomDir = std::getenv("SAFARIUM_TEST_ZOOM_SCROLL_DIR"))
                 return exerciseZoomScrollFlicker(app, page, renderer, zoomDir);
+            if (std::getenv("SAFARIUM_TEST_ZOOM_SCROLL"))
+                return exerciseZoomScrollFlicker(app, page, renderer, dir / "zoom-scroll");
             if (std::getenv("SAFARIUM_TEST_PINCH_PERF"))
                 return exercisePinchPerf(app, page, renderer);
             if (std::getenv("SAFARIUM_TEST_IDLE_ONLY")) return exerciseIdleFrames(app, page, renderer);
+            if (std::getenv("SAFARIUM_TEST_PIP_ONLY")) return exercisePageTool(app, page, PageTool::PictureInPicture);
+            if (std::getenv("SAFARIUM_TEST_TRANSLATE_ONLY")) return exercisePageTool(app, page, PageTool::Translate);
             if (std::getenv("SAFARIUM_TEST_PROGRESS_ONLY")) return exerciseProgressBarStability(app, renderer);
             if (std::getenv("SAFARIUM_TEST_NESTED_SCROLL_ONLY")) return exerciseNestedScrolling(app, page, renderer);
             if (const char* url = std::getenv("SAFARIUM_FIXTURE_URL")) {
+                if (std::getenv("SAFARIUM_TEST_APP_LINKS")) return exerciseAppLinks(app, renderer, url);
+                if (std::getenv("SAFARIUM_TEST_PROFILE_DATA")) return exerciseProfileWebsiteData(app, renderer, url);
                 if (std::getenv("SAFARIUM_TEST_DOWNLOADS_ONLY")) return exerciseDownloads(app, renderer, dir, url);
                 return exerciseNotifyLive(app, renderer, url);
             }

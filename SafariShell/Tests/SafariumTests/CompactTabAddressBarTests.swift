@@ -1162,15 +1162,24 @@ final class CompactTabAddressBarTests: HermeticTestCase {
         XCTAssertFalse(sdrOutline.isHidden, "Single-tab inner pill must render a crisp hairline outline in light mode")
         let bgAlpha = surface.layer?.backgroundColor.flatMap { NSColor(cgColor: $0)?.alphaComponent } ?? 0
         XCTAssertLessThan(bgAlpha, 0.05, "Single-tab pill must not paint an opaque slab over Liquid Glass")
+        let pageMenu: NSView = try XCTUnwrap(uiPrivate(unwrappedBar, "pageMenuButton"))
+        let reload: NSView = try XCTUnwrap(uiPrivate(unwrappedBar, "hoverReloadButton"))
+        let compactMenuFrame = pageMenu.frame
+        let compactReloadFrame = reload.frame
 
         // Separate/Vertical standalone address bar still hides the outer tab track and uses full 36pt height.
         bar.singleAddressOnlyMode = true
         container.layoutSubtreeIfNeeded()
         XCTAssertTrue(trackBg.isHidden, "Standalone address bar mode must hide the multi-tab outer track")
         XCTAssertEqual(surface.frame.height, SafariMetrics.tabPillHeight, accuracy: 0.1)
+        XCTAssertEqual(pageMenu.frame.minX, 11, accuracy: 0.5)
+        XCTAssertEqual(reload.frame.maxX, surface.bounds.maxX - 11, accuracy: 0.5)
 
         // Switching back to Compact multi-tab mode restores the outer track and nested inner pill.
         bar.singleAddressOnlyMode = false
+        container.layoutSubtreeIfNeeded()
+        XCTAssertEqual(pageMenu.frame, compactMenuFrame)
+        XCTAssertEqual(reload.frame, compactReloadFrame)
         load([item("a", active: true), item("b")])
         XCTAssertFalse(trackBg.isHidden, "Multi-tab mode must show the outer recessed track")
     }

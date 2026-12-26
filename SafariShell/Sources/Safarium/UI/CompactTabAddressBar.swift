@@ -187,8 +187,6 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
     private var activeAudioState: TabAudioState = .none {
         didSet { if oldValue != activeAudioState { updateActiveHoverControls() } }
     }
-    private var compactAudioTrailingConstraint: NSLayoutConstraint?
-    private var standaloneAudioLeadingConstraint: NSLayoutConstraint?
     private let distractionOverlayView = NSView()
     private let distractionIconView = NSImageView()
     private let distractionStatusLabel = NSTextField(labelWithString: "Click an item to hide")
@@ -244,10 +242,9 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
     private var addressTextFieldLeadingConstraint: NSLayoutConstraint?
     private var addressTextFieldTrailingConstraint: NSLayoutConstraint?
     private var editingIconLeadingConstraint: NSLayoutConstraint?
-    private var compactPageMenuTrailingConstraint: NSLayoutConstraint?
+    private var compactPageControls: [NSLayoutConstraint] = []
+    private var standalonePageControls: [NSLayoutConstraint] = []
     private var compactReloadTrailingConstraint: NSLayoutConstraint?
-    private var standalonePageMenuLeadingConstraint: NSLayoutConstraint?
-    private var standaloneReloadTrailingConstraint: NSLayoutConstraint?
 
     /// Safari hover-locked tab close state (`06_close_inactive.png`): when closing a tab via its mouse `×` button,
     /// keep remaining tab widths frozen until the pointer leaves the tab bar so the next `×` slides under the cursor.
@@ -819,10 +816,7 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
         let compactReloadTrailing = hoverReloadButton.trailingAnchor.constraint(equalTo: pageMenuButton.leadingAnchor, constant: -8)
         let standalonePageLeading = pageMenuButton.leadingAnchor.constraint(equalTo: activePillSurfaceView.leadingAnchor, constant: 11)
         let standaloneReloadTrailing = hoverReloadButton.trailingAnchor.constraint(equalTo: activePillSurfaceView.trailingAnchor, constant: -11)
-        self.compactPageMenuTrailingConstraint = compactPageTrailing
         self.compactReloadTrailingConstraint = compactReloadTrailing
-        self.standalonePageMenuLeadingConstraint = standalonePageLeading
-        self.standaloneReloadTrailingConstraint = standaloneReloadTrailing
 
         distractionBadgeButton.translatesAutoresizingMaskIntoConstraints = false
         distractionBadgeButton.wantsLayer = true
@@ -854,8 +848,8 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
         activePillSurfaceView.addSubview(audioButton)
         let compactAudioTrailing = audioButton.trailingAnchor.constraint(equalTo: pageMenuButton.leadingAnchor, constant: -6)
         let standaloneAudioLeading = audioButton.leadingAnchor.constraint(equalTo: pageMenuButton.trailingAnchor, constant: 6)
-        self.compactAudioTrailingConstraint = compactAudioTrailing
-        self.standaloneAudioLeadingConstraint = standaloneAudioLeading
+        compactPageControls = [compactPageTrailing, compactReloadTrailing, compactBadgeTrailing, compactAudioTrailing]
+        standalonePageControls = [standalonePageLeading, standaloneReloadTrailing, standaloneBadgeLeading, standaloneAudioLeading]
         NSLayoutConstraint.activate([
             compactAudioTrailing,
             audioButton.centerYAnchor.constraint(equalTo: activePillSurfaceView.centerYAnchor),
@@ -1511,14 +1505,12 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
         // Exact macOS 27.3 Safari layout split (`sep3_unfoc` & `vert3` vs `c1_hover` & `c5_hover_act`):
         // - Separate / Vertical (`singleAddressOnlyMode`): Page Menu on LEFT, Reload ALWAYS visible on RIGHT (or Stop X).
         // - Compact mode: Page Menu on RIGHT, Reload appears ONLY on hover directly left of Page Menu.
-        compactPageMenuTrailingConstraint?.isActive = !isStandalone
-        compactReloadTrailingConstraint?.isActive = !isStandalone
-        standalonePageMenuLeadingConstraint?.isActive = isStandalone
-        standaloneReloadTrailingConstraint?.isActive = isStandalone
-        compactBadgeTrailingConstraint?.isActive = !isStandalone
-        standaloneBadgeLeadingConstraint?.isActive = isStandalone
-        compactAudioTrailingConstraint?.isActive = !isStandalone
-        standaloneAudioLeadingConstraint?.isActive = isStandalone
+        // Never pin the fixed-width controls to both edges during a mode switch.
+        let incoming = isStandalone ? standalonePageControls : compactPageControls
+        if incoming.first?.isActive == false {
+            NSLayoutConstraint.deactivate(isStandalone ? compactPageControls : standalonePageControls)
+            NSLayoutConstraint.activate(incoming)
+        }
         let showAudio = activeAudioState != .none && !hidePageControls && !isEditingAddress && !isDistractionControlActive
         audioButton.isHidden = !showAudio
         if showAudio {

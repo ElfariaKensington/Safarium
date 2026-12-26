@@ -1,5 +1,5 @@
 #include "browsing_stores.hpp"
-#include "json_lite.hpp"
+#include "store_json.hpp"
 
 #include <algorithm>
 #include <array>
@@ -16,6 +16,7 @@
 #include <random>
 #include <set>
 #include <sstream>
+#include <string_view>
 #include <unordered_set>
 #ifdef _WIN32
 #include <windows.h>
@@ -237,7 +238,7 @@ bool HistoryStore::save() const {
         obj["lastVisited"] = Json(e.lastVisitedUnix - kCFAbsoluteTimeEpochOffset);
         arr.push(std::move(obj));
     }
-    return Json::saveFile(filePath_, arr, 0);
+    return saveStoreJson(filePath_, arr, 0);
 }
 
 void HistoryStore::recordVisit(const std::string& url, const std::string& title) {
@@ -496,13 +497,7 @@ bool BookmarksStore::save() const {
         if (!r.description.empty()) obj["description"] = Json(r.description);
         arr.push(std::move(obj));
     }
-    const auto temporary = filePath_ + ".tmp";
-    if (Json::saveFile(temporary,arr,2)) {
-        std::filesystem::rename(temporary,filePath_,ec);
-        if (!ec) return true;
-    }
-    std::filesystem::remove(temporary,ec);
-    return false;
+    return saveStoreJson(filePath_, arr);
 }
 
 // AssetLoader.canonicalFavoriteHomepageKeys treats only root and locale
@@ -950,8 +945,8 @@ bool SuggestionUsageStore::isLowQualitySuggestionURL(const std::string& url) {
     return dot != std::string::npos && extensions.contains(path.substr(dot + 1));
 }
 
-SuggestionUsageStore::SuggestionUsageStore()
-    : filePath_(BrowserSettingsStore::appSupportDir() + "/suggestion-usage.json") { load(); }
+SuggestionUsageStore::SuggestionUsageStore(const std::string& storageDir)
+    : filePath_((storageDir.empty() ? BrowserSettingsStore::appSupportDir() : storageDir) + "/suggestion-usage.json") { load(); }
 
 void SuggestionUsageStore::bump(Bucket& bucket, const std::string& key, double weight,
                                 const std::string& display, const std::string& title, double now) {
@@ -1058,30 +1053,61 @@ void SuggestionUsageStore::updateStoredTitle(const std::string& url, const std::
 }
 
 bool SuggestionUsageStore::prefersSearchIntent(const std::string& query, double now) const {
-    auto it = intentStats_.find(usagePrefix(query));
+    return prefersSearchPrefix(usagePrefix(query), now);
+}
+
+bool SuggestionUsageStore::prefersSearchPrefix(const std::string& prefix, double now) const {
+    auto it = intentStats_.find(prefix);
     if (it == intentStats_.end()) return false;
     now = usageNow(now);
     double search = usageDecay(it->second.searchScore, it->second.lastUpdated, now);
     return search >= 1.35 && search > usageDecay(it->second.urlScore, it->second.lastUpdated, now) * 1.55;
 }
+
+// Index matching aliases once per query. The store owns the keys and entries.
+struct SuggestionUsageStore::PrefixMatches {
+    std::string prefix;
+    const Bucket* exact = nullptr;
+    std::unordered_multimap<std::string_view, const Entry*> longer;
+
+    PrefixMatches(const SuggestionUsageStore* usage, const std::string& query) {
+        if (!usage) return;
+        prefix = usagePrefix(query);
+        if (prefix.empty()) return;
+        for (const auto& [p, bucket] : usage->prefixURLStats_) {
+            if (p == prefix) exact = &bucket;
+            else if (p.starts_with(prefix)) {
+                for (const auto& [key, entry] : bucket) longer.emplace(key, &entry);
+            }
+        }
+    }
+    bool empty() const { return !exact && longer.empty(); }
+};
+
 SuggestionUsageStore::Boost SuggestionUsageStore::learnedBoost(const std::string& query, const std::string& url, double now) const {
+    return learnedBoost(PrefixMatches(this, query), url, BrowserSettingsStore::normalizeHost(url), now);
+}
+
+SuggestionUsageStore::Boost SuggestionUsageStore::learnedBoost(const PrefixMatches& matches, const std::string& url,
+                                                               const std::string& host, double now) const {
     Boost boost;
     now = usageNow(now);
-    auto key = normalizeURLKey(url), prefix = usagePrefix(query), host = BrowserSettingsStore::normalizeHost(url);
+    const auto key = normalizeURLKey(url);
     auto score = [&](const Bucket& bucket, const std::string& k) {
         auto it = bucket.find(k);
         return it == bucket.end() ? 0.0 : usageDecay(it->second.score, it->second.lastSelected, now);
     };
-    boost.prefersSearchOverURL = prefersSearchIntent(query, now);
-    if (!prefix.empty()) {
-        auto exact = prefixURLStats_.find(prefix);
-        if (exact != prefixURLStats_.end() && exact->second.contains(key)) {
-            double value = score(exact->second, key);
+    boost.prefersSearchOverURL = prefersSearchPrefix(matches.prefix, now);
+    if (!matches.empty()) {
+        if (matches.exact && matches.exact->contains(key)) {
+            double value = score(*matches.exact, key);
             if (value > 0.05) boost.totalScore += std::min(1650.0, 450 + std::log2(value + 1) * 540);
             boost.hasStrongPrefixMatch = value >= 0.70;
         } else {
             double best = 0;
-            for (const auto& [p, bucket] : prefixURLStats_) if (p.size() > prefix.size() && p.starts_with(prefix)) best = std::max(best, score(bucket, key));
+            const auto [first, last] = matches.longer.equal_range(key);
+            for (auto it = first; it != last; ++it)
+                best = std::max(best, usageDecay(it->second->score, it->second->lastSelected, now));
             if (best > 0.15) boost.totalScore += std::min(700.0, 190 + std::log2(best + 1) * 250);
             boost.hasStrongPrefixMatch = best >= 1.35;
         }
@@ -1206,11 +1232,7 @@ void SuggestionUsageStore::save() const {
     root["prefixIntentStats"] = std::move(intents);
     std::error_code ec;
     std::filesystem::create_directories(std::filesystem::path(filePath_).parent_path(), ec);
-    const auto temporary = filePath_ + ".tmp";
-    if (Json::saveFile(temporary, root, -1)) {
-        std::filesystem::rename(temporary, filePath_, ec);
-    }
-    std::filesystem::remove(temporary, ec);
+    saveStoreJson(filePath_, root, -1);
 }
 void SuggestionUsageStore::load() {
     Json root;
@@ -1248,27 +1270,30 @@ std::vector<OmniboxSuggestion> SuggestionEngine::suggest(
     auto query = rawQuery.substr(start, rawQuery.find_last_not_of(" \t\n\r") - start + 1);
     auto q = searchKey(query);
     if (isPrivate) usage = nullptr;
-    const bool prefersSearch = usage && usage->prefersSearchIntent(query);
+    const SuggestionUsageStore::PrefixMatches aliases(usage, query);
+    const bool prefersSearch = usage && usage->prefersSearchPrefix(aliases.prefix, -1);
     std::vector<OmniboxSuggestion> matches, switches;
     OmniboxSuggestion top;
     auto consider = [&](SuggestionKind kind, const std::string& title, const std::string& url,
                         double bonus, uint64_t slotId = 0, bool active = false) {
         if (!url.starts_with("https://") && !url.starts_with("http://")) return;
+        auto lowerTitle = searchKey(title);
+        auto lowerURL = searchKey(url);
+        const bool matchesText = lowerTitle.find(q) != std::wstring::npos || lowerURL.find(q) != std::wstring::npos;
+        if (!matchesText && aliases.empty()) return;
         auto host = BrowserSettingsStore::normalizeHost(url);
         if (host.empty()) return;
         if (usage && !SuggestionUsageStore::extractedSearchQuery(url).empty()) return;
         if (usage && SuggestionUsageStore::isLowQualitySuggestionURL(url) &&
             kind == SuggestionKind::History && usageQuery(query).find(host) == std::string::npos) return;
-        const auto learned = usage ? usage->learnedBoost(query, url) : SuggestionUsageStore::Boost{};
-        auto lowerTitle = searchKey(title);
-        auto lowerURL = searchKey(url);
+        const auto learned = usage ? usage->learnedBoost(aliases, url, host, -1) : SuggestionUsageStore::Boost{};
         auto display = url.substr(url.find("://") + 3);
         if (display.starts_with("www.")) display.erase(0, 4);
         auto lowerDisplay = std::wstring_view(lowerURL).substr(lowerURL.find(L"://") + 3);
         if (lowerDisplay.starts_with(L"www.")) lowerDisplay.remove_prefix(4);
         bool prefix = lowerDisplay.starts_with(q) || lowerURL.starts_with(q) || lowerTitle.starts_with(q);
         const bool strongPrefix = learned.hasStrongPrefixMatch;
-        if (!prefix && !strongPrefix && lowerTitle.find(q) == std::wstring::npos && lowerURL.find(q) == std::wstring::npos) return;
+        if (!matchesText && !strongPrefix) return;
         // The native C++ match scores use a tenfold smaller scale than the Swift scorer.
         double score = (prefix ? 100.0 : strongPrefix ? 70.0 : 50.0) + bonus + learned.totalScore / 10.0;
         if ((prefix || strongPrefix) && score > top.score && (strongPrefix || query.find(' ') == std::string::npos) &&
@@ -1360,7 +1385,7 @@ bool DistractionControlStore::save() const {
         for (const auto& s : sels) arr.push(Json(s));
         root[host] = std::move(arr);
     }
-    return Json::saveFile(filePath_, root, 2);
+    return saveStoreJson(filePath_, root);
 }
 
 void DistractionControlStore::addSelector(const std::string& host, const std::string& cssSelector) {
@@ -1681,7 +1706,7 @@ namespace {
 constexpr const char* notifyFrequencies[] = {"Minutes", "Hours", "Days", "Weeks", "Months"};
 constexpr const char* notifyOperations[] = {"changes", "contains", "doesNotContain", "equals", "above", "atLeast", "below", "atMost", "clockAtLeast", "clockAtMost"};
 
-std::string notifyUUID() {
+std::string storeUUID() {
     std::array<unsigned char, 16> bytes{};
     std::random_device random;
     for (auto& byte : bytes) byte = static_cast<unsigned char>(random());
@@ -1820,7 +1845,7 @@ bool decodeNotifyTask(const Json& obj, NotifyMeTask& task) {
     task.createdAt = obj.get("createdAt").asDouble();
     if (task.url.empty() || !std::isfinite(task.createdAt)) return false;
     if (!obj.has("schedule")) {
-        if (task.id.empty()) task.id = notifyUUID();
+        if (task.id.empty()) task.id = storeUUID();
         return true; // Previous C++ format had only the above five fields.
     }
 
@@ -2000,11 +2025,11 @@ bool NotifyMeStore::load() {
         storageError_ = false;
         return false;
     }
-    std::ifstream file(filePath_, std::ios::binary);
-    const std::string bytes((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+    std::string bytes;
+    if (!Json::readFile(filePath_, bytes)) { storageError_ = true; return false; }
     Json root;
     Json::Parser parser{bytes, 0};
-    if (!file || !parser.parseValue(root, 0) || !root.isArray()) {
+    if (!parser.parseValue(root, 0) || !root.isArray()) {
         storageError_ = true;
         return false;
     }
@@ -2050,7 +2075,7 @@ bool NotifyMeStore::persist(const std::vector<NotifyMeTask>& tasks) const {
     Json arr = Json::array();
     for (const auto& task : tasks) arr.push(encodeNotifyTask(task));
     auto temporary = destination;
-    temporary += ".tmp-" + notifyUUID();
+    temporary += ".tmp-" + storeUUID();
     std::ofstream file(temporary, std::ios::binary | std::ios::trunc);
     file.imbue(std::locale::classic());
     writeNotifyJson(file, arr);
@@ -2084,7 +2109,7 @@ std::vector<NotifyMeTask> NotifyMeStore::tasksForURL(const std::string& url) con
 void NotifyMeStore::addTask(const std::string& url, const std::string& prompt) {
     if (url.empty()) return;
     NotifyMeTask task;
-    task.id = notifyUUID();
+    task.id = storeUUID();
     task.url = url;
     task.prompt = prompt;
     task.createdAt = nowUnix();
@@ -2121,7 +2146,7 @@ std::optional<NotifyMeTask> NotifyMeStore::saveTask(NotifyMeTask task, double no
     if (editing) {
         *current = task;
     } else {
-        task.id = notifyUUID();
+        task.id = storeUUID();
         updated.push_back(task);
     }
     if (!persist(updated)) return std::nullopt;
@@ -2234,18 +2259,18 @@ TabGroupStore::TabGroupStore(const std::string& storageDir) {
 }
 
 bool TabGroupStore::load() {
-    std::ifstream in(filePath_);
-    if (!in) return false;
-    std::string raw((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
     Json root;
-    if (!Json::parse(raw, root) || !root.isObject()) return false;
+    if (!Json::loadFile(filePath_, root) || !root.isObject()) return false;
     groups_.clear();
     if (root.has("activeIndex")) activeIndex_ = root["activeIndex"].asInt(0);
     if (root.has("groups") && root["groups"].isArray()) {
+        std::set<std::string> ids;
         for (auto& g : root["groups"].aval) {
             if (!g.isObject()) continue;
             TabGroupRecord rec;
             rec.id = g.has("id") ? g["id"].asString() : "";
+            // The old size-and-second IDs could repeat after a quick delete/create.
+            if (!rec.id.empty() && !ids.insert(rec.id).second) rec.id = "grp-" + storeUUID();
             rec.name = g.has("name") ? g["name"].asString("Group") : "Group";
             rec.selectedIdx = g.has("selectedIdx") ? g["selectedIdx"].asInt(0) : 0;
             if (g.has("tabs") && g["tabs"].isArray()) {
@@ -2323,10 +2348,7 @@ bool TabGroupStore::save() const {
         arr.push(std::move(go));
     }
     root["groups"] = std::move(arr);
-    std::ofstream out(filePath_);
-    if (!out) return false;
-    out << root.dump(2);
-    return true;
+    return saveStoreJson(filePath_, root);
 }
 
 void TabGroupStore::setActiveIndex(int idx) {
@@ -2337,7 +2359,7 @@ void TabGroupStore::setActiveIndex(int idx) {
 
 int TabGroupStore::createGroup(const std::string& name, const std::vector<TabGroupTab>& initialTabs) {
     TabGroupRecord rec;
-    rec.id = "grp-" + std::to_string(groups_.size() + 1) + "-" + std::to_string((long long)std::time(nullptr));
+    rec.id = "grp-" + storeUUID();
     rec.name = name.empty() ? "Untitled Group" : name;
     rec.tabs = initialTabs;
     rec.selectedIdx = 0;
@@ -2368,11 +2390,8 @@ DownloadsStore::DownloadsStore() {
 }
 
 bool DownloadsStore::load() {
-    std::ifstream in(filePath_);
-    if (!in) return false;
-    std::string raw((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
     Json root;
-    if (!Json::parse(raw, root) || !root.isArray()) return false;
+    if (!Json::loadFile(filePath_, root) || !root.isArray()) return false;
     entries_.clear();
     for (auto& item : root.aval) {
         if (!item.isObject()) continue;
@@ -2396,10 +2415,7 @@ bool DownloadsStore::save() const {
         o["complete"] = e.complete;
         arr.push(std::move(o));
     }
-    std::ofstream out(filePath_);
-    if (!out) return false;
-    out << arr.dump(2);
-    return true;
+    return saveStoreJson(filePath_, arr);
 }
 
 void DownloadsStore::recordDownload(const std::string& name, const std::string& detail,

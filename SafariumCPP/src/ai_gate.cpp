@@ -1,4 +1,5 @@
 #include "ai_gate.hpp"
+#include "utf8.hpp"
 #include <algorithm>
 #include <chrono>
 #include <filesystem>
@@ -12,7 +13,7 @@ double now(){return std::chrono::duration<double>(std::chrono::system_clock::now
 std::string pathText(const fs::path& p){auto s=p.u8string();return {s.begin(),s.end()};}
 std::string clean(std::string s,size_t limit){
     std::erase_if(s,[](unsigned char c){return c<32||c==127;});
-    if(s.size()>limit){s.resize(limit);while(!s.empty()&&(static_cast<unsigned char>(s.back())&0xc0)==0x80)s.pop_back();}
+    truncateUtf8(s,limit);
     return s;
 }
 bool waiting(const std::shared_ptr<AIGateRequest>& request){std::lock_guard lock(request->mutex);return !request->response;}

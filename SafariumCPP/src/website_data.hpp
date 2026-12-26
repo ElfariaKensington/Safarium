@@ -49,6 +49,9 @@ public:
     bool removeAllRecords();
     std::string emptyState() const;
 
+protected:
+    void resetRecords();
+
 private:
     struct State;
     std::shared_ptr<State> state_;

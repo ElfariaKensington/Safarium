@@ -71,4 +71,13 @@ inline void runWebsiteDataTests() {
     check(sheet.isOpen() && sheet.allRecords().size()==3, "Opening the sheet automatically loads records");
     auto escape=lg::InputEvent::signal(lg::InputEvent::KeyDown); escape.keyCode=lg::KeyCode::Escape;
     check(sheet.input(escape) && !sheet.isOpen(), "Escape dismisses the website data sheet");
+    sheet.fetchRecords=[&](auto completion) { late=std::move(completion); };
+    sheet.open();
+    sheet.input(escape);
+    sheet.fetchRecords=[](auto completion) { completion({{"work.example", 1, true, false}}); };
+    sheet.open();
+    late(initial);
+    check(!sheet.isLoading() && sheet.allRecords().size()==1 && sheet.allRecords().front().domain=="work.example",
+          "Reopened website data ignores a late result from the previous profile");
+    sheet.dismiss();
 }

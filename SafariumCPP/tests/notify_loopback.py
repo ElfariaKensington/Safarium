@@ -30,6 +30,11 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
     def do_GET(self):
+        if self.path == "/app-link":
+            self.send_response(302)
+            self.send_header("Location", "fixture-app://connector/oauth_callback?state=return-marker%2B1&scope=a%20b#done")
+            self.end_headers()
+            return
         if self.path == "/redirect":
             self.send_response(302)
             self.send_header("Location", "/attachment")
@@ -116,6 +121,15 @@ def main(command):
                            SAFARIUM_FIXTURE_URL=f"http://127.0.0.1:{server.server_port}/index.html")
                 if env.get("SAFARIUM_TEST_EXTENSIONS_ONLY"):
                     env["SAFARIUM_EXTENSION_FIXTURE"] = env.pop("SAFARIUM_FIXTURE_URL")
+                if env.get("SAFARIUM_TEST_PROFILE_DATA"):
+                    # Keep the origin and disposable profile stable across real CEF shutdowns.
+                    env["SAFARIUM_TEST_PROFILE_DATA"] = profile
+                    for phase in ("seed", "clear", "verify", "reopen"):
+                        env["SAFARIUM_TEST_PROFILE_PHASE"] = phase
+                        result = subprocess.run(command, env=env, check=False)
+                        if result.returncode:
+                            return result.returncode
+                    return 0
                 return subprocess.run(command, env=env, check=False).returncode
             finally:
                 server.shutdown()

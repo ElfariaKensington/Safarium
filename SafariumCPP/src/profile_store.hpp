@@ -31,8 +31,8 @@ struct ProfileSymbolEntry {
 
 // Cross-platform Safari 27-compatible Profiles store persisted in <appSupportDir>/profiles.json.
 // "personal" always maps directly to <appSupportDir> so enabling Profiles preserves existing user data.
-// Secondary profiles store isolated history, tab groups, distraction rules, session, and CEF cache
-// under <appSupportDir>/Profiles/<id>.
+// Secondary browser stores live under <appSupportDir>/Profiles/<id>.
+// CEF manages a separate cache directly under its root for each profile.
 class ProfileStore {
 public:
     static constexpr const char* kPersonalId = "personal";
@@ -40,13 +40,14 @@ public:
     static const std::vector<ProfilePaletteEntry>& colorPalette();
     static const std::vector<ProfileSymbolEntry>& symbolPalette();
     static std::string sanitizeId(const std::string& raw);
+    static std::string cacheName(const std::string& id) { return "Safarium-" + id; }
 
     explicit ProfileStore(const std::string& storageDir = "");
 
     bool load();
     bool save() const;
 
-    bool isEnabled() const { return enabled_ && profiles_.size() > 1; }
+    bool isEnabled() const { return enabled_; }
     const std::vector<BrowserProfileConfig>& profiles() const { return profiles_; }
     const std::string& defaultProfileId() const { return defaultProfileId_; }
     uint64_t revision() const { return revision_; }
@@ -55,10 +56,10 @@ public:
     const BrowserProfileConfig* activeOrDefault(const std::string& id) const;
 
     // Enables Profiles and creates the Personal profile from current browser settings if absent.
-    // Returns the Personal profile ID.
+    // Returns the Personal profile ID, or an empty string on save failure.
     std::string startUsingProfiles();
 
-    // Creates a new secondary profile, prepares its isolated directory, saves, and returns its ID.
+    // Creates a secondary profile and returns its ID, or an empty string on failure.
     std::string createProfile(const std::string& name,
                               const std::string& symbol = "sf:briefcase.fill",
                               uint32_t colorHex = 0xAF52DE,
@@ -68,9 +69,10 @@ public:
     bool setExtensionEnabled(const std::string& profileId, const std::string& extensionId, bool enabled);
     bool isExtensionEnabled(const std::string& profileId, const std::string& extensionId) const;
 
-    // Deletes a profile (cannot delete "personal" while other profiles exist; deleting the last
-    // secondary profile optionally keeps Personal active). Removes its isolated storage directory.
+    // Only secondary profiles can be removed. Keep Personal when the last one is deleted.
     bool deleteProfile(const std::string& id);
+    // Only run before opening secondary CEF contexts or after CefShutdown.
+    bool finishPendingDeletions();
 
     // Resets Profiles back to disabled state when only Personal remains or when requested.
     bool disableProfiles();
@@ -85,8 +87,11 @@ private:
     bool enabled_ = false;
     std::string defaultProfileId_ = kPersonalId;
     std::vector<BrowserProfileConfig> profiles_;
+    std::set<std::string> pendingDeletions_;
     uint64_t revision_ = 0;
 
+    void ensurePersonal();
+    bool saveProfileList(ProfileStore&& next);
     std::string generateUniqueId(const std::string& name) const;
 };
 

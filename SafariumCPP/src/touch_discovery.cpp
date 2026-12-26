@@ -1,5 +1,6 @@
 #include "touch_discovery.hpp"
 #include "json_lite.hpp"
+#include "utf8.hpp"
 
 #include <algorithm>
 #include <charconv>
@@ -110,15 +111,10 @@ std::string normalizeDescription(std::string_view raw) {
             out += static_cast<char>(c);
             lastSpace = false;
         }
-        if (out.size() >= 280) break;
+        if (out.size() > 280) break;
     }
+    truncateUtf8(out, 280);
     while (!out.empty() && out.back() == ' ') out.pop_back();
-    // Never split a multi-byte UTF-8 sequence when capped.
-    while (!out.empty() && (static_cast<unsigned char>(out.back()) & 0xC0) == 0x80) out.pop_back();
-    if (!out.empty()) {
-        unsigned char lead = static_cast<unsigned char>(out.back());
-        if (lead >= 0xC0) out.pop_back();
-    }
     return out;
 }
 

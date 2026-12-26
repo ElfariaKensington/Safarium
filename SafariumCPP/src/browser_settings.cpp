@@ -1,5 +1,5 @@
 #include "browser_settings.hpp"
-#include "json_lite.hpp"
+#include "store_json.hpp"
 #include "SXPrivacyEngine.h"
 
 #include <algorithm>
@@ -602,7 +602,7 @@ bool BrowserSettingsStore::save() const {
     }
     root["perSite"] = std::move(perSite);
 
-    return Json::saveFile(filePath_, root, 2);
+    return saveStoreJson(filePath_, root);
 }
 
 } // namespace safarium

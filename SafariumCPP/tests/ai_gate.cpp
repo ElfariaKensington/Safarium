@@ -27,7 +27,11 @@ int main() {
     Json discovery;
     if(!Json::loadFile((directory/"gate.json").string(),discovery))return finish(3);
     auto endpoint=discovery.get("endpoint").asString();
-    const AIGate::List tabs=[] {return std::vector<AIGate::WindowMetadata>{{1,true,{{7,"Fixture","https://example.test",true,false}}}};};
+    const auto fullTitle=std::string(76,'a')+"🌍";
+    const auto shortTitle=std::string(79,'b');
+    const AIGate::List tabs=[&] {return std::vector<AIGate::WindowMetadata>{{1,true,{
+        {7,fullTitle+" more","https://example.test",true,false},
+        {8,shortTitle+"é","https://other.test",false,false}}}};};
     bool prompted=false;
     const AIGate::Prompt consent=[&](const auto&,auto decide){prompted=true;decide(true,true);return true;};
     auto request=[&](std::string command,std::string token={}) {
@@ -44,6 +48,13 @@ int main() {
     const auto token=connected->body.substr(6,48);
     auto listed=request("tabs",token);
     if(!listed||listed->status!=200||listed->body.find("https://example.test")==std::string::npos)return finish(5);
+    Json response;
+    if (!Json::parse(listed->body, response) || response.get("windows").aval.size()!=1) return finish(9);
+    const auto& items=response.get("windows").aval.front().get("tabs").aval;
+    if(items.size()!=2 || items[0].get("title").sval!=fullTitle || items[1].get("title").sval!=shortTitle) {
+        std::cerr<<"Tab titles must end on a complete UTF-8 character\n";
+        return finish(10);
+    }
     if(!gate->revokeAll()||gate->connectedCount()!=0)return finish(6);
     auto revoked=request("tabs",token);
     if(!revoked||revoked->status!=401)return finish(7);

@@ -80,14 +80,14 @@ void SafariumApp::configureHistoryPage() {
 void SafariumApp::syncHistoryOutline() {
     auto today=dayKey(localDate(notificationTime()));
     auto query=trimmed(historySearchEdit_.text);
-    if(historyOutlineRevision_==historyStore_.revision() && query==historyOutlineQuery_ && today==historyOutlineDay_) return;
+    if(historyOutlineRevision_==activeHistoryStore().revision() && query==historyOutlineQuery_ && today==historyOutlineDay_) return;
     bool searchChanged=query!=historyOutlineQuery_;
     historyOutlineQuery_=query;
     historyOutlineDay_=today;
-    historyOutlineRevision_=historyStore_.revision();
+    historyOutlineRevision_=activeHistoryStore().revision();
     std::vector<OutlineNode> groups;
     std::unordered_map<std::string,size_t> index;
-    const auto results=historyStore_.search(query,historyStore_.entries().size());
+    const auto results=activeHistoryStore().search(query,activeHistoryStore().entries().size());
     for(const auto& entry:results) {
         auto date=localDate(entry.lastVisitedUnix);
         auto key=dayKey(date);
@@ -143,8 +143,8 @@ void SafariumApp::removeHistorySelection(const std::vector<std::string>& ids) {
         }
     }
     std::vector<std::string> urls(selected.begin(),selected.end());
-    if(!urls.empty()&&historyStore_.removeURLs(urls)) {
-        profile_->suggestionUsage.removeURLs(urls);
+    if(!urls.empty()&&activeHistoryStore().removeURLs(urls)) {
+        activeSuggestionUsage().removeURLs(urls);
         savedPagesChanged();
         syncHistoryOutline();
     }
@@ -196,7 +196,7 @@ bool SafariumApp::historyPageInput(const InputEvent& ev) {
             return true;
         }
         historySearchFocused_=false;
-        if(historyClearBtnRect_.contains(point)&&!historyStore_.entries().empty()) {
+        if(historyClearBtnRect_.contains(point)&&!activeHistoryStore().entries().empty()) {
             historyClearPressed_=true;
             return true;
         }
@@ -212,7 +212,7 @@ bool SafariumApp::historyPageInput(const InputEvent& ev) {
     }
     if(ev.type==E::MouseUp&&historyClearPressed_) {
         historyClearPressed_=false;
-        if(historyClearBtnRect_.contains(point)&&!historyStore_.entries().empty()) setClearHistorySheetOpen(true);
+        if(historyClearBtnRect_.contains(point)&&!activeHistoryStore().entries().empty()) setClearHistorySheetOpen(true);
         return true;
     }
     if(ev.type==E::MouseMove&&historySearchEdit_.mouseSelecting) {
@@ -253,7 +253,7 @@ void SafariumApp::drawHistoryPage(const ElementContext& ctx,DrawList& out,Render
 
     historySearchRect_={cb.right()-210,center-12,190,24};
     historyClearBtnRect_={historySearchRect_.x-122,center-12,112,24};
-    const bool enabled=!historyStore_.entries().empty();
+    const bool enabled=!activeHistoryStore().entries().empty();
     drawGlassCapsuleButton(ctx, out, historyClearBtnRect_, "Clear History...",
                            glassPress_.button(ctx, historyClearBtnRect_, historyClearPressed_, enabled), false, false, clip);
 
@@ -311,18 +311,28 @@ void SafariumApp::drawHistoryPage(const ElementContext& ctx,DrawList& out,Render
 }
 
 void SafariumApp::confirmClearHistory() {
+    const auto id = clearHistoryProfileId_;
+    if (id.empty() || (id != ProfileStore::kPersonalId &&
+        (!profile_->profiles.isEnabled() || !profile_->profiles.find(id)))) {
+        // A removed profile cannot be replaced by the next active profile.
+        setClearHistorySheetOpen(false);
+        return;
+    }
+    auto* runtime = profile_->secondaryProfileRuntime(id);
+    auto& history = runtime ? runtime->history : profile_->history;
+    auto& usage = runtime ? runtime->suggestionUsage : profile_->suggestionUsage;
     const auto cutoff=HistoryStore::cutoffForRange(static_cast<ClearHistoryRange>(clearHistoryRangeIdx_));
-    historyStore_.clearSince(cutoff);
+    history.clearSince(cutoff);
     if(cutoff<=0) {
-        profile_->suggestionUsage.clearAll();
+        usage.clearAll();
         sx::privacy::SXPrivacyEngine::Shared().ResetNormalHTTPState();
     } else {
-        profile_->suggestionUsage.removeEntries(cutoff);
+        usage.removeEntries(cutoff);
     }
     privacyEngine_.clearReport(cutoff);
     savedPagesChanged();
     setClearHistorySheetOpen(false);
-    clearWebsiteData([](bool){});
+    clearWebsiteData(id, [](bool){});
 }
 
 bool SafariumApp::clearHistoryInput(const InputEvent& ev) {

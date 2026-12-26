@@ -1,6 +1,8 @@
 #include "profile_store.hpp"
 #include "browser_settings.hpp"
-#include "json_lite.hpp"
+#include "site_storage.hpp"
+#include "store_json.hpp"
+#include "utf8.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -105,8 +107,9 @@ std::string ProfileStore::sanitizeId(const std::string& raw) {
         if (std::isalnum(ch)) out.push_back(char(std::tolower(ch)));
         else if ((ch == '-' || ch == '_' || ch == ' ') && !out.empty() && out.back() != '-') out.push_back('-');
     }
+    // A stored ID can include the disambiguating suffix after its 40-byte stem.
+    if (out.size() > 51) out.resize(51);
     while (!out.empty() && out.back() == '-') out.pop_back();
-    if (out.size() > 40) out.resize(40);
     return out;
 }
 
@@ -121,6 +124,7 @@ bool ProfileStore::load() {
     enabled_ = false;
     defaultProfileId_ = kPersonalId;
     profiles_.clear();
+    pendingDeletions_.clear();
 
     Json root;
     if (!Json::loadFile(filePath_, root) || !root.isObject()) return false;
@@ -149,6 +153,14 @@ bool ProfileStore::load() {
                 }
             }
             profiles_.push_back(std::move(p));
+        }
+    }
+    const auto& removed = root.get("pendingDeletions");
+    if (removed.isArray()) {
+        for (const auto& item : removed.aval) {
+            if (item.isString() && !item.sval.empty() && item.sval != kPersonalId &&
+                sanitizeId(item.sval) == item.sval && !find(item.sval))
+                pendingDeletions_.insert(item.sval);
         }
     }
     if (profiles_.empty()) {
@@ -180,9 +192,14 @@ bool ProfileStore::save() const {
         arr.push(std::move(obj));
     }
     root["profiles"] = std::move(arr);
+    if (!pendingDeletions_.empty()) {
+        Json removed = Json::array();
+        for (const auto& id : pendingDeletions_) removed.push(Json(id));
+        root["pendingDeletions"] = std::move(removed);
+    }
     std::error_code ec;
     fs::create_directories(fs::path(filePath_).parent_path(), ec);
-    return Json::saveFile(filePath_, root, 2);
+    return saveStoreJson(filePath_, root);
 }
 
 const BrowserProfileConfig* ProfileStore::find(const std::string& id) const {
@@ -198,7 +215,7 @@ const BrowserProfileConfig* ProfileStore::activeOrDefault(const std::string& id)
     return profiles_.empty() ? nullptr : &profiles_.front();
 }
 
-std::string ProfileStore::startUsingProfiles() {
+void ProfileStore::ensurePersonal() {
     enabled_ = true;
     if (!find(kPersonalId)) {
         BrowserProfileConfig personal;
@@ -209,46 +226,75 @@ std::string ProfileStore::startUsingProfiles() {
         profiles_.insert(profiles_.begin(), std::move(personal));
     }
     defaultProfileId_ = kPersonalId;
+}
+
+bool ProfileStore::saveProfileList(ProfileStore&& next) {
+    if (!next.save()) return false;
+    profiles_ = std::move(next.profiles_);
+    pendingDeletions_ = std::move(next.pendingDeletions_);
+    enabled_ = next.enabled_;
+    defaultProfileId_ = std::move(next.defaultProfileId_);
     ++revision_;
-    save();
-    return kPersonalId;
+    return true;
+}
+
+std::string ProfileStore::startUsingProfiles() {
+    auto next = *this;
+    next.ensurePersonal();
+    return saveProfileList(std::move(next)) ? kPersonalId : "";
 }
 
 std::string ProfileStore::generateUniqueId(const std::string& name) const {
     std::string base = sanitizeId(name);
+    if (base.size() > 40) base.resize(40);
+    if (!base.empty() && base.back() == '-') base.pop_back();
     if (base.empty() || base == kPersonalId) base = "profile";
-    if (!find(base)) return base;
+    // Chromium can keep the old storage partition alive until shutdown,
+    // even when the last tab closed and its on-disk files disappeared.
+    auto available = [&](const std::string& id) {
+        if (find(id) || pendingDeletions_.contains(id)) return false;
+        std::error_code ec;
+        return !fs::exists(dataDirectoryFor(id), ec) && !ec &&
+               !fs::exists(fs::path(baseDir_) / "ProfileCPP" / cacheName(id), ec) && !ec;
+    };
+    if (available(base)) return base;
     for (int i = 2; i < 1000; ++i) {
         std::string cand = base + "-" + std::to_string(i);
-        if (!find(cand)) return cand;
+        if (available(cand)) return cand;
     }
     std::random_device rd;
-    return base + "-" + std::to_string(rd());
+    const auto candidate = base + "-" + std::to_string(rd());
+    return available(candidate) ? candidate : "";
 }
 
 std::string ProfileStore::createProfile(const std::string& name,
                                         const std::string& symbol,
                                         uint32_t colorHex,
                                         const std::string& favoritesFolder) {
-    if (!enabled_) startUsingProfiles();
+    auto next = *this;
+    if (!next.enabled_) next.ensurePersonal();
     std::string cleanName = trimProfileText(name);
-    if (cleanName.empty()) cleanName = "Profile " + std::to_string(profiles_.size() + 1);
-    if (cleanName.size() > 48) cleanName.resize(48);
+    if (cleanName.empty()) cleanName = "Profile " + std::to_string(next.profiles_.size() + 1);
+    truncateUtf8(cleanName, 48);
 
     BrowserProfileConfig p;
-    p.id = generateUniqueId(cleanName);
+    p.id = next.generateUniqueId(cleanName);
+    if (p.id.empty()) return {};
     p.name = std::move(cleanName);
     p.symbol = symbol;
     p.colorHex = colorHex ? colorHex : 0xAF52DE;
     p.favoritesFolder = trimProfileText(favoritesFolder);
 
     std::error_code ec;
-    fs::create_directories(dataDirectoryFor(p.id), ec);
-
+    const auto directory = dataDirectoryFor(p.id);
+    const bool created = fs::create_directories(directory, ec);
+    if (ec) return {};
     const std::string createdId = p.id;
-    profiles_.push_back(std::move(p));
-    ++revision_;
-    save();
+    next.profiles_.push_back(std::move(p));
+    if (!saveProfileList(std::move(next))) {
+        if (created) fs::remove(directory, ec);
+        return {};
+    }
     return createdId;
 }
 
@@ -257,7 +303,8 @@ bool ProfileStore::updateProfile(const BrowserProfileConfig& updated) {
         if (p.id != updated.id) continue;
         std::string cleanName = trimProfileText(updated.name);
         if (cleanName.empty()) return false;
-        if (cleanName.size() > 48) cleanName.resize(48);
+        truncateUtf8(cleanName, 48);
+        const auto original = p;
         p.name = std::move(cleanName);
         p.symbol = updated.symbol;
         p.colorHex = updated.colorHex;
@@ -265,8 +312,11 @@ bool ProfileStore::updateProfile(const BrowserProfileConfig& updated) {
         p.newWindowOpensWith = std::clamp(updated.newWindowOpensWith, 0, 3);
         p.newTabOpensWith = std::clamp(updated.newTabOpensWith, 0, 3);
         p.disabledExtensions = updated.disabledExtensions;
+        if (!save()) {
+            p = original;
+            return false;
+        }
         ++revision_;
-        save();
         return true;
     }
     return false;
@@ -275,10 +325,14 @@ bool ProfileStore::updateProfile(const BrowserProfileConfig& updated) {
 bool ProfileStore::setExtensionEnabled(const std::string& profileId, const std::string& extensionId, bool enabled) {
     for (auto& p : profiles_) {
         if (p.id != profileId) continue;
+        const auto original = p.disabledExtensions;
         if (enabled) p.disabledExtensions.erase(extensionId);
         else p.disabledExtensions.insert(extensionId);
+        if (!save()) {
+            p.disabledExtensions = original;
+            return false;
+        }
         ++revision_;
-        save();
         return true;
     }
     return false;
@@ -292,30 +346,41 @@ bool ProfileStore::isExtensionEnabled(const std::string& profileId, const std::s
 }
 
 bool ProfileStore::deleteProfile(const std::string& id) {
-    if (id == kPersonalId) return false;
-    auto it = std::find_if(profiles_.begin(), profiles_.end(), [&](const auto& p) { return p.id == id; });
-    if (it == profiles_.end()) return false;
-
-    const std::string dir = dataDirectoryFor(id);
-    profiles_.erase(it);
-    if (profiles_.size() <= 1) {
-        profiles_.clear();
-        enabled_ = false;
-        defaultProfileId_ = kPersonalId;
-    } else if (defaultProfileId_ == id) {
-        defaultProfileId_ = profiles_.front().id;
+    if (id == kPersonalId || !find(id)) return false;
+    const auto directory = fs::path("Profiles") / id;
+    auto next = *this;
+    std::erase_if(next.profiles_, [&](const auto& p) { return p.id == id; });
+    next.pendingDeletions_.insert(id);
+    if (next.profiles_.size() <= 1) {
+        next.enabled_ = false;
+        next.defaultProfileId_ = kPersonalId;
+    } else if (next.defaultProfileId_ == id) {
+        next.defaultProfileId_ = next.profiles_.front().id;
     }
-    std::error_code ec;
-    if (!dir.empty() && dir != baseDir_) fs::remove_all(dir, ec);
-    ++revision_;
-    save();
+    // Never remove a profile's files while the on-disk list still references it.
+    if (!saveProfileList(std::move(next))) return false;
+    // Check the parent directory too, just as on a retry after shutdown.
+    site_storage::removeTree(baseDir_, directory);
     return true;
 }
 
+bool ProfileStore::finishPendingDeletions() {
+    if (pendingDeletions_.empty()) return true;
+    auto next = *this;
+    for (const auto& id : pendingDeletions_) {
+        if (site_storage::removeTree(baseDir_, fs::path("ProfileCPP") / cacheName(id)) &&
+            site_storage::removeTree(baseDir_, fs::path("Profiles") / id))
+            next.pendingDeletions_.erase(id);
+    }
+    if (next.pendingDeletions_.size() != pendingDeletions_.size() && !saveProfileList(std::move(next)))
+        return false;
+    return pendingDeletions_.empty();
+}
+
 bool ProfileStore::disableProfiles() {
-    enabled_ = false;
-    ++revision_;
-    return save();
+    auto next = *this;
+    next.enabled_ = false;
+    return saveProfileList(std::move(next));
 }
 
 std::string ProfileStore::dataDirectoryFor(const std::string& id) const {

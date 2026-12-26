@@ -1,4 +1,5 @@
 #include "safarium_app.hpp"
+#include "scroll_units.hpp"
 #include "toolbar_menu_style.hpp"
 #include <algorithm>
 #include <cmath>
@@ -227,7 +228,7 @@ bool SafariumApp::privacyPopoverInput(const InputEvent& ev) {
         }
     }
     if (ev.type == InputEvent::Scroll && privacyTrackerList_.contains({localEv.x, localEv.y})) {
-        privacyScroll_ -= ev.dy * (ev.precise ? 1.f : 40.f);
+        privacyScroll_ -= ev.dy * (scrollUsesPoints(ev) ? 1.f : 40.f);
         return true;
     }
     if (protectionSwitch_.frame.w > 0 && protectionSwitch_.input(localEv)) {
@@ -379,8 +380,7 @@ void SafariumApp::drawPrivacyPopover(const ElementContext& c, DrawList& out, con
             settingsStore_.setSiteSettingsForHost(host, site);
             WebEngine::shared().applySettings(settingsStore_.data());
             if (bar_.selected < int(webTabs_.size()) && webTabs_[bar_.selected].tab) {
-                beginReloadHold(webTabs_[bar_.selected]);
-                webTabs_[bar_.selected].tab->reload();
+                reloadWebTab(webTabs_[bar_.selected]);
             }
             privacyScroll_ = 0;
         };

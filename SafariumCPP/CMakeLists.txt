@@ -188,7 +188,7 @@ if(APPLE)
     set_source_files_properties(src/extension_runtime_mac.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc;-Wno-deprecated-declarations;-Wno-nullability-completeness" INCLUDE_DIRECTORIES "${BROWSER_CORE}/../include")
     set_source_files_properties(src/fullscreen_mac.mm src/pip_window_mac.mm src/page_translate_mac.mm src/download_dock_mac.mm src/devtools_window_mac.mm src/toolbar_glass_backing_mac.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
 else()
-    list(APPEND SAFARIUM_RUNTIME_SOURCES src/tab_drop_window.cpp src/fullscreen_desktop.cpp src/pip_window_desktop.cpp src/download_dock_stub.cpp src/cef_render_process.cpp src/devtools_window.cpp)
+    list(APPEND SAFARIUM_RUNTIME_SOURCES src/tab_drop_window.cpp src/fullscreen_desktop.cpp src/pip_window_desktop.cpp src/download_dock_stub.cpp src/cef_render_process.cpp src/devtools_window.cpp src/app_link_desktop.cpp)
 endif()
 target_sources(SafariumCPP PRIVATE src/main.cpp ${SAFARIUM_RUNTIME_SOURCES})
 
@@ -259,7 +259,7 @@ else()
 endif()
 target_link_libraries(SafariumCPP PRIVATE SQLite3::SQLite3)
 if(WIN32)
-    target_link_libraries(SafariumCPP PRIVATE shlwapi bcrypt shell32 advapi32)
+    target_link_libraries(SafariumCPP PRIVATE shlwapi bcrypt shell32 advapi32 comctl32 gdiplus)
     target_compile_definitions(SafariumCPP PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
     if(MINGW)
         target_link_options(SafariumCPP PRIVATE -static)
@@ -279,13 +279,13 @@ elseif(UNIX AND NOT APPLE)
         target_compile_definitions(SafariumCPP PRIVATE SAFARIUM_XRANDR=1)
         target_link_libraries(SafariumCPP PRIVATE X11::Xrandr)
     endif()
-    find_package(PkgConfig QUIET)
-    if(PkgConfig_FOUND)
-        pkg_check_modules(LIBSECRET QUIET IMPORTED_TARGET libsecret-1)
-        if(LIBSECRET_FOUND)
-            target_compile_definitions(SafariumCPP PRIVATE SAFARIUM_HAVE_LIBSECRET=1)
-            target_link_libraries(SafariumCPP PRIVATE PkgConfig::LIBSECRET)
-        endif()
+    find_package(PkgConfig REQUIRED)
+    pkg_check_modules(SAFARIUM_GIO REQUIRED IMPORTED_TARGET gio-2.0)
+    target_link_libraries(SafariumCPP PRIVATE PkgConfig::SAFARIUM_GIO)
+    pkg_check_modules(LIBSECRET QUIET IMPORTED_TARGET libsecret-1)
+    if(LIBSECRET_FOUND)
+        target_compile_definitions(SafariumCPP PRIVATE SAFARIUM_HAVE_LIBSECRET=1)
+        target_link_libraries(SafariumCPP PRIVATE PkgConfig::LIBSECRET)
     endif()
     find_package(OpenSSL REQUIRED)
     target_link_libraries(SafariumCPP PRIVATE Threads::Threads OpenSSL::Crypto)
@@ -417,6 +417,10 @@ if(SAFARIUM_CEF_ROOT AND EXISTS "${SAFARIUM_CEF_ROOT}/include/cef_app.h" AND _sa
         target_compile_definitions(SafariumCEFHelper PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
         target_link_libraries(SafariumCEFHelper PRIVATE "${_safarium_cef_wrapper_target}"
                               "${_cef_windows_import_library}" wintrust crypt32)
+        if(MINGW)
+            # The sandbox bootstrap loads this DLL without a compiler runtime on PATH.
+            target_link_options(SafariumCEFHelper PRIVATE -static)
+        endif()
         add_custom_command(TARGET SafariumCEFHelper POST_BUILD
             COMMAND ${CMAKE_COMMAND} -E copy_if_different
                 "${SAFARIUM_CEF_ROOT}/Release/bootstrap.exe" "$<TARGET_FILE_DIR:SafariumCEFHelper>/SafariumHelper.exe")
@@ -562,6 +566,51 @@ if(BUILD_TESTING)
     endif()
     add_test(NAME SafariumTabTests COMMAND SafariumTabTests)
 
+    if(WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        option(SAFARIUM_TEST_CEF "Run live CEF tests with the desktop renderer" OFF)
+        if(SAFARIUM_TEST_CEF)
+            if(WIN32)
+                # Use the same sandbox bootstrap and helper as the browser.
+                add_library(SafariumDesktopTests SHARED tests/desktop_cef.cpp ${SAFARIUM_RUNTIME_SOURCES})
+                set_target_properties(SafariumDesktopTests PROPERTIES PREFIX "")
+                set(desktop_test_binary "$<TARGET_FILE_DIR:SafariumDesktopTests>/SafariumDesktopTests.exe")
+                add_custom_command(TARGET SafariumDesktopTests POST_BUILD
+                    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                        "${SAFARIUM_CEF_ROOT}/Release/bootstrap.exe" "${desktop_test_binary}" VERBATIM)
+                set(desktop_test_command "${CMAKE_COMMAND}" "-DTEST_BINARY=${desktop_test_binary}"
+                    -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/desktop_cef_win.cmake")
+                if(MINGW)
+                    target_link_options(SafariumDesktopTests PRIVATE -static)
+                endif()
+            else()
+                add_executable(SafariumDesktopTests tests/desktop_cef.cpp ${SAFARIUM_RUNTIME_SOURCES})
+                set_target_properties(SafariumDesktopTests PROPERTIES BUILD_RPATH "$ORIGIN")
+                set(desktop_test_command "$<TARGET_FILE:SafariumDesktopTests>" --test-type)
+            endif()
+            target_include_directories(SafariumDesktopTests PRIVATE "$<TARGET_PROPERTY:SafariumCPP,INCLUDE_DIRECTORIES>")
+            target_compile_definitions(SafariumDesktopTests PRIVATE "$<TARGET_PROPERTY:SafariumCPP,COMPILE_DEFINITIONS>")
+            target_compile_options(SafariumDesktopTests PRIVATE "$<TARGET_PROPERTY:SafariumCPP,COMPILE_OPTIONS>")
+            target_link_libraries(SafariumDesktopTests PRIVATE "$<TARGET_PROPERTY:SafariumCPP,LINK_LIBRARIES>")
+            add_dependencies(SafariumDesktopTests SafariumCPP)
+            add_test(NAME SafariumDesktopGestureTests COMMAND ${desktop_test_command})
+            add_test(NAME SafariumPipTests COMMAND ${desktop_test_command})
+            add_test(NAME SafariumTranslateTests COMMAND ${desktop_test_command})
+            set_tests_properties(SafariumPipTests PROPERTIES ENVIRONMENT "SAFARIUM_TEST_PIP_ONLY=1")
+            set_tests_properties(SafariumTranslateTests PROPERTIES ENVIRONMENT "SAFARIUM_TEST_TRANSLATE_ONLY=1")
+            set_tests_properties(SafariumDesktopGestureTests SafariumPipTests SafariumTranslateTests
+                PROPERTIES TIMEOUT 90 RUN_SERIAL TRUE
+                FAIL_REGULAR_EXPRESSION "Skipping CefShutdown;Safarium renderer terminated;FATAL:")
+            find_package(Python3 COMPONENTS Interpreter QUIET)
+            if(Python3_Interpreter_FOUND)
+                add_test(NAME SafariumProfileDataTests COMMAND "${Python3_EXECUTABLE}"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/notify_loopback.py" ${desktop_test_command})
+                set_tests_properties(SafariumProfileDataTests PROPERTIES TIMEOUT 240 RUN_SERIAL TRUE
+                    ENVIRONMENT "SAFARIUM_TEST_PROFILE_DATA=1"
+                    FAIL_REGULAR_EXPRESSION "Skipping CefShutdown;Cannot create profile at path;Safarium renderer terminated;FATAL:")
+            endif()
+        endif()
+    endif()
+
     if(APPLE)
         option(SAFARIUM_TEST_CEF "Test live tabs with the local Safarium.app framework and helper" OFF)
         if(SAFARIUM_TEST_CEF)
@@ -584,6 +633,7 @@ if(BUILD_TESTING)
                 "-framework Security" "-framework CoreImage" "-framework ImageIO" "-framework IOSurface" "-framework ApplicationServices" "-weak_framework ScreenCaptureKit")
             # Use Chromium's test mode so CTest owns the timeout on a busy build host.
             add_test(NAME SafariumToolbarDragTests COMMAND SafariumLiveTabTests --toolbar-drags)
+            add_test(NAME SafariumProfileWindowTests COMMAND SafariumLiveTabTests --verify-profiles)
             add_test(NAME SafariumCustomizationTests COMMAND SafariumLiveTabTests --verify-described-editor)
             add_test(NAME SafariumExtensionDetailTests COMMAND SafariumLiveTabTests --test-type)
             set_tests_properties(SafariumExtensionDetailTests PROPERTIES ENVIRONMENT "SAFARIUM_TEST_EXTENSIONS_ONLY=1;SAFARIUM_TEST_EXTENSION_DETAILS=1" TIMEOUT 60)
@@ -593,6 +643,14 @@ if(BUILD_TESTING)
             add_test(NAME SafariumToolbarScrollTests COMMAND SafariumLiveTabTests --test-type)
             set_tests_properties(SafariumToolbarScrollTests PROPERTIES TIMEOUT 35
                 ENVIRONMENT "SAFARIUM_TEST_NATIVE_GESTURES=toolbar"
+                FAIL_REGULAR_EXPRESSION "Skipping CefShutdown")
+            add_test(NAME SafariumNativeTabColorTests COMMAND SafariumLiveTabTests --test-type)
+            set_tests_properties(SafariumNativeTabColorTests PROPERTIES TIMEOUT 35
+                ENVIRONMENT "SAFARIUM_TEST_NATIVE_GESTURES=tab-colors"
+                FAIL_REGULAR_EXPRESSION "Skipping CefShutdown")
+            add_test(NAME SafariumZoomScrollTests COMMAND SafariumLiveTabTests --test-type)
+            set_tests_properties(SafariumZoomScrollTests PROPERTIES TIMEOUT 90
+                ENVIRONMENT "SAFARIUM_TEST_ZOOM_SCROLL=1"
                 FAIL_REGULAR_EXPRESSION "Skipping CefShutdown")
             add_test(NAME SafariumNativeGestureTests COMMAND SafariumLiveTabTests --test-type)
             add_test(NAME SafariumTabPreviewTests COMMAND SafariumLiveTabTests --test-type)
@@ -650,6 +708,12 @@ if(BUILD_TESTING)
                 ENVIRONMENT "SAFARIUM_TEST_EXTENSIONS_ONLY=1"
                 FAIL_REGULAR_EXPRESSION "Skipping CefShutdown")
             if(Python3_Interpreter_FOUND)
+                add_test(NAME SafariumProfileDataTests COMMAND "${Python3_EXECUTABLE}"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/notify_loopback.py"
+                    "$<TARGET_FILE:SafariumLiveTabTests>" --test-type)
+                set_tests_properties(SafariumProfileDataTests PROPERTIES TIMEOUT 45
+                    ENVIRONMENT "SAFARIUM_TEST_PROFILE_DATA=1"
+                    FAIL_REGULAR_EXPRESSION "Skipping CefShutdown;Cannot create profile at path")
                 add_test(NAME SafariumDownloadTests COMMAND "${Python3_EXECUTABLE}"
                     "${CMAKE_CURRENT_SOURCE_DIR}/tests/notify_loopback.py"
                     "$<TARGET_FILE:SafariumLiveTabTests>" --test-type)
@@ -670,6 +734,18 @@ if(BUILD_TESTING)
             endif()
             set_tests_properties(SafariumLiveTabTests PROPERTIES TIMEOUT 60
                 FAIL_REGULAR_EXPRESSION "Skipping CefShutdown")
+        endif()
+    endif()
+    if(SAFARIUM_TEST_CEF AND Python3_Interpreter_FOUND)
+        if(APPLE)
+            set(desktop_test_command "$<TARGET_FILE:SafariumLiveTabTests>" --test-type)
+        endif()
+        if(desktop_test_command)
+            add_test(NAME SafariumAppLinkTests COMMAND "${Python3_EXECUTABLE}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/notify_loopback.py" ${desktop_test_command})
+            set_tests_properties(SafariumAppLinkTests PROPERTIES TIMEOUT 90 RUN_SERIAL TRUE
+                ENVIRONMENT "SAFARIUM_TEST_APP_LINKS=1"
+                FAIL_REGULAR_EXPRESSION "Skipping CefShutdown;Safarium renderer terminated;FATAL:")
         endif()
     endif()
 endif()

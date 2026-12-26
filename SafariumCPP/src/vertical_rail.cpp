@@ -1,4 +1,5 @@
 #include "vertical_rail.hpp"
+#include "scroll_units.hpp"
 #include "glass_button_style.hpp"
 #include "safarium_metrics.hpp"
 
@@ -340,7 +341,7 @@ bool VerticalRail::input(const InputEvent& event, BrowserToolbar& toolbar) {
             return false;
         }
         dismissPreview();
-        scroll_ = clampf(scroll_ - event.dy * (event.precise ? 1.f : rowStride), 0, maxScroll_);
+        scroll_ = clampf(scroll_ - event.dy * (scrollUsesPoints(event) ? 1.f : rowStride), 0, maxScroll_);
         rebuildRows(false);
         hovered_ = hit(pointer_);
         return true;

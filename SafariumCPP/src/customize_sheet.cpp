@@ -1,4 +1,5 @@
 #include "customize_sheet.hpp"
+#include "scroll_units.hpp"
 #include "glass_button_style.hpp"
 #include "safarium_metrics.hpp"
 
@@ -200,7 +201,7 @@ bool CustomizeSheet::input(const InputEvent& event, BrowserToolbar& toolbar) {
     pointer_ = {event.x, event.y};
     if (event.type == E::Scroll) {
         if (palette_.contains(pointer_)) {
-            paletteOffset_ = clampf(paletteOffset_ - event.dy * (event.precise ? 1.0f : 32.0f),
+            paletteOffset_ = clampf(paletteOffset_ - event.dy * (scrollUsesPoints(event) ? 1.0f : 32.0f),
                 0, std::max(0.0f, paletteContentHeight_ - palette_.h));
         }
         return true;

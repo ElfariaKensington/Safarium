@@ -3,6 +3,7 @@
 #include <span>
 
 #include "browser_settings.hpp"
+#include "app_link.hpp"
 #include "site_permission.hpp"
 #include "browser_toolbar.hpp"
 #include "toolbar_rows.hpp"
@@ -192,6 +193,7 @@ struct WebTabSlot {
     uint64_t reloadHoldCommitPaintRev = 0;
     bool reloadHold = false;
     bool reloadHoldCommitted = false;
+    bool releaseReloadOnScroll = false;
 };
 
 #ifdef __APPLE__
@@ -255,6 +257,7 @@ struct RecentlyClosedEntry {
 class SafariumApp;
 class MenuDismissal;
 struct BrowserProfile {
+    std::function<decltype(resolveAppLink)> appLinkResolver = resolveAppLink;
     std::weak_ptr<SafariumApp> settingsWindow, privacyReportWindow;
     std::string settingsCurrentPage;
     std::vector<std::string> settingsOpenHosts;
@@ -297,10 +300,14 @@ struct BrowserProfile {
     ProfileStore profiles;
     struct ProfileRuntime {
         HistoryStore history;
+        SuggestionUsageStore suggestionUsage;
+        std::vector<RecentlyClosedEntry> recentlyClosedEntries;
         TabGroupStore tabGroups;
         DistractionControlStore distractionControl;
+        TabThumbnailCache thumbnailCache;
         explicit ProfileRuntime(const std::string& dir)
-            : history(dir), tabGroups(dir), distractionControl(dir) {}
+            : history(dir), suggestionUsage(dir), tabGroups(dir), distractionControl(dir),
+              thumbnailCache(dir + "/Cache/TabThumbnails", 24, 120) {}
     };
     std::unordered_map<std::string, std::shared_ptr<ProfileRuntime>> profileRuntimes;
     ProfileRuntime* secondaryProfileRuntime(const std::string& id) {
@@ -321,7 +328,8 @@ using BrowserPlatform = lg::PlatformApp;
 
 class SafariumApp final : public BrowserPlatform {
 public:
-    explicit SafariumApp(bool privateMode = false, std::shared_ptr<BrowserProfile> profile = {});
+    explicit SafariumApp(bool privateMode = false, std::shared_ptr<BrowserProfile> profile = {},
+                         const std::string& profileId = ProfileStore::kPersonalId);
     ~SafariumApp() override;
     void closeWebTabs(bool stopNotifications = true);
     void onWindowClosed() override;
@@ -349,10 +357,10 @@ public:
     void openExternalURLs(const std::vector<std::string>& urls);
     void openDefaultPage(const std::string& choice, const std::string& sourcePage = {});
     static std::string safariumHomeDir();
-    bool loadTabGroup(int groupIdx);
+    bool loadTabGroup(int groupIdx, bool saveOutgoingThumbnails = true);
     void saveSession();
     bool hasTabThumbnail(int index) const { return static_cast<bool>(tabThumbnailImage(index)); }
-    void clearThumbnailMemoryCache() { profile_->thumbnailCache.clearMemory(); }
+    void clearThumbnailMemoryCache() { activeThumbnailCache().clearMemory(); }
     void setDarkMode(bool dark, bool snap = false);
     void setSidebarOpen(bool open, bool snap = false);
     void setSidebarMode(SidebarMode mode) { sidebarMode_ = mode; }
@@ -371,7 +379,7 @@ public:
 
     BrowserSettingsStore& settingsStore() { return settingsStore_; }
     PrivacyEngine& privacyEngine() { return privacyEngine_; }
-    HistoryStore& historyStore() { return historyStore_; }
+    HistoryStore& historyStore() { return activeHistoryStore(); }
     BookmarksStore& bookmarksStore() { return bookmarksStore_; }
     ExtensionRegistryStore& extensionStore() { return extensionStore_; }
     AIProviderStore& aiProviderStore() { return profile_->aiProviders; }
@@ -412,11 +420,12 @@ public:
     void setSettingsTab(int tab);
     const std::string& activeProfileId() const { return activeProfileId_; }
     void setActiveProfile(const std::string& profileId);
+    bool deleteProfile(std::string profileId);
     void openProfileWindow(const std::string& profileId);
     void syncProfileToolbarBadge();
     HistoryStore& activeHistoryStore();
     const HistoryStore& activeHistoryStore() const;
-    TabGroupStore& activeTabGroupStore();
+    TabGroupStore& activeTabGroupStore() const;
     DistractionControlStore& activeDistractionStore();
     lg::Rect settingsSheetFrame() const { return settingsSurfaceRect(); }
     bool isSettingsSheetOpen() const { return settingsSheet_.isOpen(); }
@@ -513,8 +522,8 @@ public:
     void addToReadingList(const std::string& title, const std::string& url);
     bool removeFromReadingList(const std::string& url);
     size_t readingListCount() const { return readingList_.size(); }
-    TabGroupStore& tabGroupStore() { return tabGroupStore_; }
-    int activeTabGroupIndex() const { return tabGroupStore_.activeIndex(); }
+    TabGroupStore& tabGroupStore() { return activeTabGroupStore(); }
+    int activeTabGroupIndex() const;
     int createTabGroup(const std::string& name);
     bool switchTabGroup(int groupIdx);
     bool deleteTabGroup(int groupIdx);
@@ -556,9 +565,11 @@ private:
     BrowserSettingsStore& settingsStore_;
     uint64_t savedPagesRevision_ = 0;
     PrivacyEngine& privacyEngine_;
-    HistoryStore& historyStore_;
+    BrowserProfile::ProfileRuntime* activeRuntime() const;
+    TabThumbnailCache& activeThumbnailCache() const;
+    SuggestionUsageStore& activeSuggestionUsage();
+    std::vector<RecentlyClosedEntry>& activeClosedEntries();
     BookmarksStore& bookmarksStore_;
-    DistractionControlStore& distractionStore_;
     ExtensionRegistryStore& extensionStore_;
     uint64_t extensionsRevision_ = 0;
     uint64_t extensionActionRevision_ = 0;
@@ -593,12 +604,19 @@ private:
     void syncNotifyBanner();
     void configureNotifications();
     lg::Rect notifyBounds() const;
-    TabGroupStore& tabGroupStore_;
     DownloadsStore& downloadsStore_;
     bool primaryWindow_ = false;
+    // Named groups belong to the profile. Each window selects one independently
+    // and can return to its own ungrouped tabs.
+    std::string selectedGroupId_;
+    TabGroupRecord windowDefault_;
+    const TabGroupRecord& tabGroupAt(int index) const;
+    TabGroupRecord captureWindowTabs(bool saveThumbnails);
+    void saveCurrentTabGroup();
     struct RestoredWindowSession {
-        std::vector<TabGroupTab> tabs;
-        int selected = 0;
+        std::string profileId;
+        TabGroupRecord current;
+        TabGroupRecord ungrouped;
     };
     std::vector<RestoredWindowSession> pendingRestoredWindows_;
     void saveSecondaryWindowsSession();
@@ -616,6 +634,9 @@ private:
     BrowserAlert privatePreferenceAlert_;
     BrowserAlert httpWarningAlert_;
     BrowserAlert formResubmitAlert_;
+    BrowserAlert appLinkAlert_;
+    uint64_t appLinkSlotId_ = 0;
+    bool promptForAppLink(const std::string& url, uint64_t source = 0);
     lg::Rect privateLockBadge_, privateLockAction_;
     TimedFloat privateLockEntrance_, privateLockExit_;
     float privatePasswordShake_ = 0.f;
@@ -1027,6 +1048,7 @@ private:
     void removeHistorySelection(const std::vector<std::string>& ids);
     void openHistoryContextMenu(const std::string& id, lg::Vec2 point);
     bool clearHistorySheetOpen_ = false;
+    std::string clearHistoryProfileId_;
     int clearHistoryRangeIdx_ = 0;
     lg::PopUpButton clearHistoryRangePopup_;
     BrowserAlert clearHistoryHelpAlert_;
@@ -1190,6 +1212,8 @@ private:
     float importCheckAnim_[4] = {};
     float editCheckAnim_[5] = {1.f, 1.f, 1.f, 1.f, 1.f};
     void beginReloadHold(WebTabSlot& slot, const lg::Image* preview = nullptr);
+    bool reloadWebTab(WebTabSlot& slot, bool ignoreCache = false);
+    void releaseNavigationCoverForInput(WebTabSlot& slot);
     void coverNativeReturn(WebTabSlot& slot, const lg::Image& preview);
     void clearReloadHold(WebTabSlot& slot);
     void beginProfileImport(const std::filesystem::path& path);

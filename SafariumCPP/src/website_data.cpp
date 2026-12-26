@@ -65,6 +65,7 @@ struct WebsiteDataModel::State {
 };
 
 WebsiteDataModel::WebsiteDataModel() : state_(std::make_shared<State>()) {}
+void WebsiteDataModel::resetRecords() { state_ = std::make_shared<State>(); }
 
 const std::string& WebsiteDataModel::searchQuery() const { return state_->query; }
 const WebsiteDataModel::Records& WebsiteDataModel::allRecords() const { return state_->all; }
@@ -188,6 +189,9 @@ std::string WebsiteDataModel::emptyState() const {
 
 void WebsiteDataSheet::open() {
     if (sheet_.isOpen()) return;
+    // An earlier fetch can finish after dismissal and a profile switch.
+    // Its callbacks only hold a weak reference to the previous state.
+    resetRecords();
     search_ = TextEditState{};
     searchFocused_ = true;
     table_ = TableView{};

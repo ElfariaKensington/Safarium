@@ -4,6 +4,9 @@
 #include "tab_drop_window.hpp"
 #include "mock_browser.hpp"
 #include "site_storage.hpp"
+#include "profile_context_cef.hpp"
+#include "profile_store.hpp"
+#include "app_link.hpp"
 #include "SXDevToolsTheme.h"
 #include "SXExtensionDetails.hpp"
 #include "devtools_window.hpp"
@@ -53,6 +56,7 @@ namespace safarium::extensions { CefRefPtr<CefClient> makeWindowClient(); }
 #include "include/cef_parser.h"
 #include "include/base/cef_logging.h"
 #include "include/cef_task.h"
+#include "include/cef_request_context_handler.h"
 #include "include/cef_browser.h"
 #include "include/cef_client.h"
 #include "include/cef_command_handler.h"
@@ -638,14 +642,44 @@ public:
     IMPLEMENT_REFCOUNTING(CloseCreatedBrowser);
 };
 
+// Disk-backed request contexts may finish opening after CreateContext returns.
+// CEF accepts CreateBrowser immediately, but SetPreference requires this callback.
+class ContextPreferences final : public CefRequestContextHandler {
+public:
+    ContextPreferences(const BrowserSettingsData& settings, bool isPrivate)
+        : pending(settings), privateMode(isPrivate) {}
+    void OnRequestContextInitialized(CefRefPtr<CefRequestContext> context) override;
+    std::optional<BrowserSettingsData> pending;
+    const bool privateMode;
+    IMPLEMENT_REFCOUNTING(ContextPreferences);
+};
+
+struct BrowserContext {
+    CefRefPtr<CefRequestContext> context;
+    CefRefPtr<ContextPreferences> preferences;
+
+    void create(const CefRequestContextSettings& options, const BrowserSettingsData& settings, bool isPrivate) {
+        preferences = new ContextPreferences(settings, isPrivate);
+        context = CefRequestContext::CreateContext(options, preferences);
+    }
+    CefRefPtr<CefRequestContext> readyForUpdate(const BrowserSettingsData& settings) const {
+        if (preferences && preferences->pending) {
+            preferences->pending = settings;
+            return nullptr;
+        }
+        return context;
+    }
+};
+
 struct EnginePrivacyConfig {
     std::mutex mu;
     PrivacyEngine* privacy = nullptr;
     std::string downloadsDir;
-    std::string rootCachePath;
+    std::filesystem::path rootCachePath;
     BrowserSettingsData settings;
-    CefRefPtr<CefRequestContext> privateContext;
-    std::unordered_map<std::string, CefRefPtr<CefRequestContext>> profileContexts;
+    BrowserContext privateContext;
+    std::unordered_map<std::string, BrowserContext> profileContexts;
+    std::set<std::string> retiredProfiles;
 };
 
 EnginePrivacyConfig& engineConfig() {
@@ -2315,7 +2349,9 @@ public:
         w = std::max(1, w);
         h = std::max(1, h);
         scale = std::max(1.0f, scale);
+#if defined(__APPLE__)
         int topInset = 0;
+#endif
         bool scaleChanged = false;
         {
             std::lock_guard<std::mutex> lk(mu_);
@@ -2324,7 +2360,9 @@ public:
             widthPt_ = w;
             heightPt_ = h;
             scaleFactor_ = scale;
+#if defined(__APPLE__)
             topInset = nativeContainer_ ? nativeTopInset_ : 0;
+#endif
         }
 #if defined(__APPLE__)
         if (nativeContainer_) {
@@ -2346,6 +2384,11 @@ public:
         return 0;
 #endif
     }
+
+#if defined(__APPLE__)
+    // Both main-frame commits and wheel delivery run on the CEF UI thread.
+    bool takeNativeReloadBoundary() { return std::exchange(nativeReloadBoundary_, false); }
+#endif
 
     void pushNativeTopContentInset(CefRefPtr<CefBrowser> browser) {
 #if defined(__APPLE__)
@@ -2990,6 +3033,12 @@ public:
         }
     }
 
+    bool handleAppLink(const std::string& url) {
+        return !url.starts_with("https:") && !url.starts_with("http:") &&
+               !detached_.load(std::memory_order_acquire) && !callbacks_.extensionPopup &&
+               callbacks_.onAppLink && callbacks_.onAppLink(url);
+    }
+
     bool OnBeforePopup(CefRefPtr<CefBrowser> browser,
                        CefRefPtr<CefFrame> frame,
                        int popup_id,
@@ -3013,6 +3062,7 @@ public:
         }
         if (allowed && browser && !target_url.empty()) {
             std::string u = target_url.ToString();
+            if (user_gesture && handleAppLink(u)) return true;
             if (isSafeNavigableUrl(u) && (u.rfind("https://", 0) == 0 || u.rfind("http://", 0) == 0)) {
                 if (!detached_.load(std::memory_order_acquire) && callbacks_.onOpenNewTab) {
                     auto where = OpenDisposition::Default;
@@ -3637,6 +3687,8 @@ public:
     }
 
     void OnTitleChange(CefRefPtr<CefBrowser> browser, const CefString& title) override {
+        // A rejected protocol navigation can report the callback URL as its title.
+        if (mainLoadFailed_ && !appLinkScheme(title.ToString()).empty()) return;
         if (!detached_.load(std::memory_order_acquire) && callbacks_.onTitleChange) callbacks_.onTitleChange(title.ToString());
     }
 
@@ -4329,6 +4381,8 @@ public:
         {
             std::lock_guard<std::mutex> lk(mu_);
             ++nativePageRevision_;
+            nativeReloadBoundary_ = nativeContainer_ &&
+                (transition_type & (TT_SOURCE_MASK | TT_FORWARD_BACK_FLAG)) == TT_RELOAD;
             // A queued paint of the departing page must not count as the
             // first paint of this document when the app consumes it.
             if (nativeContainer_) frameDirty_ = false;
@@ -4520,7 +4574,11 @@ public:
     void OnLoadError(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame, ErrorCode errorCode,
                      const CefString& errorText, const CefString& failedUrl) override {
         if (!isPrimaryMainFrame(browser, frame) || detached_.load(std::memory_order_acquire)) return;
-        if (errorCode == ERR_ABORTED) {
+        // Chromium can reject a custom scheme before OnBeforeBrowse. Keep
+        // the source frame and finish loading as for a cancelled navigation.
+        const bool appLink = errorCode == ERR_UNKNOWN_URL_SCHEME && handleAppLink(failedUrl.ToString());
+        if (appLink) mainLoadFailed_ = true;
+        if (errorCode == ERR_ABORTED || appLink) {
             bool emitStopped = false;
             bool back = false, fwd = false;
             const std::string failed = failedUrl.ToString();
@@ -4789,8 +4847,11 @@ public:
                 return true;
             }
         }
-        if (!isSpeculativePrefetchOrPrerender(request) &&
-            !isNonLoadingMainFrameBrowse(frame->GetURL().ToString(), url, request)) {
+        if (isSpeculativePrefetchOrPrerender(request)) return false;
+        // OAuth redirects and location changes often have no gesture. The
+        // active window still requires explicit confirmation before launch.
+        if (isPrimaryMainFrame(browser, frame) && handleAppLink(url)) return true;
+        if (!isNonLoadingMainFrameBrowse(frame->GetURL().ToString(), url, request)) {
             if (!detached_.load() && callbacks_.onBeforeMainNavigation)
                 callbacks_.onBeforeMainNavigation();
             bool promoteLoading = false;
@@ -4825,7 +4886,7 @@ public:
                           bool user_gesture) override {
         (void)browser;
         (void)frame;
-        (void)user_gesture;
+        if (user_gesture && handleAppLink(target_url.ToString())) return true;
         OpenDisposition where = OpenDisposition::Default;
         switch (target_disposition) {
         case CEF_WOD_NEW_BACKGROUND_TAB:
@@ -5069,7 +5130,9 @@ private:
     }
 
     void releaseCachedFrame() {
+#if defined(__APPLE__)
         frameReleaseGen_.fetch_add(1, std::memory_order_acq_rel);
+#endif
         {
             std::lock_guard<std::mutex> lk(mu_);
             pendingSurface_.reset();
@@ -5306,6 +5369,7 @@ private:
     CefMacSurfacePool surfacePool_;
     uintptr_t nativeContainer_ = 0;
     uint64_t nativePageRevision_ = 0;
+    bool nativeReloadBoundary_ = false;
     CefRefPtr<CefRegistration> snapshotObserverReg_;
     int pendingSnapshotCmdId_ = 0;
     uint64_t pendingSnapshotPageRevision_ = 0;
@@ -5862,6 +5926,26 @@ public:
             ev.x = x;
             ev.y = y + (hasNativeChildView() ? client_->nativeTopInset() : 0);
             ev.modifiers = 0;
+#if defined(__linux__)
+            // While pinching, keep delivery immediate but own the wheel end.
+            // A timer-generated scroll end can terminate the renderer mid-pinch.
+            if (pinchActive_) {
+                CefWheelInputEvent wheel;
+                wheel.x = wheel.screen_x = x;
+                wheel.y = wheel.screen_y = y;
+                wheel.delta_x = deltaX;
+                wheel.delta_y = deltaY;
+                // Scrolling the visual viewport during a pinch must be
+                // immediate. A smooth wheel animation can outlive that
+                // viewport when the pinch crosses back through 1x.
+                wheel.delta_units = CEF_GESTURE_SCROLL_PRECISE_PIXEL;
+                wheel.phase = wheelPending_ ? CEF_WHEEL_PHASE_CHANGED : CEF_WHEEL_PHASE_BEGAN;
+                wheelPending_ = true;
+                b->GetHost()->SendWheelEvent(wheel);
+                return;
+            }
+            wheelPending_ = true;
+#endif
             b->GetHost()->SendMouseWheelEvent(ev, deltaX, deltaY);
         }
     }
@@ -5878,6 +5962,9 @@ public:
         wheel.x = float(x);
         wheel.y = float(wy);
 #if defined(__APPLE__)
+        // A reload discards Chromium's latched wheel target. Let the first
+        // continuing delta begin delivery to the new document exactly once.
+        if (client_->takeNativeReloadBoundary() && phase == Phase::Changed) directScroll_ = false;
         if (hasNativeChildView()) {
             macScreenPointForBrowserPoint(client_->nativeContainer(), x, wy, wheel.screen_x, wheel.screen_y);
         } else {
@@ -6222,12 +6309,19 @@ public:
             if (pinchActive_) {
                 send(CEF_GESTURE_EVENT_PINCH_END, 1);
                 pinchActive_ = false;
+#if defined(__linux__)
+                finishWheel(host, x, y, CEF_GESTURE_SCROLL_PRECISE_PIXEL);
+#endif
                 client_->setPinchInteractionActive(false);
                 if (hasNativeChildView()) client_->requestBackgroundSnapshot();
             }
             return;
         }
         if (!pinchActive_) {
+#if defined(__linux__)
+            // End any preceding unphased wheel stream before starting pinch.
+            finishWheel(host, x, y, CEF_GESTURE_SCROLL_PIXEL);
+#endif
             client_->setPinchInteractionActive(true);
             // Keep begin, updates and end on one route even when zooming
             // changes the element under the pointer.
@@ -6632,6 +6726,20 @@ private:
     CefRefPtr<CefRegistration> registration_;
     bool closed_ = false;
     bool suppressViewportOverlay_ = false;
+#if defined(__linux__)
+    bool wheelPending_ = false;
+    void finishWheel(const CefRefPtr<CefBrowserHost>& host, float x, float y, cef_gesture_scroll_units_t units) {
+        if (!std::exchange(wheelPending_, false)) return;
+        CefWheelInputEvent end;
+        end.x = end.screen_x = x;
+        end.y = end.screen_y = y;
+        end.phase = CEF_WHEEL_PHASE_ENDED;
+        // Without BLOCKED, Chromium can defer the end awaiting momentum.
+        end.momentum_phase = CEF_WHEEL_PHASE_BLOCKED;
+        end.delta_units = units;
+        host->SendWheelEvent(end);
+    }
+#endif
     bool pinchActive_ = false;
     bool pinchNeedsWheel_ = true;
     bool pinchReachedZoomThreshold_ = false;
@@ -6777,14 +6885,17 @@ bool WebEngine::initialize(int argc, char** argv, void* sandbox,
     CefString(&settings.browser_subprocess_path).FromString(helperBin);
 #endif
 
-    std::string profileDir = BrowserSettingsStore::appSupportDir() + "/ProfileCPP";
+    // CEF compares profile parents using native separators. Mixed separators
+    // on Windows can create a directory but leave the context in memory.
+    auto profileDir = std::filesystem::path(BrowserSettingsStore::appSupportDir()) / "ProfileCPP";
+    profileDir.make_preferred();
     std::error_code ec;
     std::filesystem::create_directories(profileDir, ec);
     if (!site_storage::resume(profileDir))
         std::fprintf(stderr, "[SafariumCPP] Site storage removal is pending. Close other windows and restart to retry.\n");
 
-    CefString(&settings.root_cache_path).FromString(profileDir);
-    CefString(&settings.cache_path).FromString(profileDir);
+    CefString(&settings.root_cache_path) = profileDir.native();
+    CefString(&settings.cache_path) = profileDir.native();
     {
         std::lock_guard lock(engineConfig().mu);
         engineConfig().rootCachePath = profileDir;
@@ -6844,7 +6955,7 @@ void WebEngine::shutdown() {
 #endif
     {
         std::lock_guard lock(engineConfig().mu);
-        engineConfig().privateContext = nullptr;
+        engineConfig().privateContext = {};
         engineConfig().profileContexts.clear();
     }
     // SafariumEngineBridge: finish asynchronous closes before calling CefShutdown.
@@ -6875,6 +6986,8 @@ void WebEngine::shutdown() {
     extensionAdmin = nullptr;
 #endif
     CefShutdown();
+    if (!engineConfig().retiredProfiles.empty() && !ProfileStore().finishPendingDeletions())
+        std::fprintf(stderr, "[SafariumCPP] Profile removal is pending. Restart to retry.\n");
 #ifdef _WIN32
     UnhookWindowsHookEx(chromeWindowHook);
     UnhookWindowsHookEx(chromeWindowMessageHook);
@@ -7070,6 +7183,12 @@ static void applyPreferences(CefRefPtr<CefRequestContext> context, const Browser
     set("webrtc.ip_handling_policy", s.hideIPAddressFromTrackers ? "default_public_interface_only" : "default");
 }
 
+void ContextPreferences::OnRequestContextInitialized(CefRefPtr<CefRequestContext> context) {
+    if (!pending) return;
+    applyPreferences(context, *pending, privateMode);
+    pending.reset();
+}
+
 static void broadcastPrivacyConfigToClients(const sx::privacy::PolicySnapshot& snap, bool onlyPrivate = false) {
     std::vector<CefRefPtr<SafariumCefClient>> clients;
     {
@@ -7097,9 +7216,9 @@ void WebEngine::applySettings(const BrowserSettingsData& settings) {
     CefRefPtr<CefRequestContext> privCtx;
     {
         std::lock_guard lock(cfg.mu);
-        privCtx = cfg.privateContext;
-        for (const auto& [pid, ctx] : cfg.profileContexts) {
-            if (ctx) extraContexts.push_back(ctx);
+        privCtx = cfg.privateContext.readyForUpdate(settings);
+        for (const auto& [pid, slot] : cfg.profileContexts) {
+            if (auto ctx = slot.readyForUpdate(settings)) extraContexts.push_back(ctx);
         }
     }
     applyPreferences(privCtx, settings, true);
@@ -7120,7 +7239,8 @@ void WebEngine::resetPrivateSession() {
     CefRefPtr<CefRequestContext> oldPrivate;
     {
         std::lock_guard lock(cfg.mu);
-        oldPrivate.swap(cfg.privateContext);
+        oldPrivate.swap(cfg.privateContext.context);
+        cfg.privateContext = {};
     }
     if (oldPrivate) {
         if (auto cm = oldPrivate->GetCookieManager(nullptr)) cm->DeleteCookies("", "", nullptr);
@@ -7128,29 +7248,33 @@ void WebEngine::resetPrivateSession() {
     if (auto snap = engine.Snapshot()) broadcastPrivacyConfigToClients(*snap, true);
 }
 
+CefRefPtr<CefRequestContext> profileRequestContext(const std::string& id) {
+    if (!WebEngine::shared().isAvailable()) return nullptr;
+    if (id.empty() || id == "personal") return CefRequestContext::GetGlobalContext();
+    auto& cfg = engineConfig();
+    std::lock_guard lock(cfg.mu);
+    if (cfg.retiredProfiles.contains(id)) return nullptr;
+    auto& slot = cfg.profileContexts[id];
+    if (slot.context) return slot.context;
+    if (cfg.rootCachePath.empty()) return nullptr;
+    // CEF requires an immediate child of its root for persistent storage.
+    const auto path = cfg.rootCachePath / ProfileStore::cacheName(id);
+    if (!site_storage::resume(path))
+        std::fprintf(stderr, "[SafariumCPP] Profile site storage removal is pending. Restart to retry.\n");
+    CefRequestContextSettings options;
+    CefString(&options.cache_path) = path.native();
+    slot.create(options, cfg.settings, false);
+    return slot.context;
+}
+
 void WebEngine::clearProfileData(const std::string& profileId) {
     if (profileId.empty() || profileId == "personal") return;
-    CefRefPtr<CefRequestContext> oldCtx;
-    std::string cacheDir;
-    {
-        auto& cfg = engineConfig();
-        std::lock_guard lock(cfg.mu);
-        auto it = cfg.profileContexts.find(profileId);
-        if (it != cfg.profileContexts.end()) {
-            oldCtx = it->second;
-            cfg.profileContexts.erase(it);
-        }
-        if (!cfg.rootCachePath.empty()) {
-            cacheDir = cfg.rootCachePath + "/Profiles/" + profileId;
-        }
-    }
-    if (oldCtx) {
-        if (auto cm = oldCtx->GetCookieManager(nullptr)) cm->DeleteCookies("", "", nullptr);
-    }
-    if (!cacheDir.empty()) {
-        std::error_code ec;
-        std::filesystem::remove_all(cacheDir, ec);
-    }
+    // A closing tab may still own the context. Reusing its path returns
+    // that same live storage partition even after deleting files on disk.
+    auto& cfg = engineConfig();
+    std::lock_guard lock(cfg.mu);
+    cfg.retiredProfiles.insert(profileId);
+    cfg.profileContexts.erase(profileId);
 }
 
 void WebEngine::setDownloadsDirectory(const std::string& dir) {
@@ -7167,43 +7291,15 @@ std::unique_ptr<WebTab> WebEngine::createTab(const std::string& initialUrl,
     CefRefPtr<CefRequestContext> context;
     if (callbacks.privateMode && !callbacks.extensionPopup) {
         auto& cfg = engineConfig();
-        BrowserSettingsData settingsCopy;
-        bool created = false;
-        {
-            std::lock_guard lock(cfg.mu);
-            if (!cfg.privateContext) {
-                CefRequestContextSettings options;
-                cfg.privateContext = CefRequestContext::CreateContext(options, nullptr);
-                settingsCopy = cfg.settings;
-                created = static_cast<bool>(cfg.privateContext);
-            }
-            context = cfg.privateContext;
-        }
+        std::lock_guard lock(cfg.mu);
+        if (!cfg.privateContext.context)
+            cfg.privateContext.create(CefRequestContextSettings{}, cfg.settings, true);
+        context = cfg.privateContext.context;
         if (!context) return nullptr;
-        if (created) applyPreferences(context, settingsCopy, true);
     } else if (!callbacks.privateMode && !callbacks.extensionPopup &&
                !callbacks.profileId.empty() && callbacks.profileId != "personal") {
-        auto& cfg = engineConfig();
-        BrowserSettingsData settingsCopy;
-        bool created = false;
-        {
-            std::lock_guard lock(cfg.mu);
-            auto& slot = cfg.profileContexts[callbacks.profileId];
-            if (!slot) {
-                CefRequestContextSettings options;
-                if (!cfg.rootCachePath.empty()) {
-                    std::string pDir = cfg.rootCachePath + "/Profiles/" + callbacks.profileId;
-                    std::error_code ec;
-                    std::filesystem::create_directories(pDir, ec);
-                    CefString(&options.cache_path).FromString(pDir);
-                }
-                slot = CefRequestContext::CreateContext(options, nullptr);
-                settingsCopy = cfg.settings;
-                created = static_cast<bool>(slot);
-            }
-            context = slot;
-        }
-        if (created && context) applyPreferences(context, settingsCopy, false);
+        context = profileRequestContext(callbacks.profileId);
+        if (!context) return nullptr;
     }
     const uintptr_t hostWin = callbacks.displayWindow ? callbacks.displayWindow() : 0;
     const int displayHz = tabWindowRefreshRate(hostWin);

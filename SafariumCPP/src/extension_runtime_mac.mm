@@ -82,7 +82,11 @@ static int liveWindows;
 // Compile the shared implementation here so the host can use its queued
 // live loader directly for packages already staged by ExtensionImportJob.
 #define SXEngineRuntime MetalExtensionRuntime
+// PullRefreshController also owns gestures over native page children. A
+// second CEF spinner can outlive a wheel sequence cancelled at the edge.
+#define SX_METAL_EXTENSION_HOST 1
 #include "SXExtensionManager.mm"
+#undef SX_METAL_EXTENSION_HOST
 #include "SXExtensionWindowClient.inc"
 #undef SXEngineRuntime
 
@@ -397,6 +401,9 @@ CefRefPtr<CefClient> makeWindowClient() {
     return new SXRogueChromeWindowTrapClient();
 }
 void ready() {
+    // CEF loads dynamically, after the shared guard's constructor can run.
+    // Install before the first web tab, even when no popup is ever opened.
+    SXInstallExtensionPullToRefreshGuard();
     running = true;
     [manager() captureSessionIDBase];
     // Refresh only changed managed workers before the loader's queued startup sync.
@@ -510,11 +517,36 @@ bool takeURL(std::string& url, bool& incognito) {
 }
 
 extern "C" bool safariumVerifyExtensionPullToRefreshGuardForTesting() {
-    SXInstallExtensionPullToRefreshGuard();
     Class cls = objc_getClass("SXCEFPullToRefreshOverlay");
     if (!cls) return false;
     id overlay = [[cls alloc] init];
     if (!overlay) return false;
+
+    SEL selEnsure = NSSelectorFromString(@"ensureViewAttachedTo:topInset:darkMode:");
+    SEL selUpdate = NSSelectorFromString(@"updateOverscrollY:directTouch:rwhv:");
+    SEL selEnded  = NSSelectorFromString(@"handleDirectTouchEndedForRwhv:");
+    if (![overlay respondsToSelector:selEnsure] || ![overlay respondsToSelector:selUpdate] ||
+        ![overlay respondsToSelector:selEnded]) return false;
+    auto suppressed = [&](NSView *host) {
+        ((void (*)(id, SEL, NSView *, double, BOOL))objc_msgSend)(overlay, selEnsure, host, 0.0, NO);
+        if (SXCEFPTRSpinnerHostView(overlay) || host.subviews.count) {
+            SXCEFPTRInvalidateIfNeeded(overlay);
+            return false;
+        }
+        ((void (*)(id, SEL, double, BOOL, void *))objc_msgSend)(overlay, selUpdate, -85.0, YES, nullptr);
+        ((void (*)(id, SEL, void *))objc_msgSend)(overlay, selEnded, nullptr);
+        return host.subviews.count == 0 && !SXCEFPTRSpinnerHostView(overlay);
+    };
+
+    // Test the ordinary page first. Creating a popup installs the guard
+    // itself, which would mask a missing call on normal browser startup.
+    NSWindow *window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 360, 480)
+                                                  styleMask:NSWindowStyleMaskBorderless
+                                                    backing:NSBackingStoreBuffered
+                                                      defer:YES];
+    NSView *page = [[NSView alloc] initWithFrame:window.contentView.bounds];
+    [window.contentView addSubview:page];
+    if (!suppressed(page)) return false;
 
     NSPanel *panel = [[NSPanel alloc] initWithContentRect:NSMakeRect(0, 0, 360, 480)
                                                 styleMask:NSWindowStyleMaskBorderless
@@ -525,18 +557,5 @@ extern "C" bool safariumVerifyExtensionPullToRefreshGuardForTesting() {
     [popupHost addSubview:fakeRwhv];
     [panel.contentView addSubview:popupHost];
 
-    SEL selEnsure = NSSelectorFromString(@"ensureViewAttachedTo:topInset:darkMode:");
-    SEL selUpdate = NSSelectorFromString(@"updateOverscrollY:directTouch:rwhv:");
-    SEL selEnded  = NSSelectorFromString(@"handleDirectTouchEndedForRwhv:");
-    if ([overlay respondsToSelector:selEnsure]) {
-        ((void (*)(id, SEL, NSView *, double, BOOL))objc_msgSend)(overlay, selEnsure, fakeRwhv, 0.0, NO);
-    }
-    if ([overlay respondsToSelector:selUpdate]) {
-        ((void (*)(id, SEL, double, BOOL, void *))objc_msgSend)(overlay, selUpdate, -85.0, YES, nullptr);
-    }
-    if ([overlay respondsToSelector:selEnded]) {
-        ((void (*)(id, SEL, void *))objc_msgSend)(overlay, selEnded, nullptr);
-    }
-    const bool noSpinnerAttached = (fakeRwhv.subviews.count == 0) && (SXCEFPTRSpinnerHostView(overlay) == nil);
-    return noSpinnerAttached;
+    return suppressed(fakeRwhv);
 }
