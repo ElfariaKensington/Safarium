@@ -135,6 +135,7 @@ void SafariumApp::updateNavigationEntries(WebTabSlot& slot) {
                    !current.pendingLiveHistoryStep && pos == int(entries.size()) - 1 &&
                    index < int(histories_.size())) {
             histories_[index].restoredForward.clear();
+            histories_[index].previews.forward.clear();
         }
         if (!current.isLoading) current.pendingLiveHistoryStep = false;
 
@@ -169,6 +170,11 @@ void SafariumApp::updateNavigationEntries(WebTabSlot& slot) {
         current.entryId = entry(pos);
         current.backEntryId = pos > current.minLiveNavigationIndex ? entry(pos-1) : 0;
         current.forwardEntryId = entry(pos+1);
+        // A restored URL gets a Chromium entry only after navigation. Bind
+        // the preview to that entry before accepting a paint for the reveal.
+        if (swipe_.isHoldingCommittedSnapshot() && swipeDestination_.slot == id &&
+            !swipeDestination_.entry && !swipeDestination_.url.empty() && swipeDestination_.url == posUrl)
+            swipeDestination_.entry = current.entryId;
 
         // Address commits update history before the final loading callback.
         // Start the toolbar glide now, and enforce minLiveNavigationIndex bounds.
@@ -190,10 +196,13 @@ void SafariumApp::rememberFrame(WebTabSlot& slot) {
                                    bgra ? PixelFormat::PremultipliedBGRA8 : PixelFormat::PremultipliedRGBA8);
     const int entry = std::exchange(slot.entryId, 0);
     if (!image) return;
-    if (isMeaningfulThumbnailFrame(image)) slot.thumbnail = image;
+    const bool meaningful = isMeaningfulThumbnailFrame(image);
+    if (meaningful) slot.thumbnail = image;
     const float scale = slot.lastResizeScale > 0 ? slot.lastResizeScale : webDeviceScale();
     std::erase_if(snapshots_, [&](auto& s) { return s.slot == slot.slotId && s.entry == entry; });
     snapshots_.push_back({slot.slotId,entry,std::move(image),{frame.width()/scale,frame.height()/scale},slot.pageBackground,slot.url});
+    if (meaningful && fitsHistoryPane(frame) && frame.revision() != slot.departingPaintRev)
+        snapshots_.back().previewKey = HistoryPreviewKeys::newKey();
 #ifdef __APPLE__
     if (auto surface = frame.nativeSurface())
         snapshots_.back().encoded = macNavigationData(*surface);
@@ -224,8 +233,8 @@ void SafariumApp::rememberFrame(WebTabSlot& slot) {
 // The controller's timeout still handles genuinely solid-color documents.
 void SafariumApp::revealSwipeIfReady(const WebTabSlot& slot) {
     if (!swipe_.isHoldingCommittedSnapshot() || slot.slotId != swipeDestination_.slot ||
-        slot.entryId != swipeDestination_.entry || slot.isLoading || !slot.frame) return;
-    if (!isMeaningfulThumbnailFrame(slot.frame)) return;
+        !slot.entryId || slot.entryId != swipeDestination_.entry || slot.isLoading || !slot.frame) return;
+    if (slot.frame.revision() == slot.departingPaintRev || !isMeaningfulThumbnailFrame(slot.frame)) return;
     for (const auto& source : snapshots_) {
         if (source.slot == slot.slotId && source.entry == swipeSourceEntry_ &&
             stillShowsSource(slot.frame, source.image, swipeDestination_.image)) return;
@@ -257,9 +266,9 @@ void SafariumApp::stepScroll() {
         swipeNextCapture_ = time_ + .15f;
         if (current.slotId == swipeDestination_.slot && current.tab && current.tab->hasNativeChildView() &&
             !current.isLoading) {
-            if (current.entryId != swipeDestination_.entry && current.url == swipeDestination_.url)
+            if ((!current.entryId || current.entryId != swipeDestination_.entry) && current.url == swipeDestination_.url)
                 updateNavigationEntries(current);
-            if (current.entryId == swipeDestination_.entry) current.tab->requestBackgroundSnapshot();
+            if (current.entryId && current.entryId == swipeDestination_.entry) current.tab->requestBackgroundSnapshot();
         }
     }
     if (bar_.selected >= 0 && bar_.selected < int(webTabs_.size())) {
@@ -623,8 +632,24 @@ void SafariumApp::configureGestures() {
                 const std::string url = restored.back() == "safarium://start" ? std::string() : restored.back();
                 if (url.empty()) swipeDestination_.native = NativePreview::start;
                 else if (url == "safarium://history") swipeDestination_.native = NativePreview::history;
-                else if (url == slot.url && slot.frame) swipeDestination_.image = slot.frame;
-                else if (!privateMode_) swipeDestination_.image = activeThumbnailCache().get(url);
+                else {
+                    // A URL thumbnail can be from another tab, fragment, or
+                    // even the page we are leaving. Use this visit's own frame.
+                    swipeDestination_.url = url;
+                    const auto& keys = forward ? history.previews.forward : history.previews.back;
+                    if (keys.size() != restored.size() || keys.back().empty()) return;
+                    for (const auto& s : snapshots_) {
+                        if (s.slot != slot.slotId || s.url != url || s.previewKey != keys.back()) continue;
+                        swipeDestination_.image = historyImage(s);
+                        swipeDestination_.background = s.background;
+                        swipeDestination_.size = s.size;
+                        break;
+                    }
+                    if (!swipeDestination_.image && !privateMode_) {
+                        auto image = activeThumbnailCache().historyPreview(keys.back(), url);
+                        if (fitsHistoryPane(image)) swipeDestination_.image = std::move(image);
+                    }
+                }
             }
         }
     };
@@ -635,7 +660,8 @@ void SafariumApp::configureGestures() {
             swipe_.finishTransitionRevealIfNeeded();
             return;
         }
-        const bool cached = swipeDestination_.entry && swipeDestination_.image;
+        const bool cached = (swipeDestination_.entry && swipeDestination_.image) ||
+                            (!swipeDestination_.entry && !swipeDestination_.url.empty());
         swipeSourceEntry_ = cached && bar_.selected >= 0 && bar_.selected < int(webTabs_.size())
             ? webTabs_[bar_.selected].entryId : 0;
         swipeNextCapture_ = time_ + .06f;

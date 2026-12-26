@@ -7628,6 +7628,97 @@ static int exerciseNativeGestures(SafariumApp& app, Renderer& renderer, const fs
         return 0;
     }
 
+    if (const auto* mode = std::getenv("SAFARIUM_TEST_NATIVE_GESTURES"); mode && std::string_view(mode) == "restored-history") {
+        // Save real Chromium visits, then replace the tab and reload the session from disk.
+        const auto video = dir / "video.html", list = dir / "list.html";
+        const std::string videoUrl = "file://" + video.string(), listUrl = "file://" + list.string();
+        std::ofstream(video) << "<!doctype html><title>video</title><body style='height:100vh;background:linear-gradient(#111,#444)'>";
+        std::ofstream(list) << "<!doctype html><title>list</title><body style='height:100vh;background:linear-gradient(white,#ccc)'>";
+        auto& cache = app.browserProfile()->thumbnailCache;
+        auto matches = [](const Image& image, int shade) {
+            std::vector<uint8_t> row;
+            return image.width() == 2400 && image.height() >= 1400 && image.readTopRowsRGBA(1, row) &&
+                   !row.empty() && std::abs(int(row[0]) - shade) <= 5;
+        };
+        auto painted = [&](const char* page, int shade) {
+            if (!until(page)) return false;
+            for (int i = 0; i < 160; ++i) {
+                draw();
+                const auto& slot = app.activeWebSlotForTesting();
+                if (slot.entryId && !slot.isLoading && isMeaningfulThumbnailFrame(slot.frame) && matches(slot.frame, shade))
+                    return true;
+            }
+            return false;
+        };
+        auto reopen = [&](const std::string& otherUrl) {
+            app.saveSession();
+            // Another tab can overwrite the shared URL thumbnail with the wrong page.
+            cache.put(otherUrl, app.activeWebSlotForTesting().frame, true);
+            cache.clearMemory();
+            if (!app.browserProfile()->tabGroups.load()) return false;
+            app.openInitialTabs(true);
+            return true;
+        };
+        app.settingsStore().data().restoreSessionOnLaunch = true;
+        app.navigateActiveTab(listUrl);
+        if (!painted("list", 255)) return fail("Missing original list frame");
+        app.navigateActiveTab(videoUrl);
+        if (!painted("video", 17) || !reopen(listUrl) || !painted("video", 17)) return fail("Video did not restore");
+        std::ofstream(video) << "<!doctype html><title>pending video</title><body style='height:100vh'></body>";
+        std::ofstream(list) << "<!doctype html><title>pending list</title><body style='height:100vh'></body>";
+        for (int step = 0; step < 4; ++step) {
+            const bool forward = step % 2;
+            const int direction = forward ? -1 : 1;
+            const int expected = forward ? (step == 1 ? 17 : 51) : (step == 0 ? 255 : 221);
+            const auto& destination = forward ? videoUrl : listUrl;
+            auto preview = [&](const DrawList& frame) {
+                for (const auto& cmd : frame.images) {
+                    if (cmd.style.layer == ImageLayer::Backdrop && cmd.frame.h >= 600 && cmd.frame.w >= 1199 &&
+                        matches(cmd.image, expected)) return true;
+                }
+                return false;
+            };
+            for (bool cancel : {true, false}) {
+                gesture(InputEvent::Scroll, ScrollPhase::Began, direction * 65);
+                gesture(InputEvent::Scroll, ScrollPhase::Changed, direction * 600);
+                if (!preview(drawFrame())) return fail("Restored swipe lacks the correct full-resolution visit during drag");
+                gesture(InputEvent::Scroll, cancel ? ScrollPhase::Cancelled : ScrollPhase::Ended, 0);
+                if (cancel && (!until(forward ? "list" : "video", 40) ||
+                               app.activeWebSlotForTesting().url != (forward ? listUrl : videoUrl)))
+                    return fail("Cancelled history swipe changed the restored page");
+            }
+            // Keep each destination blank through 1.2 seconds of animation time.
+            int blank = 0, covered = 0;
+            for (int i = 0; i < 190 && (blank < 6 || covered < 120); ++i) {
+                const auto frame = drawFrame();
+                const auto& slot = app.activeWebSlotForTesting();
+                if (app.toolbar().tabs.at(app.toolbar().selected).address != destination) continue;
+                if (frame.underlayPunchoutRect.w || !preview(frame) || std::abs(chrome.x - expected / 255.f) > .035f) {
+                    std::cerr << "Restored history step " << step << " frame " << i
+                              << " child width " << frame.underlayPunchoutRect.w << " tint " << chrome.x << '\n';
+                    return fail("Restored swipe revealed the departing page or a blank surface after release");
+                }
+                ++covered;
+                if (title() == (forward ? "pending video" : "pending list") && slot.frame &&
+                    !isMeaningfulThumbnailFrame(slot.frame)) ++blank;
+            }
+            if (blank < 6 || covered < 120) return fail("Missing restored history blank paints");
+            // Revisit with changed content. The reverse swipe must use this newer paint.
+            app.executeActiveTabJs(forward
+                ? "document.body.style.background='linear-gradient(#333,#555)';document.title='video'"
+                : "document.body.style.background='linear-gradient(#ddd,#aaa)';document.title='list'");
+            if (!painted(forward ? "video" : "list", forward ? 51 : 221))
+                return fail("Restored swipe did not reveal the live page");
+            std::cout << "Restored history step " << step << " held the correct 2400 px preview for "
+                      << covered << " draws and revealed the live page\n" << std::flush;
+            if (step == 2) {
+                std::ofstream(list) << "<!doctype html><title>list</title><body style='height:100vh;background:linear-gradient(#ddd,#aaa)'>";
+                if (!reopen(videoUrl) || !painted("list", 221)) return fail("List did not restore with forward history");
+            }
+        }
+        return 0;
+    }
+
     if (const auto* mode = std::getenv("SAFARIUM_TEST_NATIVE_GESTURES"); mode && std::string_view(mode) == "history") {
         // History can commit while an SPA still paints the departing view. A
         // progress strip and an updated URL do not mean the destination is ready.

@@ -109,6 +109,7 @@ struct TabHistory {
     int cursor = -1;
     std::vector<std::string> restoredBack;
     std::vector<std::string> restoredForward;
+    HistoryPreviewKeys previews;
 };
 
 struct WebTabSlot {
@@ -119,6 +120,7 @@ struct WebTabSlot {
     lg::Image thumbnail;
     std::string persistedThumbnailUrl;
     uint64_t thumbnailPaintRev = 0;
+    uint64_t departingPaintRev = 0;
     bool thumbnailStale = false;
     PageViewport viewport;
     safarium::OverlayChromeKeeper overlayChrome;
@@ -852,6 +854,8 @@ private:
         std::string url;
         NativePreview native = NativePreview::none;
         std::shared_ptr<const std::vector<uint8_t>> encoded;
+        std::string previewKey;
+        bool saved = false;
     };
     void appendPage(lg::DrawList&, const lg::DrawList&, lg::Rect, lg::Vec4, float) const;
     void drawNativePreview(NativePreview, lg::ElementContext, lg::DrawList&, lg::Renderer&, float startReveal = 0.f);
@@ -1367,7 +1371,7 @@ private:
     void syncActiveLoadingProgress();
     bool canTabGoBack(int index) const;
     bool canTabGoForward(int index) const;
-    std::pair<std::vector<std::string>, std::vector<std::string>> persistedTabHistory(int index);
+    std::pair<std::vector<std::string>, std::vector<std::string>> persistedTabHistory(int index, HistoryPreviewKeys* previews = nullptr);
     void applyRestoredDestination(int index, const std::string& targetAddr);
     void jumpToRestoredHistory(int index, bool forward, int restoredIndex);
     void stepHistory(bool forward, bool fromSwipe = false);

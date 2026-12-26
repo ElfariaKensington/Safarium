@@ -2258,6 +2258,31 @@ TabGroupStore::TabGroupStore(const std::string& storageDir) {
     }
 }
 
+std::string HistoryPreviewKeys::newKey() { return storeUUID(); }
+
+void HistoryPreviewKeys::read(const Json& tab, size_t backCount, size_t forwardCount) {
+    auto readKeys = [&](const char* name, size_t count, auto& keys) {
+        keys.clear();
+        const auto& items = tab.get(name).aval;
+        if (count > 50 || items.size() != count) return;
+        for (const auto& item : items)
+            keys.push_back(item.sval.size() == 36 ? item.sval : std::string{});
+    };
+    readKeys("backPreviews", backCount, back);
+    readKeys("forwardPreviews", forwardCount, forward);
+}
+
+void HistoryPreviewKeys::write(Json& tab, size_t backCount, size_t forwardCount) const {
+    auto writeKeys = [&](const char* name, size_t count, const auto& keys) {
+        if (keys.size() != count || std::none_of(keys.begin(), keys.end(), [](const auto& k) { return !k.empty(); })) return;
+        Json items = Json::array();
+        for (const auto& key : keys) items.push(Json(key));
+        tab[name] = std::move(items);
+    };
+    writeKeys("backPreviews", backCount, back);
+    writeKeys("forwardPreviews", forwardCount, forward);
+}
+
 bool TabGroupStore::load() {
     Json root;
     if (!Json::loadFile(filePath_, root) || !root.isObject()) return false;
@@ -2296,6 +2321,7 @@ bool TabGroupStore::load() {
                     tt.pinned = t.has("pinned") ? t["pinned"].asBool(false) : false;
                     tt.backUrls = readHistoryUrls(t, "backURLs", "backUrls");
                     tt.forwardUrls = readHistoryUrls(t, "forwardURLs", "forwardUrls");
+                    tt.previews.read(t, tt.backUrls.size(), tt.forwardUrls.size());
                     rec.tabs.push_back(std::move(tt));
                 }
             }
@@ -2339,8 +2365,9 @@ bool TabGroupStore::save() const {
             to["url"] = t.url;
             to["pinned"] = t.pinned;
             Json backArr = writeHistoryUrls(t.backUrls);
-            if (!backArr.aval.empty()) to["backURLs"] = std::move(backArr);
             Json fwdArr = writeHistoryUrls(t.forwardUrls);
+            t.previews.write(to, backArr.aval.size(), fwdArr.aval.size());
+            if (!backArr.aval.empty()) to["backURLs"] = std::move(backArr);
             if (!fwdArr.aval.empty()) to["forwardURLs"] = std::move(fwdArr);
             tarr.push(std::move(to));
         }

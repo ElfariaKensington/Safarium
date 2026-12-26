@@ -805,6 +805,8 @@ int main(int argc, char** argv) {
         std::vector<std::string> fwd = {"https://history.example/fwd-far", "safarium://start", "https://history.example/fwd-near"};
         TabGroupTab t0{"Current", "https://history.example/current", true, bigBack, fwd};
         TabGroupTab t1{"Plain", "https://history.example/plain", false, {}, {}};
+        t0.previews.forward = {HistoryPreviewKeys::newKey(), {}, HistoryPreviewKeys::newKey()};
+        t0.previews.back = {HistoryPreviewKeys::newKey()};
         groups.updateGroupTabs(0, {t0, t1}, 0);
 
         TabGroupStore reloaded;
@@ -817,6 +819,9 @@ int main(int argc, char** argv) {
               savedTabs[1].backUrls.empty() &&
               savedTabs[1].forwardUrls.empty(),
               "TabGroupStore round-trips backURLs/forwardURLs, filters about:blank, and caps to 50 entries");
+        check(savedTabs.size() == 2 && savedTabs[0].previews.forward == t0.previews.forward &&
+              savedTabs[0].previews.back.empty() && savedTabs[1].previews.forward.empty(),
+              "Saved visit previews preserve stack order and reject misaligned keys");
 
         std::ofstream(BrowserSettingsStore::appSupportDir() + "/tab-groups-cpp.json")
             << R"({"activeIndex":0,"groups":[{"id":"default","name":"Default","selectedIdx":0,"tabs":[{"title":"Legacy","url":"https://legacy.example/","pinned":false}]}]})";

@@ -5,6 +5,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
+#include <memory>
 #include <mutex>
 #include <span>
 #include <string>
@@ -60,14 +61,22 @@ public:
     // or an empty image if frame is empty or blank.
     lg::Image put(const std::string& url, const lg::Image& frame, bool persistToDisk = true);
 
+    // Session history uses immutable, visit-specific viewport captures. The
+    // 560 px URL cache above is shared by overview cards and hover previews.
+    void saveHistoryPreview(const std::string& visit, const std::string& url, const lg::Image& frozen,
+                            std::shared_ptr<const std::vector<uint8_t>> encoded);
+    lg::Image historyPreview(const std::string& visit, const std::string& url);
+    void clearHistoryPreviews();
+
     void clearMemory();
     void flushDiskWrites();
 
 private:
     void touchLru(const std::string& key);
-    void enqueueDiskWrite(const std::string& key, const lg::Image& thumb);
+    void enqueueDiskWrite(const std::string& key, const lg::Image& thumb,
+                          std::shared_ptr<const std::vector<uint8_t>> encoded = {}, bool history = false);
     void diskWriterLoop();
-    static void pruneDiskDir(const std::string& dir, size_t maxEntries);
+    static void pruneDiskDir(const std::string& dir, size_t maxEntries, bool history = false);
 
     std::string cacheDir_;
     size_t maxMemoryEntries_ = 48;
@@ -81,6 +90,8 @@ private:
         std::string key;
         lg::Image image;
         size_t maxDiskEntries = 120;
+        std::shared_ptr<const std::vector<uint8_t>> encoded;
+        bool history = false;
     };
     std::mutex ioMu_;
     std::condition_variable ioCv_;

@@ -2287,6 +2287,9 @@ int main() {
                 lg::Image freshPage = lg::Image::fromPixels(rw, rh, rich, lg::PixelFormat::PremultipliedRGBA8);
                 auto saved = writer.put("https://github.com/org/repo/actions", freshPage, true);
                 check(bool(saved), "TabThumbnailCache::put stores valid thumbnail");
+                auto bgra = lg::Image::fromPixels(rw, rh, rich, lg::PixelFormat::PremultipliedBGRA8);
+                writer.saveHistoryPreview("visit-one", "https://example.org/#page", freshPage, {});
+                writer.saveHistoryPreview("visit-two", "https://example.org/#page", bgra, {});
                 // Attempt to overwrite with blank frame must fail and keep valid cached thumbnail intact.
                 check(!writer.put("https://github.com/org/repo/actions", blankImg, true),
                       "TabThumbnailCache::put rejects blank frame overwrite");
@@ -2302,6 +2305,19 @@ int main() {
                 auto dupRestored = reader.get("https://github.com/org/repo/actions#section");
                 check(dupRestored && dupRestored.width() == 560,
                       "Duplicate URL tab resolves cached thumbnail immediately");
+                auto one = reader.historyPreview("visit-one", "https://example.org/#page");
+                auto two = reader.historyPreview("visit-two", "https://example.org/#page");
+                check(one && two && one.width() == rw && one.height() == rh && two.width() == rw && two.height() == rh &&
+                      one.pixels()[0] == rich[0] && two.pixels()[0] == rich[2],
+                      "Full-size visit previews for the same address keep separate RGBA and BGRA content");
+                check(!reader.historyPreview("visit-one", "https://example.org/#other") &&
+                      !reader.historyPreview("unknown", "https://example.org/#page") &&
+                      !reader.historyPreview("", "https://github.com/org/repo/actions"),
+                      "Unmatched visits and legacy sessions never substitute an overview thumbnail");
+                reader.clearHistoryPreviews();
+                check(!reader.historyPreview("visit-one", "https://example.org/#page") &&
+                      !reader.historyPreview("visit-two", "https://example.org/#page"),
+                      "Clearing history removes persisted viewport captures");
             }
             fs::remove_all(tmpDir, ec);
 

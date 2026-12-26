@@ -593,11 +593,13 @@ if(BUILD_TESTING)
             target_link_libraries(SafariumDesktopTests PRIVATE "$<TARGET_PROPERTY:SafariumCPP,LINK_LIBRARIES>")
             add_dependencies(SafariumDesktopTests SafariumCPP)
             add_test(NAME SafariumDesktopGestureTests COMMAND ${desktop_test_command})
+            add_test(NAME SafariumRestoredHistoryTests COMMAND ${desktop_test_command})
+            set_tests_properties(SafariumRestoredHistoryTests PROPERTIES ENVIRONMENT "SAFARIUM_TEST_RESTORED_HISTORY=1")
             add_test(NAME SafariumPipTests COMMAND ${desktop_test_command})
             add_test(NAME SafariumTranslateTests COMMAND ${desktop_test_command})
             set_tests_properties(SafariumPipTests PROPERTIES ENVIRONMENT "SAFARIUM_TEST_PIP_ONLY=1")
             set_tests_properties(SafariumTranslateTests PROPERTIES ENVIRONMENT "SAFARIUM_TEST_TRANSLATE_ONLY=1")
-            set_tests_properties(SafariumDesktopGestureTests SafariumPipTests SafariumTranslateTests
+            set_tests_properties(SafariumDesktopGestureTests SafariumRestoredHistoryTests SafariumPipTests SafariumTranslateTests
                 PROPERTIES TIMEOUT 90 RUN_SERIAL TRUE
                 FAIL_REGULAR_EXPRESSION "Skipping CefShutdown;Safarium renderer terminated;FATAL:")
             find_package(Python3 COMPONENTS Interpreter QUIET)
@@ -671,6 +673,10 @@ if(BUILD_TESTING)
             add_test(NAME SafariumNativeHistoryTests COMMAND SafariumLiveTabTests --test-type)
             set_tests_properties(SafariumNativeHistoryTests PROPERTIES TIMEOUT 35
                 ENVIRONMENT "SAFARIUM_TEST_NATIVE_GESTURES=history"
+                FAIL_REGULAR_EXPRESSION "Skipping CefShutdown")
+            add_test(NAME SafariumRestoredHistoryTests COMMAND SafariumLiveTabTests --test-type)
+            set_tests_properties(SafariumRestoredHistoryTests PROPERTIES TIMEOUT 35
+                ENVIRONMENT "SAFARIUM_TEST_NATIVE_GESTURES=restored-history"
                 FAIL_REGULAR_EXPRESSION "Skipping CefShutdown")
             add_test(NAME SafariumPageTransitionTests COMMAND SafariumLiveTabTests --test-type)
             set_tests_properties(SafariumPageTransitionTests PROPERTIES TIMEOUT 35

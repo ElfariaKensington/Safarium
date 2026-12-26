@@ -320,12 +320,24 @@ private:
     bool persist(const std::vector<NotifyMeTask>& tasks) const;
 };
 
+struct Json;
+
+// Parallel to the saved URL stacks. Two visits to the same URL can have
+// different scroll positions, application state, or even different content.
+struct HistoryPreviewKeys {
+    std::vector<std::string> back, forward;
+    static std::string newKey();
+    void read(const Json& tab, size_t backCount, size_t forwardCount);
+    void write(Json& tab, size_t backCount, size_t forwardCount) const;
+};
+
 struct TabGroupTab {
     std::string title;
     std::string url;
     bool pinned = false;
     std::vector<std::string> backUrls;
     std::vector<std::string> forwardUrls;
+    HistoryPreviewKeys previews;
 };
 
 struct TabGroupRecord {

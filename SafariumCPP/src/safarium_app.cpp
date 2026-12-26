@@ -1129,6 +1129,7 @@ static Json encodeWindowTabs(const TabGroupRecord& group) {
         for (const auto& url : tab.forwardUrls) forward.push(Json(url));
         item["backUrls"] = std::move(back);
         item["forwardUrls"] = std::move(forward);
+        tab.previews.write(item, tab.backUrls.size(), tab.forwardUrls.size());
         tabs.push(std::move(item));
     }
     result["tabs"] = std::move(tabs);
@@ -1145,6 +1146,7 @@ static TabGroupRecord decodeWindowTabs(const Json& value) {
         tab.pinned = t.get("pinned").asBool(false);
         for (const auto& u : t.get("backUrls").aval) tab.backUrls.push_back(u.asString());
         for (const auto& u : t.get("forwardUrls").aval) tab.forwardUrls.push_back(u.asString());
+        tab.previews.read(t, tab.backUrls.size(), tab.forwardUrls.size());
         group.tabs.push_back(std::move(tab));
     }
     if (!group.tabs.empty())
@@ -1227,12 +1229,7 @@ void SafariumApp::restorePendingSecondaryWindows() {
             child->webTabs_.emplace_back();
             child->webTabs_.back().slotId = child->nextTabSlotId_++;
             child->webTabs_.back().pendingRestoredNavigation = !t.url.empty() && !t.url.starts_with("safarium://");
-            TabHistory h;
-            for (const auto& u : t.backUrls) h.stack.push_back(u);
-            h.stack.push_back(t.url);
-            h.cursor = int(h.stack.size()) - 1;
-            for (const auto& u : t.forwardUrls) h.stack.push_back(u);
-            child->histories_.push_back(std::move(h));
+            child->histories_.push_back(TabHistory{{t.url}, 0, t.backUrls, t.forwardUrls, t.previews});
         }
         child->bar_.selected = session.current.selectedIdx;
         if (!openApplicationWindow(child)) {
@@ -1262,8 +1259,9 @@ TabGroupRecord SafariumApp::captureWindowTabs(bool saveThumbnails) {
             updateAndPersistThumbnail(i, true);
         }
         if (i == bar_.selected) group.selectedIdx = int(group.tabs.size());
-        auto [backUrls, forwardUrls] = persistedTabHistory(i);
-        group.tabs.push_back({tab.title, tab.address, tab.pinned, std::move(backUrls), std::move(forwardUrls)});
+        HistoryPreviewKeys previews;
+        auto [backUrls, forwardUrls] = persistedTabHistory(i, &previews);
+        group.tabs.push_back({tab.title, tab.address, tab.pinned, std::move(backUrls), std::move(forwardUrls), std::move(previews)});
     }
     return group;
 }
@@ -2443,6 +2441,11 @@ void SafariumApp::syncHistoriesSize() {
     }
 }
 
+static bool isThumbnailableTabUrl(const std::string& url) {
+    return !url.empty() && !url.starts_with("safarium://") &&
+           !url.starts_with("devtools:") && !url.starts_with("data:");
+}
+
 static bool isShellNativeAddress(const std::string& addr) {
     return addr.empty() || addr == "safarium://start" || addr == "safarium://history";
 }
@@ -2483,26 +2486,33 @@ namespace {
 using HistoryStacks = std::pair<std::vector<std::string>, std::vector<std::string>>;
 
 struct HistoryTimeline {
-    std::vector<std::string> urls;
+    struct Visit { std::string url, preview; };
+    std::vector<Visit> visits;
     int current = 0;
 
     // Both stacks keep the nearest destination at the back.
-    HistoryStacks stacksAt(int position) const {
-        auto stack = [&](int step) {
+    HistoryStacks stacksAt(int position, HistoryPreviewKeys* previews) const {
+        auto stack = [&](int step, std::vector<std::string>* keys) {
             std::vector<std::string> entries;
-            for (int i = position + step; i >= 0 && i < int(urls.size()) && entries.size() < 50; i += step) {
-                if (!urls[i].empty() && urls[i] != "about:blank") entries.push_back(urls[i]);
+            if (keys) keys->clear();
+            for (int i = position + step; i >= 0 && i < int(visits.size()) && entries.size() < 50; i += step) {
+                const auto& visit = visits[i];
+                if (visit.url.empty() || visit.url == "about:blank") continue;
+                entries.push_back(visit.url);
+                if (keys) keys->push_back(visit.preview);
             }
             std::reverse(entries.begin(), entries.end());
+            if (keys) std::reverse(keys->begin(), keys->end());
             return entries;
         };
-        return {stack(-1), stack(1)};
+        return {stack(-1, previews ? &previews->back : nullptr), stack(1, previews ? &previews->forward : nullptr)};
     }
 };
 
 // A run of live CEF pages occupies one slot in the shell's history. Expand
 // it before splitting the timeline at the current page or a menu destination.
-HistoryTimeline historyTimeline(const TabHistory& h, const WebTabSlot& slot, const std::string& currentAddr) {
+HistoryTimeline historyTimeline(const TabHistory& h, const WebTabSlot& slot, const std::string& currentAddr,
+                                const auto& snapshots) {
     const bool currentNative = isShellNativeAddress(currentAddr);
     const bool hasLiveWeb = slot.tab &&
         slot.navigationIndex >= slot.minLiveNavigationIndex &&
@@ -2520,52 +2530,76 @@ HistoryTimeline historyTimeline(const TabHistory& h, const WebTabSlot& slot, con
     }
 
     HistoryTimeline result;
-    auto& timeline = result.urls;
-    for (const auto& u : h.restoredBack) timeline.push_back(encodeHistoryUrl(u));
+    auto& timeline = result.visits;
+    auto restored = [&](const auto& urls, const auto& keys, size_t i) {
+        timeline.push_back({encodeHistoryUrl(urls[i]), keys.size() == urls.size() ? keys[i] : std::string{}});
+    };
+    auto live = [&](int k, const std::string& url) {
+        auto& visit = timeline.emplace_back(encodeHistoryUrl(url), std::string{});
+        if (!hasLiveWeb) return;
+        for (const auto& s : snapshots) {
+            if (s.slot == slot.slotId && s.entry == k + 1 && s.url == url) {
+                visit.preview = s.previewKey;
+                break;
+            }
+        }
+    };
+    for (size_t i = 0; i < h.restoredBack.size(); ++i) restored(h.restoredBack, h.previews.back, i);
 
     const int clampedCursor = std::clamp(h.cursor, 0, std::max(0, int(h.stack.size()) - 1));
     for (int s = 0; s < clampedCursor && s < int(h.stack.size()); ++s) {
         if (s == webStackIdx) {
             for (int k = slot.minLiveNavigationIndex; k <= slot.navigationIndex; ++k)
-                timeline.push_back(encodeHistoryUrl(slot.navigationEntries[k].url));
+                live(k, slot.navigationEntries[k].url);
         } else {
-            timeline.push_back(encodeHistoryUrl(h.stack[s]));
+            timeline.push_back({encodeHistoryUrl(h.stack[s]), {}});
         }
     }
     if (!currentNative && hasLiveWeb) {
         for (int k = slot.minLiveNavigationIndex; k < slot.navigationIndex; ++k)
-            timeline.push_back(encodeHistoryUrl(slot.navigationEntries[k].url));
+            live(k, slot.navigationEntries[k].url);
     }
 
     result.current = int(timeline.size());
-    timeline.push_back(encodeHistoryUrl(currentAddr));
+    live(slot.navigationIndex, currentAddr);
 
     if (!currentNative && hasLiveWeb) {
         for (int k = slot.navigationIndex + 1; k < int(slot.navigationEntries.size()); ++k)
-            timeline.push_back(encodeHistoryUrl(slot.navigationEntries[k].url));
+            live(k, slot.navigationEntries[k].url);
     }
     for (int s = clampedCursor + 1; s < int(h.stack.size()); ++s) {
         if (s == webStackIdx) {
             for (int k = slot.navigationIndex; k < int(slot.navigationEntries.size()); ++k)
-                timeline.push_back(encodeHistoryUrl(slot.navigationEntries[k].url));
+                live(k, slot.navigationEntries[k].url);
         } else {
-            timeline.push_back(encodeHistoryUrl(h.stack[s]));
+            timeline.push_back({encodeHistoryUrl(h.stack[s]), {}});
         }
     }
-    for (auto it = h.restoredForward.rbegin(); it != h.restoredForward.rend(); ++it)
-        timeline.push_back(encodeHistoryUrl(*it));
+    for (size_t i = h.restoredForward.size(); i > 0; --i) restored(h.restoredForward, h.previews.forward, i - 1);
     return result;
 }
 } // namespace
 
-HistoryStacks SafariumApp::persistedTabHistory(int index) {
+HistoryStacks SafariumApp::persistedTabHistory(int index, HistoryPreviewKeys* previews) {
     syncWebTabsSize();
     syncHistoriesSize();
     if (index < 0 || index >= int(bar_.tabs.size())) return {};
     auto& slot = webTabs_[index];
     if (slot.tab) updateNavigationEntries(slot);
-    auto timeline = historyTimeline(histories_[index], slot, decodeHistoryUrl(bar_.tabs[index].address));
-    return timeline.stacksAt(timeline.current);
+    auto timeline = historyTimeline(histories_[index], slot, decodeHistoryUrl(bar_.tabs[index].address), snapshots_);
+    auto stacks = timeline.stacksAt(timeline.current, previews);
+    if (previews && !privateMode_ && settingsStore_.data().restoreSessionOnLaunch) {
+        // Only write visits actually retained by this session. The cache
+        // lives with the active profile and never contains private pages.
+        for (auto& s : snapshots_) {
+            if (s.slot != slot.slotId || s.saved || s.previewKey.empty() || !isThumbnailableTabUrl(s.url)) continue;
+            const auto saved = [&](const auto& keys) { return std::find(keys.begin(), keys.end(), s.previewKey) != keys.end(); };
+            if (!saved(previews->back) && !saved(previews->forward)) continue;
+            activeThumbnailCache().saveHistoryPreview(s.previewKey, s.url, s.image, s.encoded);
+            s.saved = true;
+        }
+    }
+    return stacks;
 }
 
 void SafariumApp::applyRestoredDestination(int index, const std::string& targetAddr) {
@@ -2621,11 +2655,17 @@ void SafariumApp::jumpToRestoredHistory(int index, bool forward, int restoredInd
     const auto& targetStack = forward ? h.restoredForward : h.restoredBack;
     if (restoredIndex < 0 || restoredIndex >= int(targetStack.size())) return;
 
-    auto timeline = historyTimeline(h, slot, decodeHistoryUrl(bar_.tabs[index].address));
+    const std::string targetAddr = decodeHistoryUrl(targetStack[restoredIndex]);
+    // Freeze the departing visit before splitting the stacks. Otherwise
+    // the reverse swipe has only a URL, even though we just saw this page.
+    if (!isShellNativeAddress(targetAddr) && !isShellNativeAddress(bar_.tabs[index].address)) {
+        rememberFrame(slot);
+        slot.departingPaintRev = paintRevision(slot.frame);
+    }
+    auto timeline = historyTimeline(h, slot, decodeHistoryUrl(bar_.tabs[index].address), snapshots_);
     // Restored stacks occupy the two ends of the expanded timeline.
-    const int target = forward ? int(timeline.urls.size()) - 1 - restoredIndex : restoredIndex;
-    const std::string targetAddr = decodeHistoryUrl(timeline.urls[target]);
-    std::tie(h.restoredBack, h.restoredForward) = timeline.stacksAt(target);
+    const int target = forward ? int(timeline.visits.size()) - 1 - restoredIndex : restoredIndex;
+    std::tie(h.restoredBack, h.restoredForward) = timeline.stacksAt(target, &h.previews);
     applyRestoredDestination(index, targetAddr);
 }
 
@@ -6207,11 +6247,6 @@ const lg::Image& SafariumApp::tabThumbnailImage(int index) const {
     return kEmpty;
 }
 
-static bool isThumbnailableTabUrl(const std::string& url) {
-    return !url.empty() && !url.starts_with("safarium://") &&
-           !url.starts_with("devtools:") && !url.starts_with("data:");
-}
-
 void SafariumApp::hydrateThumbnailFromCache(int index) {
     if (privateMode_ || index < 0 || index >= int(bar_.tabs.size()) || index >= int(webTabs_.size())) return;
     if (!isThumbnailableTabUrl(bar_.tabs[index].address)) return;
@@ -6229,6 +6264,8 @@ void SafariumApp::updateAndPersistThumbnail(int index, bool forceDisk) {
     if (!slot.frame || slot.failure.error()) return;
     const std::string& url = bar_.tabs[index].address;
     const uint64_t rev = paintRevision(slot.frame);
+    // Load end may come before the first paint of a restored page.
+    if (rev && rev == slot.departingPaintRev) return;
     if (!forceDisk && !slot.thumbnailStale && slot.thumbnail && slot.persistedThumbnailUrl == url &&
         (rev == 0 || rev == slot.thumbnailPaintRev)) return;
     if (privateMode_) {
@@ -8200,7 +8237,7 @@ bool SafariumApp::loadTabGroup(int groupIdx, bool saveOutgoingThumbnails) {
             std::string title = t.title.empty() ? (addr == "safarium://history" ? "History" : "Start Page") : t.title;
             BrowserTab bt{std::move(title), addr, art, t.pinned};
             bar_.tabs.push_back(std::move(bt));
-            histories_.push_back(TabHistory{{addr}, 0, t.backUrls, t.forwardUrls});
+            histories_.push_back(TabHistory{{addr}, 0, t.backUrls, t.forwardUrls, t.previews});
         }
     }
     syncWebTabsSize();
@@ -8738,11 +8775,15 @@ void SafariumApp::navigateActiveTab(const std::string& urlOrQuery, const std::st
     const bool hadLiveTabBefore = bar_.selected < int(webTabs_.size()) && webTabs_[bar_.selected].tab != nullptr;
     if (hadLiveTabBefore) webTabs_[bar_.selected].awaitingLinkCommit = false;
     histories_[bar_.selected].restoredForward.clear();
+    histories_[bar_.selected].previews.forward.clear();
     if (!hadLiveTabBefore && !isShellNativeAddress(prevAddr) && !isShellNativeAddress(url) && prevAddr != url &&
         WebEngine::shared().canCreateTabs()) {
         auto& rb = histories_[bar_.selected].restoredBack;
         if (prevAddr != "about:blank") {
             rb.push_back(encodeHistoryUrl(prevAddr));
+            auto& keys = histories_[bar_.selected].previews.back;
+            keys.resize(rb.size());
+            if (keys.size() > 50) keys.erase(keys.begin(), keys.end() - 50);
             if (rb.size() > 50) rb.erase(rb.begin(), rb.end() - 50);
         }
     }

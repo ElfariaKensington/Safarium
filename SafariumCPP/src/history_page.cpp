@@ -323,6 +323,7 @@ void SafariumApp::confirmClearHistory() {
     auto& usage = runtime ? runtime->suggestionUsage : profile_->suggestionUsage;
     const auto cutoff=HistoryStore::cutoffForRange(static_cast<ClearHistoryRange>(clearHistoryRangeIdx_));
     history.clearSince(cutoff);
+    (runtime ? runtime->thumbnailCache : profile_->thumbnailCache).clearHistoryPreviews();
     if(cutoff<=0) {
         usage.clearAll();
         sx::privacy::SXPrivacyEngine::Shared().ResetNormalHTTPState();

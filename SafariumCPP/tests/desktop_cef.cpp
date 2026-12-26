@@ -24,7 +24,9 @@ namespace fs = std::filesystem;
 static int checkGestures(SafariumApp& app, lg::Renderer& renderer, const fs::path& root) {
     app.settingsStore().data().refractiveGlassToolbar = true;
     app.setViewport(1000, 720);
-    app.openInitialTabs(false);
+    const bool restoredHistory = std::getenv("SAFARIUM_TEST_RESTORED_HISTORY") != nullptr;
+    if (restoredHistory) app.settingsStore().data().restoreSessionOnLaunch = true;
+    app.openInitialTabs(restoredHistory);
     lg::DrawList frame;
     auto tick = [&](int count) {
         for (int i = 0; i < count; ++i) {
@@ -104,6 +106,65 @@ static int checkGestures(SafariumApp& app, lg::Renderer& renderer, const fs::pat
         }
         return held;
     };
+
+    if (restoredHistory) {
+        const auto list = root / "list.html", video = root / "video.html";
+        auto writePage = [&](const fs::path& file, int shade) {
+            std::ofstream(file) << "<!doctype html><title>" << file.stem().string()
+                << "</title><body style='height:100vh;background:linear-gradient(rgb("
+                << shade << "," << shade << "," << shade << "),#888)'>";
+        };
+        auto visible = [&](int shade, int side) {
+            // CEF's backing scale depends on the platform and display DPI.
+            const int width = app.activeWebFrameWidth(), height = app.activeWebFrameHeight();
+            if (width < 1000 || height < 600) return false;
+            for (const auto& cmd : frame.images) {
+                if (cmd.style.layer != lg::ImageLayer::Backdrop || cmd.image.width() != width || cmd.image.height() != height ||
+                    (side == 0 ? std::abs(cmd.frame.x) > 1 : side * cmd.frame.x <= 0)) continue;
+                // The empty first paint and the list's top edge are both white.
+                if (!isMeaningfulThumbnailFrame(cmd.image)) continue;
+                std::vector<uint8_t> row;
+                if (cmd.image.readTopRowsRGBA(1, row) && !row.empty() && std::abs(int(row[0]) - shade) <= 5) return true;
+            }
+            return false;
+        };
+        auto painted = [&](const char* title, int shade) {
+            if (!waitFor(title)) return false;
+            for (int i = 0; i < 240; ++i) {
+                tick(1);
+                if (visible(shade, 0)) return true;
+            }
+            return false;
+        };
+        writePage(list, 255);
+        writePage(video, 17);
+        app.navigateActiveTab(testPageURL(list));
+        if (!painted("list", 255)) return fail("Initial list did not paint");
+        app.navigateActiveTab(testPageURL(video));
+        if (!painted("video", 17)) return fail("Initial video did not paint");
+        app.saveSession();
+        app.clearThumbnailMemoryCache();
+        if (!app.browserProfile()->tabGroups.load()) return fail("Session did not load");
+        app.openInitialTabs(true);
+        if (!painted("video", 17)) return fail("Video did not restore");
+        // A held preview can outlive load end. Give every new document a
+        // different shade so only a live paint can start the next swipe.
+        struct Visit { bool back; int expected, live; };
+        for (auto [back, expected, live] : {Visit{true, 255, 187}, Visit{false, 17, 51},
+                                          Visit{true, 187, 221}, Visit{false, 51, 85}}) {
+            writePage(back ? list : video, live);
+            replay(back ? "swipe 62 12 0" : "swipe -62 12 0");
+            if (!visible(expected, back ? -1 : 1)) {
+                std::cerr << "Expected shade " << expected << " at " << app.activeWebFrameWidth() << "x" << app.activeWebFrameHeight()
+                          << ", back " << app.toolbar().canGoBack << " forward " << app.toolbar().canGoForward << '\n';
+                return fail("Wrong full-size restored history preview");
+            }
+            std::cout << "Restored " << (back ? "back" : "forward") << " preview matched the "
+                      << app.activeWebFrameWidth() << " px viewport and expected content\n";
+            if (!painted(back ? "list" : "video", live)) return fail("Restored destination did not paint");
+        }
+        return 0;
+    }
 
     for (auto name : {"first", "second"})
         std::ofstream(root / (std::string(name) + ".html")) << "<!doctype html><title>" << name
