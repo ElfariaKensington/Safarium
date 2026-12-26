@@ -45,6 +45,7 @@ class DownloadPopover {
     lg::GlassStyleOverride glassStyle;
     std::vector<Entry> entries;
     std::function<void(int index, const std::string &action)> onAction;
+    std::function<bool(const std::string& path, const lg::Image& icon)> onDragFile;
 
     bool isOpen() const { return open_; }
     void toggle() {
@@ -66,12 +67,14 @@ class DownloadPopover {
         open_ = false;
         menu_.close();
         menuRow_ = -1;
+        dragPath_.clear();
         pressed_ = -1;
         hovered_ = -1;
     }
     void layout(lg::Vec2 anchor, float vpW, float vpH) {
         if (viewport_.x != vpW || viewport_.y != vpH) {
             menu_.close();
+            dragPath_.clear();
             pressed_ = -1;
         }
         anchor_ = anchor;
@@ -90,6 +93,7 @@ class DownloadPopover {
             close();
             return true;
         }
+        if (ev.type != lg::InputEvent::MouseMove) dragPath_.clear();
         if (menu_.isOpen()) {
             int id = menu_.input(ev);
             if (id > 0) perform(menuRow_, id);
@@ -108,6 +112,16 @@ class DownloadPopover {
         switch (ev.type) {
         case lg::InputEvent::MouseMove:
             hovered_ = hit(point);
+            if (!dragPath_.empty() && (point - dragOrigin_).lenSq() >= kDragThreshold * kDragThreshold) {
+                // A transfer can insert a new row while the mouse is down.
+                // Disarm before calling the system, which may consume mouse-up.
+                const int row = pressed_;
+                pressed_ = -1;
+                std::string path;
+                path.swap(dragPath_);
+                if (valid(row) && canDrag(entries[row]) && entries[row].path == path &&
+                    onDragFile && onDragFile(path, entryIcon(entries[row]))) close();
+            }
             return true;
         case lg::InputEvent::PointerLeave:
             hovered_ = -1;
@@ -170,6 +184,10 @@ class DownloadPopover {
                 return true;
             }
             hovered_ = pressed_ = hit(point);
+            if (valid(pressed_) && canDrag(entries[pressed_]) && !ev.shift && !ev.cmd && !ev.ctrl) {
+                dragOrigin_ = point;
+                dragPath_ = entries[pressed_].path;
+            }
             if (pressed_ == ClearHit) {
                 clearShine_ = {};
                 clearMotion_.onPointerDown(point);
@@ -555,7 +573,8 @@ class DownloadPopover {
     static constexpr float kRowHeight = 52.0f;
     static constexpr float kBottomPadding = 12.0f;
     static constexpr float kSelectionInsetX = 10.0f;
-    static constexpr float kSelectionRadius = 7.0f;
+    static constexpr float kSelectionRadius = 13.0f;
+    static constexpr float kDragThreshold = 5.0f;
     static constexpr float kTextX = 60.5f;
     static constexpr float kSeparatorX = 60.5f;
     static constexpr float kSeparatorRightInset = 17.0f;
@@ -581,6 +600,8 @@ class DownloadPopover {
     lg::Spring1D reveal_{0.0f, 0.27f, 0.56f};
     lg::Spring1D animHeight_{kHeaderHeight + kBottomPadding + kRowHeight, .24f, .86f};
     lg::Vec2 anchor_, viewport_;
+    lg::Vec2 dragOrigin_;
+    std::string dragPath_;
     float preferredWidth_ = 292.f;
     int selected_ = -1, selectionAnchor_ = -1, hovered_ = -1, pressed_ = -1, menuRow_ = -1;
     std::set<int> selectedRows_;
@@ -653,6 +674,15 @@ class DownloadPopover {
         return lg::Image::fromPixels(w, h, pixels, lg::PixelFormat::PremultipliedRGBA8);
     }
 
+    static const lg::Image& entryIcon(const Entry& entry) {
+        static const lg::Image generic = documentIcon(Document::Generic);
+        static const lg::Image archive = documentIcon(Document::Archive);
+        static const lg::Image extension = documentIcon(Document::Extension);
+        auto suffix = entry.name.substr(entry.name.size() > 4 ? entry.name.size() - 4 : 0);
+        for (char& ch : suffix) ch = char(std::tolower(static_cast<unsigned char>(ch)));
+        return suffix == ".zip" ? archive : suffix == ".crx" ? extension : generic;
+    }
+
     static void drawEntryIcon(const lg::ElementContext& ctx, lg::DrawList& out, const Entry& entry, lg::Vec2 center,
                               const lg::PopoverTransform& xf, lg::Vec4 clip) {
         if (entry.symbol != "lg:file.sheet") {
@@ -661,16 +691,11 @@ class DownloadPopover {
         } else if (!ctx.darkMode) {
             drawFileIcon(ctx, out, center, xf, clip);
         } else {
-            static const lg::Image generic = documentIcon(Document::Generic);
-            static const lg::Image archive = documentIcon(Document::Archive);
-            static const lg::Image extension = documentIcon(Document::Extension);
-            auto suffix = entry.name.substr(entry.name.size() > 4 ? entry.name.size() - 4 : 0);
-            for (char& ch : suffix) ch = char(std::tolower(static_cast<unsigned char>(ch)));
             lg::ImageStyle style;
             style.layer = lg::ImageLayer::Overlay;
             style.clipRect = clip;
             style.opacity = xf.opacity;
-            out.drawImage(suffix == ".zip" ? archive : suffix == ".crx" ? extension : generic,
+            out.drawImage(entryIcon(entry),
                           xf.rect({center.x - 10.5f, center.y - 13.5f, 21.f, 27.f}), style);
         }
     }
@@ -719,6 +744,9 @@ class DownloadPopover {
         return s.substr(0, off[head]) + ell + s.substr(off[n - tail]);
     }
     static bool complete(const Entry &entry) { return !entry.canceled && entry.progress >= 1.0f; }
+    static bool canDrag(const Entry& entry) {
+        return complete(entry) && !entry.paused && !entry.path.empty();
+    }
     static bool inProgress(const Entry &entry) { return !complete(entry) && !entry.paused && !entry.canceled; }
     static bool hasPrimaryButton(const Entry &entry) {
         return inProgress(entry) || entry.paused;

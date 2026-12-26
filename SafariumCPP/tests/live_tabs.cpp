@@ -7267,6 +7267,77 @@ static int exerciseDownloads(SafariumApp& app, Renderer& renderer, const fs::pat
     if (!finished("second.bin")) return fail("Transfer stopped after closing the source tab");
     if (entries.front().id != id || entries.size() != 2)
         return fail("A slow resume restarted the transfer or duplicated the row");
+
+    // Use the actual downloaded paths, but keep the desktop drag session out
+    // of the unattended test. The test surface is exactly one row tall.
+    DownloadPopover panel;
+    panel.entries = entries;
+    panel.toggle();
+    panel.layout({300, 11}, 600, 140);
+    auto settle = [&] { for (int i = 0; i < 60; ++i) panel.tick(1.f / 60); };
+    settle();
+    ElementContext ctx{};
+    ctx.vpW = 600;
+    ctx.vpH = 140;
+    DrawList frame;
+    panel.draw(ctx, frame, renderer);
+    std::vector<std::string> drags, actions;
+    bool accept = false;
+    panel.onDragFile = [&](const std::string& path, const Image& icon) {
+        drags.push_back(icon ? path : "");
+        return accept;
+    };
+    panel.onAction = [&](int, const std::string& action) { actions.push_back(action); };
+    auto pointer = [&](InputEvent::Type type, float x, int clicks = 1) {
+        auto event = InputEvent::signal(type);
+        event.x = x;
+        event.y = 94;
+        event.clickCount = clicks;
+        event.dy = -52;
+        panel.input(event);
+    };
+    pointer(InputEvent::MouseDown, 250);
+    pointer(InputEvent::MouseMove, 253);
+    pointer(InputEvent::MouseUp, 253, 2);
+    if (!drags.empty() || actions != std::vector<std::string>{"open"}) return fail("Small move broke double-click");
+    frame.clear();
+    panel.draw(ctx, frame, renderer);
+    const auto selection = std::find_if(frame.uiOverlayRects.begin(), frame.uiOverlayRects.end(),
+        [](const auto& r) { return r.w > 275 && std::abs(r.h - 52) < .1f; });
+    if (selection == frame.uiOverlayRects.end() || std::abs(selection->radius - 13) > .1f)
+        return fail("Unexpected Downloads selection geometry");
+    const float revealX = selection->x + selection->w - 16;
+    pointer(InputEvent::MouseDown, revealX);
+    pointer(InputEvent::MouseMove, revealX - 30);
+    pointer(InputEvent::MouseUp, revealX);
+    if (!drags.empty() || actions != std::vector<std::string>{"open", "reveal"}) return fail("Reveal started a drag");
+    const auto first = panel.entries.front();
+    for (int state = 0; state < 5; ++state) {
+        auto& row = panel.entries.front();
+        if (state == 0) row.progress = .5f;
+        if (state == 1) row.paused = true;
+        if (state == 2) row.canceled = true;
+        if (state == 3) row.path.clear();
+        pointer(InputEvent::MouseDown, 250);
+        if (state == 4) row = panel.entries.back();
+        pointer(InputEvent::MouseMove, 270);
+        pointer(InputEvent::MouseUp, 270);
+        row = first;
+    }
+    if (!drags.empty()) return fail("Unavailable or replaced download started a drag");
+    pointer(InputEvent::MouseDown, 250);
+    pointer(InputEvent::MouseMove, 260);
+    pointer(InputEvent::MouseMove, 270);
+    pointer(InputEvent::MouseUp, 270, 2);
+    if (drags != std::vector<std::string>{first.path} || actions.size() != 2 || !panel.isOpen())
+        return fail("Rejected drag repeated or opened a file");
+    pointer(InputEvent::Scroll, 250);
+    settle();
+    accept = true;
+    pointer(InputEvent::MouseDown, selection->x + 26);
+    pointer(InputEvent::MouseMove, 20);
+    if (panel.isOpen() || drags != std::vector<std::string>{first.path, entries.back().path})
+        return fail("Dragging a scrolled file icon did not send the correct file");
     return 0;
 }
 

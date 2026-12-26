@@ -1219,6 +1219,14 @@ void SafariumApp::setupToolbar() {
 
     // 2. Downloads Popover entries
     syncDownloadsToUi();
+    bar_.downloads.onDragFile = [this](const std::string& path, const Image& icon) {
+        std::error_code ec;
+        if (!std::filesystem::is_regular_file(std::filesystem::u8path(path), ec)) return false;
+        DragData data;
+        data.isFile = true;
+        data.filePaths.push_back(path);
+        return startDragSession(data, DragOperation::Copy, &icon, {12.f, 12.f});
+    };
     bar_.downloads.onAction = [this](int idx, const std::string& action) {
         if (action == "reveal" || action == "open") {
             std::string target;
