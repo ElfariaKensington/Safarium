@@ -15,6 +15,7 @@ struct PipFramePacketHeader {
 };
 
 inline constexpr const char* pipPageControllerScript() {
+    // Keep individual raw literals below the MSVC C2026 size limit.
     return R"JS(
 (function(reportPipEvent, pushPipFrame) {
   if (typeof reportPipEvent !== 'function' || typeof pushPipFrame !== 'function') return;
@@ -332,7 +333,7 @@ inline constexpr const char* pipPageControllerScript() {
     box.appendChild(lbl);
     container.appendChild(box);
   }
-
+)JS" R"JS(
   function installPlaceholder(v) {
     removePlaceholder(v);
     try {

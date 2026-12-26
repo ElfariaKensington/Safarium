@@ -753,6 +753,7 @@ public:
                 context->Eval(kSuppressRootOverscrollJS, CefString(), 0, rv, rex);
             }
 #endif
+            // Keep individual raw literals below the MSVC C2026 size limit.
             constexpr auto scrollTelemetry = R"JS((function(report) {
               let target = null, pending = false, previous = '', inner = [], activeOverlayEl = null;
               const documentRoot = () => document.scrollingElement || document.documentElement;
@@ -932,7 +933,7 @@ public:
                 cachedOverlay = false;
                 return false;
               }
-              function setTarget(node) {
+)JS" R"JS(              function setTarget(node) {
                 // A probe supersedes any throttled pointerover. Rebuild even
                 // for the same leaf since a layout change can move the scroller.
                 pendingPointerNode = null;
