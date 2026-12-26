@@ -61,6 +61,7 @@ struct ExtensionToolbarLayout {
 };
 
 struct BrowserSettingsData {
+    bool welcomePending = false;
     ExtensionToolbarLayout extensionToolbar, privateExtensionToolbar;
     std::string newWindowsOpenWith = "Start Page";
     std::string newTabsOpenWith = "Start Page";
@@ -173,6 +174,7 @@ public:
     void setDefaultWebsitePolicy(WebsitePolicy policy, int index);
 
     static std::string appSupportDir();
+    static bool isNewInstallation();
     static std::string iconCacheDir();
     static std::filesystem::path componentsDir();
     static std::string normalizeHost(const std::string& rawHost);

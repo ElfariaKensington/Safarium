@@ -15,6 +15,8 @@
 #ifdef _WIN32
 #include "include/cef_sandbox_win.h"
 #include <ole2.h>
+#else
+#include <unistd.h>
 #endif
 
 using namespace safarium;
@@ -262,6 +264,16 @@ static int checkGestures(SafariumApp& app, lg::Renderer& renderer, const fs::pat
     tick(130);
     if (top.y <= resting.y || std::abs(pageFrame().y - resting.y) >= 1)
         return fail("Top overshoot failed to stretch and settle");
+    auto key = lg::InputEvent::signal(lg::InputEvent::KeyDown);
+    key.keyCode = lg::KeyCode::UpArrow;
+    app.onInput(key);
+    float peak = 0;
+    for (int i = 0; i < 130; ++i) {
+        tick(1);
+        peak = std::max(peak, pageFrame().y - resting.y);
+    }
+    if (peak < 3 || std::abs(pageFrame().y - resting.y) >= 1)
+        return fail("Arrow key failed to stretch and settle at the top edge");
     app.navigateActiveTab(second);
     if (!waitFor("second")) return fail("Second page failed to load");
     tick(55);

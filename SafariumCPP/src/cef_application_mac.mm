@@ -1025,15 +1025,6 @@ static void syncDockBranding(NSString* name, bool stockIcon, NSData* stockICNS, 
     const bool dockLabelChanged = updateDockPersistentLabel(bundle.bundleIdentifier ?: @"com.safarium.browser", name);
     if (!changed && !dockLabelChanged) return;
 
-    if (changed) {
-        char cacheBuf[PATH_MAX];
-        if (confstr(_CS_DARWIN_USER_CACHE_DIR, cacheBuf, sizeof(cacheBuf)) > 0) {
-            NSString* cachePath = [[NSString stringWithUTF8String:cacheBuf]
-                stringByAppendingPathComponent:@"com.apple.dock.iconcache"];
-            [fm removeItemAtPath:cachePath error:nil];
-        }
-    }
-
     NSImage* retainedIcon = [liveIcon retain];
     NSString* retainedName = [name retain];
     dispatch_async(dispatch_get_main_queue(), ^{
@@ -1045,7 +1036,6 @@ static void syncDockBranding(NSString* name, bool stockIcon, NSData* stockICNS, 
         [retainedIcon release];
         [retainedName release];
     });
-    runTool(@"/usr/bin/killall", @[@"Dock"]);
 }
 
 static NSImage* rasterizeAppIcon(NSImage* source, NSAppearance* appearance) {
@@ -1247,6 +1237,7 @@ static inline void swapBgraRowToRgba(const uint8_t* src, uint8_t* dst, int width
 class MacIOSurfaceFrame final : public lg::NativeImageSurface {
 public:
     std::shared_ptr<const std::vector<uint8_t>> navigationData;
+    CefCaptureViewport captureViewport;
     IOSurfaceRef surface = nullptr;
     id<MTLTexture> texture = nil;
     mutable std::mutex blitMu;
@@ -1690,6 +1681,7 @@ std::shared_ptr<lg::NativeImageSurface> CefMacSurfacePool::copyFromIOSurface(
         }
         [srcTex release];
         dst->navigationData.reset();
+        dst->captureViewport = {};
         return dst;
     }
 }
@@ -1699,9 +1691,14 @@ std::shared_ptr<const std::vector<uint8_t>> macNavigationData(const lg::NativeIm
     return frame ? frame->navigationData : nullptr;
 }
 
+CefCaptureViewport macCaptureViewport(const lg::NativeImageSurface& surface) {
+    const auto* frame = dynamic_cast<const MacIOSurfaceFrame*>(&surface);
+    return frame ? frame->captureViewport : CefCaptureViewport{};
+}
+
 std::shared_ptr<lg::NativeImageSurface> CefMacSurfacePool::decodeEncodedImageToSurface(
     const uint8_t* bytes, size_t length, bool sampleBand, CefSurfaceStats& outStats,
-    std::shared_ptr<const std::vector<uint8_t>> navigationData) {
+    std::shared_ptr<const std::vector<uint8_t>> navigationData, CefCaptureViewport viewport) {
     outStats = {};
     if (!bytes || length == 0) return nullptr;
     @autoreleasepool {
@@ -1854,6 +1851,7 @@ std::shared_ptr<lg::NativeImageSurface> CefMacSurfacePool::decodeEncodedImageToS
         IOSurfaceUnlock(dst->surface, 0, nullptr);
         dst->setPendingBlit(nil, nullptr, onRendererQueue);
         dst->navigationData = std::move(navigationData);
+        dst->captureViewport = viewport;
         return ctx ? dst : nullptr;
     }
 }
@@ -2543,11 +2541,12 @@ bool macUnderlayMatchesPageForTesting(uintptr_t windowNumber) {
     return false;
 }
 
-uintptr_t visibleMacPreviewForTesting(uintptr_t windowNumber, lg::Rect& box) {
+uintptr_t visibleMacPreviewForTesting(uintptr_t windowNumber, lg::Rect& box, bool* dark) {
     NSView* root = [NSApp windowWithWindowNumber:static_cast<NSInteger>(windowNumber)].contentView;
     for (NSView* child in root.subviews) {
         if (![child isKindOfClass:[SXTabPreviewGlassView class]] || child.hidden) continue;
         if ([child hitTest:NSMakePoint(NSMidX(child.frame), NSMidY(child.frame))]) return 0;
+        if (dark) *dark = [child.appearance.name isEqualToString:NSAppearanceNameDarkAqua];
         NSRect r = child.frame;
         box = {float(NSMinX(r)), float(root.isFlipped ? NSMinY(r) : NSHeight(root.bounds) - NSMaxY(r)),
                float(NSWidth(r)), float(NSHeight(r))};

@@ -1,6 +1,8 @@
 #pragma once
 #include "safarium_app.hpp"
+#include <algorithm>
 #include <chrono>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -83,6 +85,33 @@ inline int exercisePageTool(SafariumApp& app, const std::filesystem::path& page,
         app.executeActiveTabJs(R"JS(document.title = !player.paused && !document.pictureInPictureElement &&
             !document.querySelector('[data-sx-pip-hidden],[data-sx-pip-placeholder]') ? 'Inline' : 'Not restored')JS");
         return waitFor([&] { return title() == "Inline"; }) ? 0 : fail("Video did not resume inline");
+    }
+
+    if (const char* fixture = std::getenv("SAFARIUM_FIXTURE_URL")) {
+        // HTTP pages exercise the real toolbar and asynchronous language probe.
+        const auto languages = systemPreferredLanguages();
+        if (languages.empty()) return fail("No system languages");
+        auto checkOffer = [&](const std::string& tag, bool expected) {
+            app.navigateActiveTab(std::string(fixture) + "?lang=" + tag);
+            if (!waitFor([&] {
+                return title() == "Language " + tag && !app.isActiveWebLoading() &&
+                       sameTranslateLanguage(app.activeTabDetectedLanguage(), tag);
+            })) return fail("Page language was not detected");
+            if (app.toolbar().translateAvailable() != expected)
+                return fail(expected ? "Missing translation offer" : "Offered translation for a preferred language");
+            return 0;
+        };
+        int errors = checkOffer(languages.front().code, false);
+        for (const auto* tag : {"fr-CA", "de-DE", "es-MX", "ja-JP", "it-IT", "en-GB"}) {
+            if (std::none_of(languages.begin(), languages.end(), [&](const auto& lang) {
+                    return sameTranslateLanguage(lang.code, tag);
+                })) {
+                errors += checkOffer(tag, true);
+                break;
+            }
+        }
+        errors += checkOffer(languages.back().code, false);
+        return errors ? 1 : 0;
     }
 
     // Supply the translated strings locally. Exercise the actual DOM collector,

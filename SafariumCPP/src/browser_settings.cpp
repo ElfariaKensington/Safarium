@@ -90,6 +90,15 @@ std::string BrowserSettingsStore::appSupportDir() {
 #endif
 }
 
+bool BrowserSettingsStore::isNewInstallation() {
+    // Check before the profile creates any stores. A missing or unreadable
+    // settings file alone does not make an existing installation new.
+    const std::filesystem::path dir(appSupportDir());
+    std::error_code ec;
+    if (!std::filesystem::exists(dir, ec)) return !ec;
+    return std::filesystem::is_directory(dir, ec) && std::filesystem::is_empty(dir, ec);
+}
+
 std::string BrowserSettingsStore::iconCacheDir() {
 #if defined(__APPLE__)
     if (!std::getenv("SAFARIUM_PROFILE_DIR")) return userHomeDir() + "/Library/Caches/Safarium";
@@ -349,6 +358,7 @@ bool BrowserSettingsStore::load() {
         if (root.has(k) && root.get(k).isNumber()) dst = static_cast<float>(root.get(k).asDouble());
     };
 
+    data_.welcomePending = root.get("welcomePending").asBool(false);
     readStr("newWindowsOpenWith", data_.newWindowsOpenWith);
     readStr("newTabsOpenWith", data_.newTabsOpenWith);
     readStr("homepage", data_.homepage);
@@ -489,6 +499,7 @@ bool BrowserSettingsStore::save() const {
     std::filesystem::create_directories(std::filesystem::path(filePath_).parent_path(), ec);
 
     Json root = Json::object();
+    if (data_.welcomePending) root["welcomePending"] = true;
     root["newWindowsOpenWith"] = Json(data_.newWindowsOpenWith);
     root["newTabsOpenWith"] = Json(data_.newTabsOpenWith);
     root["homepage"] = Json(data_.homepage);

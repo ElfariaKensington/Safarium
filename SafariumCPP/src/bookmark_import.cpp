@@ -901,6 +901,24 @@ std::vector<BrowserImportProfile> discoverImportProfiles() {
     discover("Orion", root / "Orion/Defaults");
     discover("Firefox", root / "Firefox/Profiles", true);
     discover("Zen", root / "zen/Profiles", true);
+#elif defined(__linux__)
+    if (!home.empty()) {
+        const fs::path user(home);
+        const char* xdg = std::getenv("XDG_CONFIG_HOME");
+        const fs::path config = xdg && *xdg == '/' ? fs::path(xdg) : user / ".config";
+        discover("Chrome", config / "google-chrome");
+        discover("Chrome Beta", config / "google-chrome-beta");
+        discover("Chromium", config / "chromium");
+        discover("Edge", config / "microsoft-edge");
+        discover("Brave", config / "BraveSoftware/Brave-Browser");
+        discover("Vivaldi", config / "vivaldi");
+        discover("Opera", config / "opera");
+        discover("Firefox", user / ".mozilla/firefox", true);
+        std::error_code ec;
+        if (!fs::equivalent(config / "mozilla/firefox", user / ".mozilla/firefox", ec))
+            discover("Firefox", config / "mozilla/firefox", true);
+        discover("Zen", user / ".zen", true);
+    }
 #else
     if (!home.empty()) {
         fs::path root = fs::path(home) / "Library/Application Support";

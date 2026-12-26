@@ -72,11 +72,13 @@ private:
         double deadline;
         float excess;
         bool presented = false;
+        float keyVelocity = 0;
     };
     std::optional<Arrival> arrival_;
     struct Glide {
         double start, duration;
-        float from, to;
+        float from, to, applied;
+        bool inner;
     };
     std::optional<Glide> keyboard_;
 
@@ -93,5 +95,6 @@ private:
     void movePaper(float delta, bool wheel, double now);
     void finishGlide();
     void advanceGlide(double now);
+    void keyboardImpact(float velocity, double now);
 };
 } // namespace safarium

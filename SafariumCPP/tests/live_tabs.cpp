@@ -19,6 +19,7 @@
 #include <unistd.h>
 #endif
 #include <atomic>
+#include <array>
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
@@ -1056,9 +1057,20 @@ static int exerciseTabs(SafariumApp& app, const fs::path& page, Renderer& render
                 if (glass.shapeCount == 1 && glass.refractionHeight == 0.f) return &glass;
             return nullptr;
         };
+        auto restingTint = [](const DrawList& frame) {
+            for (const auto& rect : frame.backdropRects)
+                if (rect.x == 0 && rect.y == 0 && rect.w == 1200 && rect.h == Metrics::kToolbarHeight &&
+                    rect.clipRect == Vec4{rect.x, rect.y, rect.w, rect.h} &&
+                    rect.fillColor.x == 1 && rect.fillColor.y == 1 && rect.fillColor.z == 1)
+                    return rect.fillColor.w;
+            return 0.f;
+        };
         const auto initial = draw();
         const float top = favoriteY(initial);
         if (top < 0) return fail("Start Page favorite layout missing");
+        // The reference lifts a neutral 228 background by about eight levels.
+        const float lift = (255.f - 228.f) * restingTint(initial);
+        if (lift < 6 || lift > 9) return fail("Start Page toolbar brightness at rest");
         app.toolbar().focusAddress();
         const auto addressPoint = app.toolbar().tabRect(app.toolbar().selected).center();
         scroll(100.f, ScrollPhase::Began, addressPoint);
@@ -1078,11 +1090,14 @@ static int exerciseTabs(SafariumApp& app, const fs::path& page, Renderer& render
         scroll(-200.f, ScrollPhase::Began);
         const auto fittedStretch = draw();
         const auto* fittedEdge = edge(fittedStretch);
+        if (restingTint(fittedStretch) > .001f) return fail("Resting tint covered the scroll-edge material");
         if (favoriteY(fittedStretch) >= fittedTop - 24.f || !fittedEdge || fittedEdge->transparency > .01f)
             return fail("Start Page lower stretch lost scroll-edge glass while the content fit the viewport");
         scroll(0, ScrollPhase::Ended);
         settle();
-        if (std::abs(favoriteY(draw()) - fittedTop) > 1.f)
+        const auto returned = draw();
+        if (std::abs(restingTint(returned) - restingTint(initial)) > .01f ||
+            std::abs(favoriteY(returned) - fittedTop) > 1.f)
             return fail("Fitted Start Page failed to return to rest");
 
         app.setViewport(1200, 520);
@@ -7111,18 +7126,26 @@ static bool renderTabPreviews(SafariumApp& app, Renderer& renderer, const fs::pa
     move.x = center.x; move.y = center.y;
     bar.input(move);
     bar.tick(.7f);
-    auto active = scene();
-    active.backdropRects.push_back(makeRectCmd(ctx, {0,0,660,120}, 0, Vec4::hex(0x171819)));
-    active.backdropRects.push_back(makeRectCmd(ctx, {0,120,660,180}, 0, Vec4::hex(0x3c3f44)));
-    bar.draw(ctx, active, renderer);
-    int labels = 0;
-    bool domain = false;
-    for (const auto& text : active.texts) {
-        if (text.tier != 2 || text.y < 50) continue;
-        ++labels;
-        if (text.text == "example.org") domain = true;
+    // Change appearance while the pointer stays over the same active tab.
+    for (bool dark : {true, false}) {
+        auto appearance = ctx;
+        appearance.darkMode = dark;
+        auto active = scene();
+        active.backdropRects.push_back(makeRectCmd(ctx, {0,0,660,120}, 0, Vec4::hex(dark ? 0x171819 : 0xeeeeee)));
+        active.backdropRects.push_back(makeRectCmd(ctx, {0,120,660,180}, 0, Vec4::hex(dark ? 0x3c3f44 : 0xffffff)));
+        bar.draw(appearance, active, renderer);
+        int labels = 0;
+        bool domain = false;
+        for (const auto& text : active.texts) {
+            if (text.tier != 2 || text.y < 50) continue;
+            ++labels;
+            if (text.text == "example.org") domain = true;
+            if ((text.color.x > .5f) != dark) return false;
+        }
+        if (!capture(active, dark ? "address.png" : "address-light.png") ||
+            !bar.addressPreviewVisible() || labels != 4 || !domain || active.glassOverlay.empty() ||
+            (active.glassOverlay.back().maxLuma < .5f) != dark) return false;
     }
-    if (!capture(active, "address.png") || !bar.addressPreviewVisible() || labels != 4 || !domain) return false;
 
     // Sample the flat face away from the favicon, text and bevel on a dark page.
     ctx.vpW = 1080; ctx.vpH = 96;
@@ -7218,7 +7241,9 @@ static int exerciseNativeGestures(SafariumApp& app, Renderer& renderer, const fs
         hover(anchor.center());
         lg::Rect box{};
         const auto page = draw();
-        const auto view = visibleMacPreviewForTesting(window, box);
+        bool darkPreview = false;
+        const auto view = visibleMacPreviewForTesting(window, box, &darkPreview);
+        if (!darkPreview) return fail("Native address preview ignored the dark toolbar");
         if (!view || !bar.addressPreviewVisible() || box.w != 280 || box.h != 56 ||
             std::abs(box.center().x - anchor.center().x) > 1 || box.y != std::max(anchor.bottom() + 6.f, page.y))
             return fail("Missing or displaced native address preview");
@@ -7450,6 +7475,160 @@ static int exerciseNativeGestures(SafariumApp& app, Renderer& renderer, const fs
                 for (int i = 0; i < 30; ++i) draw();
             }
         }
+        // The post-pinch snapshot covers the last transform. A later paint
+        // with no resize, scroll or navigation must still refresh the toolbar.
+        auto headingMatches = [&](bool light) {
+            for (int i = 0; i < 180; ++i) {
+                draw();
+                float mean = 0, high = 0, low = 0;
+                if (app.sampleActiveWebHeadingContrast(mean, high, low) &&
+                    (light ? mean > 200 : mean < 80)) return true;
+            }
+            return false;
+        };
+        if (!headingMatches(false)) return fail("Missing dark tab heading before pinch");
+        for (auto phase : {ScrollPhase::Ended, ScrollPhase::Cancelled}) {
+            const auto& slot = app.activeWebSlotForTesting();
+            const float before = slot.viewportScale;
+            gesture(InputEvent::Magnify, ScrollPhase::Began, 0);
+            for (int i = 0; i < 6; ++i) gesture(InputEvent::Magnify, ScrollPhase::Changed, .04f);
+            for (int i = 0; i < 90 && slot.viewportScale <= before + .1f; ++i) draw();
+            if (slot.viewportScale <= before + .1f) return fail("No live zoom before release");
+            app.executeActiveTabJs("for (const el of document.querySelectorAll('html,body,header')) el.style.background='white'");
+            gesture(InputEvent::Magnify, phase, 0);
+            if (!headingMatches(true)) return fail("Pinch release did not refresh the tab heading");
+            app.executeActiveTabJs("for (const el of document.querySelectorAll('html,body,header')) el.style.background='#191919'");
+            if (!headingMatches(false)) return fail("Paint observation did not resume after pinch");
+        }
+        return 0;
+    }
+    if (const auto* mode = std::getenv("SAFARIUM_TEST_NATIVE_GESTURES"); mode && std::string_view(mode) == "keyboard") {
+        const auto page = dir / "keyboard.html";
+        std::ofstream(page) << R"HTML(<!doctype html><title>Keyboard</title>
+            <style>body {margin:0;height:2800px;background:linear-gradient(white,navy)}</style>
+            <body><input id="field" style="position:fixed">
+            <script>document.addEventListener('keydown', e => { if (window.block) e.preventDefault() })</script>)HTML";
+        app.navigateActiveTab("file://" + page.string());
+        if (!until("Keyboard")) return fail("Keyboard fixture did not load");
+        const auto& slot = app.activeWebSlotForTesting();
+        for (int i = 0; i < 30; ++i) draw();
+        const float limit = slot.viewport.contentHeight - slot.viewport.height;
+        if (limit < 1000) return fail("Keyboard fixture is not scrollable");
+        for (bool up : {false, true}) for (bool line : {true, false}) {
+            auto key = InputEvent::signal(InputEvent::KeyDown);
+            key.keyCode = line ? (up ? KeyCode::UpArrow : KeyCode::DownArrow) : 49u;
+            key.ch = line ? 0 : ' ';
+            key.shift = !line && up;
+            const float room = line ? 20 : 180;
+            const float from = up ? room : limit - room;
+            app.executeActiveTabJs("scrollTo(0," + std::to_string(from) + ")");
+            for (int i = 0; i < 120 && std::abs(slot.viewport.y - from) > 1; ++i) draw();
+            if (std::abs(slot.viewport.y - from) > 1) return fail("Keyboard scroll origin not reached");
+            const auto rest = draw();
+            for (int tap = 0; tap < 2; ++tap) {
+                app.onInput(key);
+                float peak = 0, gap = 0;
+                for (int i = 0; i < 75; ++i) {
+                    const auto rect = draw();
+                    if (rect.w != rest.w) return fail("Lost native page while scrolling by keyboard");
+                    gap = up ? rect.y - rest.y : rest.bottom() - rect.bottom();
+                    if (gap > .5f && std::abs(slot.viewport.y - (up ? 0 : limit)) > 1)
+                        return fail("Keyboard bounce began before the page reached the edge");
+                    peak = std::max(peak, gap);
+                }
+                std::cout << "Keyboard up=" << up << " line=" << line << " tap=" << tap << " peak=" << peak << std::endl;
+                if (peak < 3 || gap > .5f) return fail("Missing or unsettled keyboard rebound");
+            }
+        }
+        for (auto script : {"field.focus()", "field.blur();window.block=true"}) {
+            app.executeActiveTabJs(script);
+            for (int i = 0; i < 5; ++i) draw();
+            const auto rest = draw();
+            auto key = InputEvent::signal(InputEvent::KeyDown);
+            key.keyCode = KeyCode::UpArrow;
+            app.onInput(key);
+            for (int i = 0; i < 30; ++i)
+                if (draw().y > rest.y + .5f) return fail("Keyboard bounce stole a page or input key");
+        }
+        return 0;
+    }
+    if (const auto* mode = std::getenv("SAFARIUM_TEST_NATIVE_GESTURES"); mode && std::string_view(mode) == "toolbar-motion") {
+        // Moving content behind a sticky header, with a playing video above
+        // the viewport. Check the actual toolbar pixels between CEF paints.
+        renderer.resize(2400, 1600, 2);
+        const auto page = dir / "toolbar-motion.html";
+        std::ofstream(page) << R"HTML(<!doctype html><title>Loading</title>
+            <style>body {margin:0;height:9000px;background:repeating-linear-gradient(#e32c20,#1256dc 120px,#e32c20 240px)}
+              header {position:sticky;top:0;height:90px;background:white}
+              video {position:absolute;left:0;top:32px;width:320px;height:180px}</style>
+            <body><header></header><video id="v" muted autoplay playsinline></video><script>
+              const c=document.createElement('canvas'), g=c.getContext('2d');
+              const paint=setInterval(()=>{g.fillStyle='#404040';g.fillRect(0,0,300,150);
+                  g.fillStyle='white';g.fillRect((Date.now()/10)%270,60,30,30)},33);
+              v.onplaying=()=>document.title='Playing';
+              v.srcObject=c.captureStream(30);
+            </script>)HTML";
+        app.navigateActiveTab("file://" + page.string());
+        if (!until("Playing")) return fail("Toolbar video did not play");
+        const auto& slot = app.activeWebSlotForTesting();
+        for (bool glass : {false, true}) for (int scale : {1, 2}) {
+            app.settingsStore().data().refractiveGlassToolbar = glass;
+            slot.tab->setPageScale(float(scale));
+            app.executeActiveTabJs("scrollTo(0,0);document.title='Origin'");
+            for (int i = 0; i < 40; ++i) draw();
+            app.executeActiveTabJs("scrollTo(0,230)");
+            for (int i = 0; i < 50; ++i) draw();
+            if (!app.activeTabHasPlayableVideo() || std::abs(slot.viewport.scale - scale) > .02f ||
+                std::abs(slot.viewport.y - 230) > 1 || slot.viewport.fixedHeaderHeight < 89)
+                return fail("Missing toolbar motion preconditions");
+            const int depth = int(std::round(2 * draw().y));
+            if (depth < 64 || depth > 112) return fail("Unexpected toolbar depth");
+            app.executeActiveTabJs(R"JS((()=>{
+                let n=0;
+                function step() {
+                    scrollTo(0,230+8*(96-Math.abs(++n-96)));
+                    if(n<192) requestAnimationFrame(step); else document.title='Done';
+                }
+                requestAnimationFrame(step);
+            })())JS");
+            int moves = 0, changes = 0, between = 0, advanced = 0, aligned = 0;
+            float lastY = -1;
+            uint64_t lastRevision = 0;
+            std::array<int, 8> last{};
+            for (int i = 0; i < 900 && title() != "Done"; ++i) {
+                const auto frame = drawFrame();
+                const float y = slot.viewport.y;
+                const auto revision = slot.frame.revision();
+                std::array<int, 8> sample{};
+                for (const auto& call : frame.images) {
+                    if (call.image.width() != 2400 || call.image.height() != depth) continue;
+                    const auto px = call.image.pixels();
+                    if (px.size() < size_t(2400 * depth * 4)) continue;
+                    for (int j = 0; j < 8; ++j) sample[j] = px[(((2 * j + 1) * depth / 16) * 2400 + 1680) * 4];
+                }
+                if (lastY >= 0 && lastY != y) {
+                    ++moves;
+                    changes += sample != last;
+                    if (revision == lastRevision) { ++between; advanced += sample != last; }
+                    float error = 0;
+                    for (int j = 0; j < 8; ++j) {
+                        const float cssY = y - (depth - (2 * j + 1) * depth / 16 - .5f) / (2 * scale);
+                        const float red = 18 + 209 * std::abs(std::fmod(cssY, 240.f) - 120) / 120;
+                        error += std::abs(sample[j] - red);
+                    }
+                    aligned += error < 8 * 20;
+                }
+                last = sample;
+                lastRevision = revision;
+                lastY = y;
+            }
+            std::cout << "Toolbar glass=" << glass << " scale=" << scale << " changed=" << changes << "/" << moves
+                      << " between paints=" << advanced << "/" << between << " aligned=" << aligned << std::endl;
+            if (title() != "Done" || moves < 20 || changes * 10 < moves * 9 || advanced * 10 < between * 9 ||
+                aligned * 4 < moves * 3) return fail("Toolbar pixels stalled or lost their document position");
+        }
+        app.executeActiveTabJs("clearInterval(paint);v.srcObject.getTracks().forEach(t=>t.stop());v.srcObject=null");
+        for (int i = 0; i < 12; ++i) draw();
         return 0;
     }
     if (const auto* mode = std::getenv("SAFARIUM_TEST_NATIVE_GESTURES"); mode && std::string_view(mode) == "toolbar") {

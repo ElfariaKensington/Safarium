@@ -1691,8 +1691,20 @@ static std::vector<uint8_t> decodeBase64Bytes(std::string_view input) {
         -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
         -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1
     };
-    std::vector<uint8_t> out;
-    out.reserve((input.size() * 3) / 4);
+    // CEF sends an unbroken base64 string. Decode complete quartets,
+    // then keep the existing tolerance for padding and skipped characters.
+    std::vector<uint8_t> out((input.size() / 4) * 3);
+    size_t written = 0;
+    while (input.size() >= 4) {
+        const auto* p = reinterpret_cast<const unsigned char*>(input.data());
+        const int a = lut[p[0]], b = lut[p[1]], c = lut[p[2]], d = lut[p[3]];
+        if ((a | b | c | d) < 0) break;
+        out[written++] = uint8_t((a << 2) | (b >> 4));
+        out[written++] = uint8_t((b << 4) | (c >> 2));
+        out[written++] = uint8_t((c << 6) | d);
+        input.remove_prefix(4);
+    }
+    out.resize(written);
     uint32_t val = 0;
     int valb = -8;
     for (unsigned char c : input) {
@@ -1803,7 +1815,7 @@ public:
                 screencastDecodeInFlight_.store(false, std::memory_order_release);
                 return;
             }
-            std::string b64 = payload.substr(start, end - start);
+            const auto b64 = std::make_shared<const std::string>(payload.data() + start, end - start);
             const auto pageRevision = nativePageRevision_;
             dispatch_async(macSnapshotDecodeQueue(), ^{
                 auto release = [&] { self->screencastDecodeInFlight_.store(false, std::memory_order_release); };
@@ -1811,7 +1823,7 @@ public:
                     release();
                     return;
                 }
-                auto encoded = decodeBase64Bytes(b64);
+                auto encoded = decodeBase64Bytes(*b64);
                 if (encoded.empty()) { release(); return; }
                 CefSurfaceStats stats{};
                 auto surface = self->surfacePool_.decodeEncodedImageToSurface(
@@ -1891,6 +1903,16 @@ public:
         if (!document) return;
         auto layerId = document->get("layerId").asString();
         const int paints = document->get("paintCount").asInt();
+        // A new LayerTree subscription starts with reset paint counters.
+        // The scheduled post-pinch capture already covers its initial state.
+        if (awaitingPaintBaseline_) {
+            awaitingPaintBaseline_ = false;
+            if (now < deferCaptureUntil_) {
+                documentLayer_ = std::move(layerId);
+                documentPaints_ = paints;
+                return;
+            }
+        }
         if (layerId == documentLayer_ && paints == documentPaints_) return;
         documentLayer_ = std::move(layerId);
         documentPaints_ = paints;
@@ -1939,10 +1961,12 @@ public:
         bool rehideAfterCapture = false;
         bool decodeAsCpuThumb = false;
         uint64_t pageRevision = 0;
+        CefCaptureViewport viewport;
         {
             std::lock_guard<std::mutex> lk(mu_);
             if (message_id == 0 || message_id != pendingSnapshotCmdId_) return;
             pageRevision = pendingSnapshotPageRevision_;
+            viewport = pendingSnapshotViewport_;
             pendingSnapshotCmdId_ = 0;
             snapshotInFlight_ = false;
             decodeAsCpuThumb = pendingSnapshotThumbnailOnly_;
@@ -1981,14 +2005,16 @@ public:
             failWaiters(self, queuedFollowUp);
             return;
         }
-        std::string payload(static_cast<const char*>(result), result_size);
+        // CEF owns the result until this callback returns. Copy just the
+        // encoded image once for the asynchronous decode queue.
+        const std::string_view payload(static_cast<const char*>(result), result_size);
         const std::string key = "\"data\":\"";
         const size_t pos = payload.find(key);
         if (pos == std::string::npos) { failWaiters(self, queuedFollowUp); return; }
         const size_t start = pos + key.size();
         const size_t end = payload.find('"', start);
         if (end == std::string::npos || end <= start) { failWaiters(self, queuedFollowUp); return; }
-        std::string b64 = payload.substr(start, end - start);
+        const auto b64 = std::make_shared<const std::string>(payload.data() + start, end - start);
         const uint64_t expectedGen = frameReleaseGen_.load(std::memory_order_acquire);
         dispatch_async(macSnapshotDecodeQueue(), ^{
             if (self->detached_.load(std::memory_order_acquire)) {
@@ -2002,7 +2028,7 @@ public:
                     return;
                 }
             }
-            auto encoded = decodeBase64Bytes(b64);
+            auto encoded = decodeBase64Bytes(*b64);
             if (encoded.empty()) { failWaiters(self, queuedFollowUp); return; }
             CefSurfaceStats stats{};
             std::shared_ptr<lg::NativeImageSurface> surface;
@@ -2018,7 +2044,7 @@ public:
                 // small toolbar stream and overview thumbnails never enter it.
                 auto data = std::make_shared<const std::vector<uint8_t>>(std::move(encoded));
                 surface = self->surfacePool_.decodeEncodedImageToSurface(
-                    data->data(), data->size(), true, stats, data);
+                    data->data(), data->size(), true, stats, data, viewport);
                 if (!surface || stats.width <= 0 || stats.height <= 0) {
                     failWaiters(self, queuedFollowUp);
                     return;
@@ -2081,9 +2107,13 @@ public:
     void watchNativePaints(CefRefPtr<CefBrowser> browser, bool active) {
         active = active && !nativeFullscreen_;
         if (!nativeContainer_ || watchNativePaints_ == active || !browser || !browser->GetHost()) return;
+        awaitingPaintBaseline_ = false;
         watchNativePaints_ = active;
         documentLayer_.clear();
-        browser->GetHost()->ExecuteDevToolsMethod(0, active ? "LayerTree.enable" : "LayerTree.disable", nullptr);
+        // Keep the desired state through focus, navigation and fullscreen
+        // changes. An active pinch has already paused layer notifications.
+        if (!pinchInteractionActive_.load())
+            browser->GetHost()->ExecuteDevToolsMethod(0, active ? "LayerTree.enable" : "LayerTree.disable", nullptr);
     }
 
     void setLiveBackdropStreaming(bool active) {
@@ -2198,6 +2228,7 @@ public:
                 if (id > 0) {
                     self->pendingSnapshotCmdId_ = id;
                     self->pendingSnapshotPageRevision_ = self->nativePageRevision_;
+                    self->pendingSnapshotViewport_ = self->lastViewport_;
                     self->pendingSnapshotThumbnailOnly_ = thumbnailOnly;
                     self->snapshotDeadline_ = std::chrono::steady_clock::now() + std::chrono::milliseconds(750);
                 } else {
@@ -2472,6 +2503,14 @@ public:
         // at pinch end can still capture the preceding viewport.
         if (!active && nativeContainer_)
             deferCaptureUntil_ = std::chrono::steady_clock::now() + std::chrono::milliseconds(150);
+        // Automatic captures are suspended during native zoom. Avoid asking
+        // Chromium to serialize every compositor transform in the meantime.
+        // Keep the document paint identity so resuming does not invent a paint.
+        awaitingPaintBaseline_ = !active && watchNativePaints_ && nativeContainer_;
+        if (watchNativePaints_ && nativeContainer_) {
+            if (auto b = browser(); b && b->GetHost())
+                b->GetHost()->ExecuteDevToolsMethod(0, active ? "LayerTree.disable" : "LayerTree.enable", nullptr);
+        }
 #endif
     }
 
@@ -3410,12 +3449,16 @@ public:
                 std::isfinite(v.scale) && v.scale > 0 && std::isfinite(v.height) && v.height > 0 &&
                 std::isfinite(v.contentHeight)) {
 #ifdef __APPLE__
-                if (nativeContainer_ && (v.x != lastViewportX_ || v.y != lastViewportY_)) {
-                    lastViewportX_ = v.x;
-                    lastViewportY_ = v.y;
-                    if (v.pinching || v.scale > 1.001f || hasPlayableVideo())
+                if (nativeContainer_ && (v.x != lastViewport_.x || v.y != lastViewport_.y)) {
+                    // A large pinned player covers the whole sampling edge.
+                    // A video elsewhere in the page must not starve the rows
+                    // scrolling behind the toolbar. At zoom the mask is cached.
+                    const bool covered = v.scale <= 1.005f && v.fixedTopMask == ~uint64_t{0} &&
+                                         v.fixedHeaderHeight <= 0;
+                    if (v.pinching || (covered && hasPlayableVideo()))
                         deferCaptureUntil_ = std::chrono::steady_clock::now() + std::chrono::milliseconds(150);
                 }
+                lastViewport_ = {v.x, v.y, v.scale};
 #endif
                 callbacks_.onViewport(v);
             }
@@ -4381,6 +4424,7 @@ public:
         {
             std::lock_guard<std::mutex> lk(mu_);
             ++nativePageRevision_;
+            lastViewport_ = {};
             nativeReloadBoundary_ = nativeContainer_ &&
                 (transition_type & (TT_SOURCE_MASK | TT_FORWARD_BACK_FLAG)) == TT_RELOAD;
             // A queued paint of the departing page must not count as the
@@ -5233,8 +5277,8 @@ private:
             // Native zoom is already composited. Avoid a full JPEG capture
             // on each scale update and refresh once when the gesture ends.
             if (pinchInteractionActive_.load()) return;
-            // The live child composites zoom and video. Defer only automatic
-            // full-page readbacks until movement stops. Explicit swipe and
+            // Defer automatic readbacks during a pinch or a pinned video.
+            // Ordinary pans at a settled zoom still need fresh rows. Swipe and
             // overview captures still use requestNativeBackdropSnapshot directly.
             const auto now = std::chrono::steady_clock::now();
             if (now < deferCaptureUntil_) {
@@ -5374,6 +5418,7 @@ private:
     int pendingSnapshotCmdId_ = 0;
     uint64_t pendingSnapshotPageRevision_ = 0;
     std::chrono::steady_clock::time_point snapshotDeadline_{};
+    bool awaitingPaintBaseline_ = false;
     bool watchNativePaints_ = false;
     std::atomic<bool> liveBackdropStreaming_{false};
     std::atomic<uint64_t> frameReleaseGen_{0};
@@ -5386,7 +5431,7 @@ private:
     bool paintRefreshPending_ = false;
     std::string documentLayer_;
     int documentPaints_ = 0;
-    float lastViewportX_ = 0, lastViewportY_ = 0;
+    CefCaptureViewport lastViewport_, pendingSnapshotViewport_;
     std::chrono::steady_clock::time_point deferCaptureUntil_{};
     bool deferredCaptureScheduled_ = false;
     bool backdropCapturePending_ = false;

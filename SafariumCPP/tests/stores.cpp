@@ -54,6 +54,19 @@ int main(int argc, char** argv) {
         fs::remove_all(dir);
         return 0;
     }
+    if (!BrowserSettingsStore::isNewInstallation()) {
+        std::cerr << "An empty profile should get first-launch setup\n";
+        return 1;
+    }
+    {
+        const auto priorData = dir / "existing-profile";
+        fs::create_directory(priorData);
+        if (BrowserSettingsStore::isNewInstallation()) {
+            std::cerr << "A profile without settings can still have existing data\n";
+            return 1;
+        }
+        fs::remove(priorData);
+    }
     runBookmarkImportTests();
     runExtensionCompatibilityTests();
     runNotifyStoreTests();
@@ -321,7 +334,12 @@ int main(int argc, char** argv) {
           "SafariShell search providers");
     std::ofstream(dir / "settings-cpp.json") << R"({"searchEngine":6})";
     BrowserSettingsStore settings;
+    check(!Store::isNewInstallation() && !settings.data().welcomePending, "Skip setup on existing installations");
     check(settings.data().searchEngine == Engine::Brave, "Preserve provider in pre-migration profiles");
+    settings.data().welcomePending = true;
+    check(settings.save() && Store().data().welcomePending, "Resume an interrupted welcome without replaying the film");
+    settings.data().welcomePending = false;
+    check(settings.save() && !Store().data().welcomePending, "Dismissed welcome stays dismissed");
     settings.data().searchEngine = Engine::Kagi;
     settings.data().privateSearchEngine = Engine::Yahoo;
     check(settings.data().effectiveSearchEngine(true) == Engine::Kagi, "Shared search default");

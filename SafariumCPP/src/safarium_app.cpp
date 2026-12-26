@@ -3,6 +3,7 @@
 #include "distraction_scripts.hpp"
 #include "reader_mode.hpp"
 #include "safarium_app.hpp"
+#include "welcome.hpp"
 #include "scroll_units.hpp"
 #include "browser_backdrop.hpp"
 #include "SXPrivacyEngine.h"
@@ -368,12 +369,11 @@ Vec4 documentTopColors(const uint8_t* page, int width, int rows, Vec4 canvas,
     return Vec4::rgba(sum.x / columns, sum.y / columns, sum.z / columns, 1.f);
 }
 
-// Scroll telemetry may lead or trail the corresponding paint. Only change
-// the reported displacement when a varied section of both paints matches
-// exactly. A flat background or a repaint is not evidence of motion.
+// Scroll telemetry may lead or trail the corresponding paint. A flat
+// background or a repaint is not evidence of motion.
 std::optional<int> paintedScrollDelta(const uint8_t* previous, const uint8_t* current,
                                       int width, int ahead, int left, int right,
-                                      int offset, int reported) {
+                                      int offset, int reported, bool jpeg) {
     const size_t stride = size_t(width) * 4;
     const size_t bytes = size_t(width - left - right) * 4;
     auto matches = [&](int dy) {
@@ -399,7 +399,41 @@ std::optional<int> paintedScrollDelta(const uint8_t* previous, const uint8_t* cu
         if (matches(reported - d)) return reported - d;
         if (matches(reported + d)) return reported + d;
     }
-    return std::nullopt;
+    // A native JPEG can be captured a few frames after the request. The
+    // same rows in two different compression blocks rarely match byte for
+    // byte. Check a bounded grid for vertically varied, near-identical rows.
+    if (!jpeg || !reported) return std::nullopt;
+    constexpr int cols = 8, rows = 16;
+    int best = 3 * rows * cols;
+    std::optional<int> result;
+    auto distance = [](const uint8_t* a, const uint8_t* b) {
+        return std::max({std::abs(a[0] - b[0]), std::abs(a[1] - b[1]), std::abs(a[2] - b[2])});
+    };
+    auto compare = [&](int dy) {
+        const int overlap = ahead - std::abs(dy);
+        if (!dy || dy < -offset || overlap < 96) return;
+        const auto* a = previous + std::max(0, dy) * stride;
+        const auto* b = current + std::max(0, -dy) * stride;
+        int error = 0, varied = 0;
+        for (int i = 0; i < rows; ++i) {
+            const size_t row = ((2 * i + 1) * overlap / (2 * rows)) * stride;
+            for (int j = 0; j < cols; ++j) {
+                const int x = (left + (2 * j + 1) * (width - left - right) / (2 * cols)) * 4;
+                error += distance(a + row + x, b + row + x);
+                if (error >= best) return;
+                if (distance(a + row + x, a + x) > 20) ++varied;
+            }
+        }
+        if (varied < rows * cols / 4) return;
+        result = dy;
+        best = error;
+    };
+    compare(reported);
+    for (int d = 1; best && d <= ahead / 4; ++d) {
+        compare(reported - d);
+        compare(reported + d);
+    }
+    return result;
 }
 
 // The CEF frame includes fixed and sticky site navigation. A vertical edge
@@ -1037,6 +1071,7 @@ SafariumApp::~SafariumApp() {
 }
 
 void SafariumApp::closeWebTabs(bool stopNotifications) {
+    welcome_.reset();
     if (stopNotifications && primaryWindow_ && !privateMode_) saveSession();
 #ifdef __APPLE__
     extensions::closePanel(this);
@@ -1110,7 +1145,7 @@ void SafariumApp::openInitialTabs(bool restore, std::string sourcePage) {
             }
         }
     }
-    if (!privateLocked_ && activeTabIsStartPage()) {
+    if (!welcome_ && !privateLocked_ && activeTabIsStartPage()) {
         bar_.focusAddress();
     }
 }
@@ -1934,6 +1969,10 @@ void SafariumApp::setupToolbar() {
 
     bar_.prepareTranslateMenu = [this] {
         translateMenuLanguages_ = systemPreferredLanguages();
+#if defined(__APPLE__) || defined(_WIN32)
+        // Limit the menu, not the languages checked for automatic offers.
+        if (translateMenuLanguages_.size() > 6) translateMenuLanguages_.resize(6);
+#endif
         bar_.translateItems.clear();
         const int idx = bar_.selected;
         const bool valid = idx >= 0 && idx < int(webTabs_.size()) && webTabs_[idx].tab;
@@ -5256,6 +5295,7 @@ void SafariumApp::finishProfileImport() {
             return;
         }
     }
+    if (welcome_) welcome_->importFinished(true);
     answerFileDialog({});
 }
 
@@ -5310,6 +5350,8 @@ void SafariumApp::answerFileDialog(const std::vector<std::string>& paths) {
                     }
                 }
             }
+            if (welcome_ && bookmarkFile_ == BookmarkFile::Import)
+                welcome_->importFinished(bookmarkFileError_.empty());
             if (!bookmarkFileError_.empty() && !native) return;
         }
         bookmarkFile_ = BookmarkFile::None;
@@ -5438,6 +5480,7 @@ WebTabCallbacks SafariumApp::callbacksForTab(uint64_t sid) {
         }
         slot.maxScrollX = -1;
         resetReaderState(idx);
+        resetTranslateState(idx);
         if (idx == bar_.selected) {
             dust_.clearAll();
             // Main-frame load confirmation also covers a reload requested
@@ -5600,7 +5643,7 @@ WebTabCallbacks SafariumApp::callbacksForTab(uint64_t sid) {
             updateNavigationEntries(slot);
             if (documentChanged && !slot.isLoading && readerEligibleUrl(newUrl)) {
                 refreshReaderAvailability(idx, true);
-        refreshTranslateAvailability(idx);
+                refreshTranslateAvailability(idx);
             }
             auto& address = bar_.tabs[idx].address;
             const bool native = address.empty() || address.starts_with("safarium://");
@@ -5664,7 +5707,7 @@ WebTabCallbacks SafariumApp::callbacksForTab(uint64_t sid) {
                 }
                 SiteSettings ss = settingsStore_.siteSettingsForHost(host);
                 refreshReaderAvailability(idx, true);
-        refreshTranslateAvailability(idx);
+                refreshTranslateAvailability(idx);
                 webTabs_[idx].tab->setZoomFactor(ss.pageZoom);
                 webTabs_[idx].tab->setColorScheme(darkMode_);
                 if (webTabs_[idx].muted) webTabs_[idx].tab->setAudioMuted(true);
@@ -5820,6 +5863,7 @@ WebTabCallbacks SafariumApp::callbacksForTab(uint64_t sid) {
             (slot.viewport.x != view.x || slot.viewport.y != view.y ||
              slot.viewport.scale != view.scale || slot.viewport.height != view.height)) {
             slot.tab->requestBackgroundSnapshot();
+            wakeDisplay();
         }
 #endif
         // A new compositor zoom can arrive while the previous below-1x
@@ -7596,7 +7640,10 @@ void SafariumApp::syncTranslateControls() {
     const auto& tab = bar_.tabs[bar_.selected];
     const bool eligible = slot.tab && tab.isWebPage() && !slot.readerMode;
     const bool active = eligible && !slot.translatedTargetLang.empty();
-    const bool available = eligible && (slot.translateAvailable || active || !slot.isLoading);
+    // A finished load can precede the language probe. Only offer translation
+    // after it returns, and always keep View Original reachable.
+    const bool available = active || (eligible && slot.translateAvailable &&
+        !isPreferredPageLanguage(slot.detectedPageLang, systemPreferredLanguages()));
     bar_.setTranslateState(available, active, active && slot.translateBusy);
 }
 
@@ -7630,8 +7677,8 @@ void SafariumApp::refreshTranslateAvailability(int tabIndex) {
         const int idx = findTabIndexBySlotId(sid);
         if (idx < 0 || idx >= int(webTabs_.size())) return;
         auto& s = webTabs_[idx];
-        s.translateCheckInFlight = false;
         if (s.translateGeneration != gen) return;
+        s.translateCheckInFlight = false;
         const auto& val = resp.get("result").get("value");
         if (val.isObject()) {
             const std::string detected = normalizeTranslateLanguageCode(val.get("lang").asString());
@@ -7655,6 +7702,7 @@ void SafariumApp::translateTabToLanguage(uint64_t tabSlotId, const std::string& 
 
     auto& slot = webTabs_[idx];
     const uint64_t gen = ++slot.translateGeneration;
+    slot.translateCheckInFlight = false;
     slot.translatedTargetLang = normTarget;
     slot.translateAvailable = true;
     slot.translateBusy = true;
@@ -7766,6 +7814,7 @@ void SafariumApp::restoreOriginalTab(uint64_t tabSlotId) {
     if (idx < 0 || idx >= int(webTabs_.size())) return;
     auto& slot = webTabs_[idx];
     ++slot.translateGeneration;
+    slot.translateCheckInFlight = false;
     slot.translatedTargetLang.clear();
     slot.translateBusy = false;
     slot.translateBatchesSent = 0;
@@ -8916,7 +8965,8 @@ void SafariumApp::ensureAssetsLoaded(Renderer& renderer) {
         }
         std::error_code ec;
         if (!path.empty() && std::filesystem::exists(path, ec)) {
-            if (Image img = loadImageFile(path)) {
+            const bool wallpaper = key.starts_with("wp_thumb:") || key.starts_with("wp_full:");
+            if (Image img = wallpaper ? loadWallpaper(path) : loadImageFile(path)) {
                 profile_->sharedImages[key] = img;
                 images_[key] = std::move(img);
                 return;
@@ -9293,7 +9343,7 @@ void SafariumApp::setWindowActionCallback(std::function<void(int)> cb) {
 }
 
 bool SafariumApp::isEmptyTitlebar(float x, float y) const {
-    if (privateLocked_) return y < Metrics::kToolbarHeight && (!bar_.lights.visible || lg::hitTestTrafficLights({x,y},bar_.lights) < 0);
+    if (privateLocked_ || welcome_) return y < Metrics::kToolbarHeight && (!bar_.lights.visible || lg::hitTestTrafficLights({x,y},bar_.lights) < 0);
     if (auxiliaryWindow_ != AuxiliaryWindow::None) return y < 34 && lg::hitTestTrafficLights({x,y}, 9, 9, &windowCfg_.trafficLights) < 0;
     if (privacyPopoverOpen_ || websiteSettingsOpen_ || editPopoverOpen_ || activeExtensionPopoverIdx_ >= 0 ||
         notifyPanel_.isOpen() || notifyBanner_.menuOpen() || describeSheet_.isOpen() || describedEditorSheet_.isOpen() ||
@@ -9306,7 +9356,7 @@ bool SafariumApp::isEmptyTitlebar(float x, float y) const {
 
 bool SafariumApp::isMaximizeButton(float x, float y) const {
     if (!windowCfg_.resizable || webFullscreen_) return false;
-    if (privateLocked_)
+    if (privateLocked_ || welcome_)
         return bar_.lights.visible && bar_.lights.showZoom && lg::hitTestTrafficLights({x, y}, bar_.lights) == 2;
     if (auxiliaryWindow_ != AuxiliaryWindow::None)
         return windowCfg_.trafficLights.visible && windowCfg_.trafficLights.showZoom &&
@@ -9888,6 +9938,7 @@ bool SafariumApp::hasActiveGlassOverlay() const {
 
 void SafariumApp::tick(float dt) {
     ensureOwnTabWindowHandle();
+    if (welcome_ && welcome_->tick(dt, prefersReducedMotion())) releaseWelcome();
     if (!pendingRestoredWindows_.empty()) restorePendingSecondaryWindows();
     if (closeAfterTabDrop_) {
         if (!closeWindow()) restoreSingleTabWindow();
@@ -10101,7 +10152,10 @@ void SafariumApp::tick(float dt) {
                     bookmarkFileError_ += " and " + std::to_string(importJob_->failures() - 1) + " more";
                 bookmarkFileError_ += ". Select Import to retry.";
                 importJob_.reset();
-            } else answerFileDialog({});
+            } else {
+                if (welcome_) welcome_->importFinished(true);
+                answerFileDialog({});
+            }
         } else if (!importJob_->status().empty()) bookmarkFileError_ = importJob_->status();
     }
 
@@ -10458,7 +10512,7 @@ std::vector<std::string> dropOpenUrlsFromDragData(const DragData& data) {
 } // namespace
 
 bool SafariumApp::blocksContentDrop() const {
-    return auxiliaryWindow_ != AuxiliaryWindow::None || privateLocked_ || tabOverviewOpen_ ||
+    return auxiliaryWindow_ != AuxiliaryWindow::None || privateLocked_ || welcome_ || tabOverviewOpen_ ||
         overviewAnimating_ || settingsSheetOpen_ || privacySheetOpen_ || customizeSheet_.isOpen() ||
         websiteData_.isOpen() || notifyPanel_.isOpen() || isFileDialogOpen() || jsAlert_.isOpen() || appLinkAlert_.isOpen() ||
         isPermissionDialogOpen() || clearHistorySheetOpen_ || describeSheet_.isOpen() ||
@@ -10984,6 +11038,10 @@ void SafariumApp::onInput(const InputEvent& ev) {
     const uint64_t releasedLeft = ev.type == E::MouseUp ? std::exchange(webLeftPressSlot_, 0) : 0;
     const uint64_t releasedMiddle = ev.type == E::MiddleMouseUp ? std::exchange(webMiddlePressSlot_, 0) : 0;
     if (privateLockInput(ev)) return;
+    if (welcome_ && !fileDialogSheet_.isOpen()) {
+        if (!nativeFileDialogPending_) welcomeInput(ev);
+        return;
+    }
     if (aiGateAlert_.isOpen()) { aiGateAlert_.input(ev,time_); return; }
     if (privatePreferenceAlert_.isOpen()) { privatePreferenceAlert_.input(ev, time_); return; }
     if (httpWarningAlert_.isOpen()) { httpWarningAlert_.input(ev, time_); return; }
@@ -11390,6 +11448,7 @@ void SafariumApp::onInput(const InputEvent& ev) {
     if (ev.type == InputEvent::FocusLost || ev.type == InputEvent::FocusGained) {
         if(ev.type==InputEvent::FocusLost) { historyMenu_.close(); historyOutline_.input(ev); }
         bool gained = (ev.type == InputEvent::FocusGained);
+        if (gained) syncTranslateControls();
         if (bar_.selected >= 0 && bar_.selected < (int)webTabs_.size() && webTabs_[bar_.selected].tab) {
             bool webFocused = gained && !bar_.editing() && !findBarFocused_ && !overviewSearchFocused_ &&
                               !bookmarkSearchFocused_ && !historySearchFocused_ && !settingsSheetOpen_ &&
@@ -13658,30 +13717,45 @@ void SafariumApp::drawWebView(const ElementContext& ctx, DrawList& out, std::opt
             const bool useZoomGlassBacking = settingsStore_.data().refractiveGlassToolbar &&
                 !useLiveNativeToolbar && !overlayActive &&
                 (zooming || activeVpScale > 1.005f);
+            // Preserve the pinch snapshot until a native capture at the new
+            // scale has supplied enough document rows to cover the toolbar.
+            // OSR can keep using the live texture for every zoomed frame.
+            const float vpScale = slot.viewport.scale > .01f ? slot.viewport.scale : slot.viewportScale;
+            bool settledNativeGlass = false;
+#ifdef __APPLE__
+            CefCaptureViewport capture;
+            if (nativeChild && !zooming) {
+                if (auto surface = slot.frame.nativeSurface()) capture = macCaptureViewport(*surface);
+                settledNativeGlass = useZoomGlassBacking && std::abs(capture.scale - vpScale) < .001f;
+            }
+#endif
+            auto drawZoomGlass = [&] {
+                if (keepEdge || !underToolbar || slot.failure.error()) return;
+                ToolbarGlassBacking::FrameParams bp;
+                bp.slotId = slot.slotId;
+                bp.navRevision = slot.navigationRevision;
+                bp.zoomPercent = zoomPercent_;
+                bp.webR = webR;
+                bp.pixelScale = pixelScale;
+                bp.shiftY = shiftY;
+                bp.overshootScale = scale;
+                bp.underToolbar = true;
+                bp.pinching = zooming;
+                bp.viewport = slot.viewport;
+                toolbarGlassBacking_.updateAndDraw(slot.frame, bp, out);
+            };
             if (useLiveNativeToolbar || overlayActive) {
                 toolbarGlassBacking_.reset();
                 if (useLiveNativeToolbar) {
                     toolbarHistory_ = {};
                     toolbarReflection_.reset();
                 }
-            } else if (useZoomGlassBacking) {
+            } else if (useZoomGlassBacking && !settledNativeGlass) {
                 if (toolbarHistory_.width) toolbarHistory_ = {};
-                if (!keepEdge && underToolbar && !slot.failure.error()) {
-                    ToolbarGlassBacking::FrameParams bp;
-                    bp.slotId = slot.slotId;
-                    bp.navRevision = slot.navigationRevision;
-                    bp.zoomPercent = zoomPercent_;
-                    bp.webR = webR;
-                    bp.pixelScale = pixelScale;
-                    bp.shiftY = shiftY;
-                    bp.overshootScale = scale;
-                    bp.underToolbar = true;
-                    bp.pinching = zooming;
-                    bp.viewport = slot.viewport;
-                    toolbarGlassBacking_.updateAndDraw(slot.frame, bp, out);
-                }
+                drawZoomGlass();
             } else {
-            toolbarGlassBacking_.reset();
+            if (!settledNativeGlass) toolbarGlassBacking_.reset();
+            bool drewRows = false;
             auto& history = toolbarHistory_;
             const int depth = int(std::round(webR.y * 2));
             const bool magnified = activeVpScale > 1.001f;
@@ -13692,17 +13766,25 @@ void SafariumApp::drawWebView(const ElementContext& ctx, DrawList& out, std::opt
                 // A single CEF paint can combine several wheel events. Cover
                 // a 230-point jump plus enough overlap for motion matching.
                 const int toolbarDepth = int(2 * (Metrics::kToolbarHeight - underlap));
-                const int ahead = std::min(height, 6 * toolbarDepth);
+                const int ahead = std::min(height, (nativeChild && magnified ? 12 : 6) * toolbarDepth);
                 const size_t stride = size_t(width) * 4;
-                const float vpScale = slot.viewport.scale > .01f ? slot.viewport.scale : slot.viewportScale;
                 const float ratio = slot.viewport.height > 0 ? height * vpScale / slot.viewport.height : 2.f;
-                const int offset = int(std::round(slot.viewport.y * ratio));
+                const int liveOffset = int(std::round(slot.viewport.y * ratio));
+                int offset = liveOffset;
+                const bool liveScroll = nativeChild && !holdReloadCover &&
+                    (slot.viewport.fixedHeaderHeight > 1.f || !slot.hasDomFixedHeader);
+#ifdef __APPLE__
+                // Keep decoded rows at the document position that requested
+                // them. The viewport may have advanced during JPEG decoding.
+                if (liveScroll && std::abs(capture.scale - vpScale) < .001f && std::abs(capture.x - slot.viewport.x) < .5f)
+                    offset = int(std::round(capture.y * ratio));
+#endif
                 // When a wide fixed/sticky header sits at top:0 (e.g. Reddit),
                 // capture scrolling document rows right below it at their true
                 // document coordinate (offset + fixedH) so they emerge blurred
                 // behind the toolbar once they clear the fixed header, just like
                 // native Safari's topContentInset pocket.
-                const int fixedH = (!magnified && slot.viewport.fixedHeaderHeight > 1.f)
+                const int fixedH = ((!magnified || nativeChild) && slot.viewport.fixedHeaderHeight > 1.f)
                     ? std::clamp(int(std::ceil(slot.viewport.fixedHeaderHeight * ratio)) + 2,
                                  0, std::max(0, height - 48))
                     : 0;
@@ -13810,8 +13892,6 @@ void SafariumApp::drawWebView(const ElementContext& ctx, DrawList& out, std::opt
                 const int left = history.fixedLeft, right = history.fixedRight;
                 // The native view scrolls at display cadence. Keep the capture's
                 // origin stable so the next paint still matches the right rows.
-                const bool liveScroll = nativeChild && !magnified && !dxPx && !holdReloadCover &&
-                                        (fixedH || !slot.hasDomFixedHeader);
                 if (!seeded) {
                     // Returning from zoom or resizing the fixed-header read window:
                     // sync to the live scroll offset without discarding valid retained rows.
@@ -13846,7 +13926,7 @@ void SafariumApp::drawWebView(const ElementContext& ctx, DrawList& out, std::opt
                     }
                 } else if (std::abs(delta) <= matchAhead && !dxPx) {
                     if (auto dy = paintedScrollDelta(prevContent, currContent, width, matchAhead, left, right,
-                                                     history.offset, delta)) {
+                                                     history.offset, delta, liveScroll)) {
                         delta = *dy;
                         matched = true;
                     }
@@ -13875,13 +13955,13 @@ void SafariumApp::drawWebView(const ElementContext& ctx, DrawList& out, std::opt
                 // If the viewport passes the bottom of the captured header,
                 // index just the newly crossed part of the last visible paint.
                 int display = history.offset;
-                if (liveScroll && offset >= 0 && offset <= history.offset + readH) {
+                if (liveScroll && !dxPx && liveOffset >= 0 && liveOffset <= history.offset + readH) {
                     const int first = history.offset + fixedH;
                     const int start = std::max(first, history.displayedOffset);
-                    if (samePaint && offset > start)
-                        history.retained.store(start, x, width, prevContent + size_t(start - first) * stride,
-                                               offset - start);
-                    if (samePaint || offset <= first) display = offset;
+                    if (liveOffset > start)
+                        history.retained.store(start, x, width, currContent + size_t(start - first) * stride,
+                                               liveOffset - start);
+                    display = liveOffset;
                 }
                 const bool refresh = display != history.displayedOffset || delta || dxPx || !history.strip || !seeded;
                 history.displayedOffset = display;
@@ -13922,11 +14002,13 @@ void SafariumApp::drawWebView(const ElementContext& ctx, DrawList& out, std::opt
                     edge.clipRect = {webR.x, 0.f, webR.w, uncovered};
                     out.drawImage(history.headerColors, {webR.x, 0.f, frameWidth, uncovered}, edge);
                 }
-                if (visibleRows && shiftY <= 0 && seam > 0) {
+                if (visibleRows && shiftY <= 0 && seam > 0 &&
+                    (!settledNativeGlass || visibleRows >= std::min(depth, display))) {
                     auto glass = st;
                     const float visible = std::min(seam, visibleRows * .5f);
                     glass.clipRect = {webR.x, seam - visible, webR.w, visible};
                     out.drawImage(history.strip, {webR.x, shiftY, frameWidth, webR.y}, glass);
+                    drewRows = true;
                 }
                 }
             } else if (keepEdge) {
@@ -13953,6 +14035,7 @@ void SafariumApp::drawWebView(const ElementContext& ctx, DrawList& out, std::opt
             } else if (history.width && !keepEdge && !nativeOvershootActive) {
                 history = {};
             }
+            if (settledNativeGlass && !drewRows) drawZoomGlass();
             }
             if (keepEdge) {
                 chromeColor = edgeColor.displayed;
@@ -15964,6 +16047,12 @@ void SafariumApp::buildDrawList(DrawList& out, Renderer& renderer) {
         updateDisplayIdleState();
         return;
     }
+    if (welcome_ && welcome_->drawFilm(ctx, out)) {
+        if (bar_.lights.visible)
+            drawTrafficLights(ctx, out, bar_.lights, mouse_.x < 80 && mouse_.y < 34, welcomeTrafficPress_);
+        updateDisplayIdleState();
+        return;
+    }
     if (auxiliaryWindow_ != AuxiliaryWindow::None) {
         out.backdropRects.push_back(makeRectCmd(ctx, {0,0,vpW_,vpH_}, 0,
             ctx.darkMode ? Vec4::hex(0x242424) : Vec4::hex(0xfdfdfd)));
@@ -16039,7 +16128,20 @@ void SafariumApp::buildDrawList(DrawList& out, Renderer& renderer) {
         if ((sampleIsStart || sampleIsHistory) && swipe_.visuals() && sampleIdx < int(webTabs_.size())) {
             drawSwipe(ctx, out, webBounds(), webTabs_[sampleIdx]);
         } else if (activeTabIsStartPage()) {
-            drawStartPage(ctx, out, renderer, tc, out.backdrop.style == uint32_t(BackdropStyle::BehindWindowBlur) ? 1.f : 0.f);
+            const float reveal = out.backdrop.style == uint32_t(BackdropStyle::BehindWindowBlur) ? 1.f : 0.f;
+            if (!welcome_) drawStartPage(ctx, out, renderer, tc, reveal);
+            else if (const float alpha = welcome_->pageOpacity(); alpha > .001f) {
+                const auto before = out.backdropRects.size();
+                const ScopedPopoverTransform fade(out, {{}, 1, alpha});
+                drawStartPage(ctx, out, renderer, tc, reveal);
+                // The Start Page promotes its scrollable rectangles to the backdrop.
+                for (size_t i = before; i < out.backdropRects.size(); ++i) {
+                    auto& rect = out.backdropRects[i];
+                    rect.fillColor.w *= alpha;
+                    rect.borderColor.w *= alpha;
+                    rect.shadowColor.w *= alpha;
+                }
+            }
         } else if (activeTabIsHistoryPage()) {
             drawHistoryPage(ctx, out, renderer, tc);
         } else {
@@ -16271,6 +16373,14 @@ void SafariumApp::buildDrawList(DrawList& out, Renderer& renderer) {
             // Content can flow under chrome during elastic displacement even
             // when the entire Start Page fits and its bounded offset is zero.
             const float fade = clampf(startPageVisualScrollY() / 24.f, 0.f, 1.f) * barFade;
+            // On the plain Start Page the toolbar is slightly lighter than
+            // the window material. Hand it off to the existing scroll edge.
+            if (!privateMode_ && out.backdrop.style == uint32_t(BackdropStyle::BehindWindowBlur) && fade < barFade) {
+                auto fill = makeRectCmd(toolbarCtx, {cb.x, 0.f, cb.w, topBarH}, 0.f,
+                                        Vec4::hex(0xffffff, .29f * (barFade - fade)));
+                fill.clipRect = {fill.x, fill.y, fill.w, fill.h};
+                out.backdropRects.push_back(fill);
+            }
             const bool wallpaper = bool(startWallpaper());
             const float alpha = refractiveGlass ? .08f : (wallpaper ? .24f : .18f);
             Vec4 tint = (wallpaper && ctx.darkMode) ? Vec4::hex(0x1c1c1e, alpha) : Vec4::hex(0xdfdfe1, alpha);
@@ -16285,6 +16395,19 @@ void SafariumApp::buildDrawList(DrawList& out, Renderer& renderer) {
         for (size_t i = firstControl; i < out.glassMain.size(); ++i)
             balanceLightToolbar(out.glassMain[i], lightGlass);
     if (railWidth_) verticalRail_.draw(toolbarCtx,out,renderer,bar_);
+
+    if (welcome_) {
+        auto welcomeContext = ctx;
+        if (isFileDialogOpen()) {
+            welcomeContext.mouse = {-100,-100};
+            welcomeContext.windowActive = false;
+        }
+        welcome_->draw(welcomeContext, out, &renderer);
+        drawFileDialogSheet(ctx, out, tc);
+        finishMenus();
+        updateDisplayIdleState();
+        return;
+    }
 
 #ifdef __APPLE__
     if (fullscreenExitFrame_ && !prefersReducedMotion()) {
@@ -16449,7 +16572,8 @@ void SafariumApp::updateDisplayIdleState() {
                   time_ < webTabs_[bar_.selected].nativeRevealUntil)) ||
                 closeAfterTabDrop_ || pointerDown_ || singleTabGhosted_ ||
                 hoveredDropTarget_ != nullptr || webDragSlot_ != 0 || devToolsDividerDragging_;
-    busy = busy || (menuDismissal_ && menuDismissal_->animating()) || bar_.hasActiveAnimation() ||
+    busy = busy || (welcome_ && welcome_->animating()) ||
+           (menuDismissal_ && menuDismissal_->animating()) || bar_.hasActiveAnimation() ||
            separateStrip_.dragging() || separateStrip_.capturesPointer() ||
            verticalRail_.dragging() || verticalRail_.capturesPointer() || verticalRail_.isAnimatingRows() ||
            (customizeSheet_.isOpen() && (bar_.customizing || customizeSheet_.animatingDrag())) ||

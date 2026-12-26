@@ -473,8 +473,10 @@ void SafariumApp::webGlide(int direction,bool repeat,float x,float y,bool line) 
     if (bar_.selected < 0 || bar_.selected >= int(webTabs_.size()) || activeTabIsStartPage() ||
         activeTabIsHistoryPage() || tabOverviewOpen_ || bar_.editing() || swipe_.isTrackingOrAnimating()) return;
     glidePoint_ = x>=0 && x<=1 && y>=0 && y<=1 ? Vec2{x,y} : Vec2{.5f,.5f};
+    elastic_.reducedMotion = prefersReducedMotion();
     syncPageScroll(webTabs_[bar_.selected],!elastic_.isElasticInteractionActive());
     elastic_.triggerSpaceScroll(direction,repeat,false,line,gestureTime());
+    wakeDisplay();
 }
 
 bool SafariumApp::startKeyboardScroll(const InputEvent& ev) {
@@ -482,6 +484,7 @@ bool SafariumApp::startKeyboardScroll(const InputEvent& ev) {
     const bool mod = ev.cmd || ev.ctrl;
     if (ev.alt || (ev.shift && (mod || ev.ch != ' '))) return false;
     if (!mod && (ev.ch == ' ' || up || down)) {
+        elastic_.reducedMotion = prefersReducedMotion();
         elastic_.updateMetrics({.scrollY = scrollY_,
                                 .contentHeight = startScroll_.contentSize.y,
                                 .viewportHeight = startScroll_.frame.h,

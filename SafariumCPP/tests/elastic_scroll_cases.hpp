@@ -408,7 +408,52 @@ inline void runElasticScrollTests() {
     engine.triggerSpaceScroll(-1, false, false, false, 10);
     for (int frame = 1; frame < 360 && engine.isAnimatingKeyboardScroll(); ++frame) engine.stepAnimation(10 + frame / 120.);
     check(near(total, -760, .1f) && began == 1 && ended == 1 && !engine.isAnimatingKeyboardScroll(), "Space glide reaches one WebKit page step with balanced gesture phases");
+    for (int sign : {-1, 1}) {
+        const float edge = sign > 0 ? 0.f : 1600.f;
+        for (bool line : {false, true}) {
+            const float room = line ? 20.f : 180.f;
+            engine.resetImmediately();
+            engine.updateMetrics(metrics(edge + sign * room), true, 11);
+            total = 0;
+            began = ended = 0;
+            engine.triggerSpaceScroll(sign, false, false, line, 11);
+            engine.stepAnimation(11.04);
+            check(sign * total > (line ? 9.f : 50.f), "Keyboard scroll brakes before reaching the edge");
+            engine.stepAnimation(11.10);
+            check(near(total, sign * room) && began == 1 && ended == 1 && !engine.isOverscrolling(),
+                  "Edge crossing sends only the remaining distance and waits for the page");
+            engine.updateMetrics(metrics(edge), true, 11.12);
+            engine.stepAnimation(11.12);
+            engine.stepAnimation(11.17);
+            check(sign * engine.overscrollY() > 3, "Keyboard impact must carry speed into the rebound");
+            engine.triggerSpaceScroll(sign, true, false, line, 11.18);
+            engine.stepAnimation(11.9);
+            check(!engine.isElasticInteractionActive() && ended == 1, "Holding a key must not restart an edge bounce");
+            engine.triggerSpaceScroll(sign, true, false, line, 12);
+            check(!engine.isAnimatingRubberBand(), "Key repeat rearmed at the same edge");
+            engine.triggerSpaceScroll(sign, false, false, line, 12.1);
+            engine.stepAnimation(12.15);
+            check(sign * engine.overscrollY() > 5 && ended == 1, "A fresh key tap at the edge must bounce without a wheel event");
+            engine.triggerSpaceScroll(-sign, false, false, line, 12.16);
+            engine.stepAnimation(12.5);
+            check(!engine.isOverscrolling() && near(total, sign * (room - (line ? 40.f : 760.f))) &&
+                  began == 2 && ended == 2, "The opposite key must immediately scroll away from the edge");
+        }
+    }
+    engine.resetImmediately();
+    engine.updateMetrics(metrics(1600, false, true), true, 13);
+    total = 0;
+    engine.triggerSpaceScroll(-1, false, false, true, 13);
+    engine.stepAnimation(13.14);
+    check(near(total, -40) && !engine.isAnimatingRubberBand(), "An inner scroller owns the arrow key at the document edge");
+    engine.updateMetrics(metrics(20), true, 13.2);
+    engine.triggerSpaceScroll(1, false, false, true, 13.2);
+    engine.stepAnimation(13.3);
+    engine.stepAnimation(13.6);
+    check(!engine.isElasticInteractionActive(), "A blocked keyboard scroll cannot bounce the page");
     engine.reducedMotion = true;
     engine.updateMetrics(metrics(0), true, 14);
+    engine.triggerSpaceScroll(1, false, false, true, 14);
+    check(!engine.isAnimatingRubberBand(), "Reduced Motion bypasses keyboard rebound");
     check(!wheel(engine, ScrollPhase::Began, 30, 14.01).consumed && !engine.isOverscrolling(), "Reduced Motion bypasses elastic overscroll");
 }

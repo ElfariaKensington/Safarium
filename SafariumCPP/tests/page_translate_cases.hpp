@@ -25,6 +25,15 @@ inline void runPageTranslateTests() {
     check(sameTranslateLanguage("en-GB", "en"), "Base language equivalence");
     check(!sameTranslateLanguage("en", "fr"), "Distinct languages do not match");
     check(!systemPreferredLanguages().empty(), "System preferred languages returns at least one entry");
+    const std::vector<PreferredLanguage> languages{
+        {"en-US", "English"}, {"fr", "French"}, {"de", "German"}, {"es", "Spanish"},
+        {"it", "Italian"}, {"pt", "Portuguese"}, {"zh-TW", "Chinese (Traditional)"}};
+    check(isPreferredPageLanguage("en-GB", languages), "Regional variants match the primary language");
+    check(isPreferredPageLanguage("FR_ca", languages), "Secondary preferred languages suppress offers");
+    check(isPreferredPageLanguage("zh-Hant", languages), "Preferences beyond the menu limit count");
+    check(!isPreferredPageLanguage("zh-Hans", languages), "Distinct writing systems remain translatable");
+    check(!isPreferredPageLanguage("ja", languages), "Non-preferred languages remain translatable");
+    check(!isPreferredPageLanguage("", languages), "Unspecified languages retain manual translation");
 
     // 2. Google Translate batch form encoding
     const std::string body = encodeGoogleTranslateBatchBody({"Hello world", "A&B=C"});

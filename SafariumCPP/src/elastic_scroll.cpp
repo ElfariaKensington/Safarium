@@ -90,7 +90,7 @@ void ElasticScrollEngine::updateMetrics(PageScrollMetrics m, bool sync, double n
 
 bool ElasticScrollEngine::isOverscrolling() const { return offset_ != 0; }
 bool ElasticScrollEngine::isElasticInteractionActive() const {
-    return tracking_ || pending_ || arrival_ || isOverscrolling() || keyboard_.has_value();
+    return tracking_ || pending_ || arrival_ || release_ || isOverscrolling() || keyboard_.has_value();
 }
 
 void ElasticScrollEngine::resetImmediately() {
@@ -281,9 +281,13 @@ void ElasticScrollEngine::stepAnimation(double now) {
     }
     if (arrival_) {
         const float delta = arrival_->excess;
-        const bool ready = delta > 0 ? metrics_.isAtTopEdge() : metrics_.isAtBottomEdge();
+        const float velocity = arrival_->keyVelocity;
+        const bool ready = (velocity ? velocity : delta) > 0 ? metrics_.isAtTopEdge() : metrics_.isAtBottomEdge();
         if (now >= arrival_->deadline || reducedMotion) {
             arrival_.reset();
+        } else if (ready && velocity) {
+            arrival_.reset();
+            keyboardImpact(velocity, now);
         } else if (ready && arrival_->presented) {
             arrival_.reset();
             movePaper(delta, false, now);
@@ -295,6 +299,8 @@ void ElasticScrollEngine::stepAnimation(double now) {
     if (idleAt_ > 0 && now >= idleAt_) letGo(idleAt_);
     if (!release_) return;
     const auto s = *release_;
+    // A keyboard impact starts at zero displacement with outward velocity.
+    if (!s.origin && now <= s.start && !reducedMotion) return;
     offset_ = elasticDelta(s.origin, -s.speed, now - s.start);
     if (std::abs(offset_) < .05f || reducedMotion) {
         offset_ = 0;
@@ -313,25 +319,72 @@ void ElasticScrollEngine::finishGlide() {
     if (onSyntheticScroll) onSyntheticScroll(0, Phase::Ended);
 }
 
+void ElasticScrollEngine::keyboardImpact(float velocity, double now) {
+    if (reducedMotion) return;
+    const bool painted = velocity > 0 ? metrics_.isAtTopEdge() : metrics_.isAtBottomEdge();
+    if (!metrics_.synchronousPosition && !painted) {
+        // A web page may consume the last wheel delta or move its edge.
+        // Wait for the actual boundary before translating the native view.
+        arrival_ = Arrival{now + .15, 0, false, velocity};
+        return;
+    }
+    inputTime_ = now;
+    release_ = Return{now, 0, velocity};
+}
+
 void ElasticScrollEngine::advanceGlide(double now) {
     if (!keyboard_) return;
     const auto g = *keyboard_;
-    const double t = std::clamp((now - g.start) / g.duration, 0., 1.);
-    const float y = std::clamp(g.from + (g.to - g.from) * float(t*t*(3 - 2*t)), 0.f, metrics_.maxScrollY());
-    const float delta = estimated_ - y;
-    estimated_ = y;
+    const float t = float(std::clamp((now - g.start) / g.duration, 0., 1.));
+    const float travel = g.to - g.from;
+    const float limit = metrics_.maxScrollY();
+    const bool hit = !g.inner && (travel > 0 ? g.to >= limit : g.to <= 0);
+    // Keep the normal page/line curve. If an edge cuts the step short,
+    // carry peak speed through the second half instead of easing to a stop.
+    const float progress = hit && t > .5f ? 1.5f * t - .25f : t*t*(3 - 2*t);
+    const float raw = g.from + travel * progress;
+    const float y = g.inner ? raw : std::clamp(raw, 0.f, limit);
+    const float delta = g.applied - y;
+    keyboard_->applied = y;
+    estimated_ = g.inner ? metrics_.scrollY : y;
     if (onSyntheticScroll && delta) onSyntheticScroll(delta, Phase::Changed);
-    if (t >= 1) finishGlide();
+    if (hit && (travel > 0 ? y >= limit : y <= 0)) {
+        finishGlide();
+        const float slope = t < .5f ? 6.f * t * (1.f - t) : 1.5f;
+        const float speed = std::abs(travel) * slope / float(g.duration);
+        // Limit the peak stretch to about a tenth of the viewport even
+        // when a held key has queued several steps.
+        const float cap = std::max(750.f, metrics_.viewportHeight * 5.4f);
+        keyboardImpact(std::copysign(std::clamp(speed, 500.f, cap), -travel), now);
+    } else if (t >= 1) finishGlide();
 }
 
 void ElasticScrollEngine::triggerSpaceScroll(int direction, bool repeat, bool start, bool line, double now) {
+    if (!direction || metrics_.viewportHeight <= 0) return;
     advanceGlide(now);
     const float distance = line ? 40.f : pageStepDistance(start);
-    const float base = repeat && keyboard_ ? keyboard_->to : estimated_;
-    const float target = std::clamp(base - direction * distance, 0.f, metrics_.maxScrollY());
-    if (target == estimated_) return;
+    if (distance <= 0) return;
+    const bool inner = direction > 0 ? metrics_.canInnerScrollUp : metrics_.canInnerScrollDown;
+    const float edge = direction > 0 ? 0.f : metrics_.maxScrollY();
+    const bool pinned = !inner && std::abs(estimated_ - edge) <= .5f;
+    if ((pinned && repeat) || (release_ && direction * release_->speed > 0) ||
+        (arrival_ && direction * arrival_->keyVelocity > 0)) return;
+    arrival_.reset();
+    release_.reset();
+    offset_ = 0;
+    if (pinned) {
+        finishGlide();
+        keyboardImpact(direction * (line ? 750.f : std::max(1650.f, distance * 2.4f)), now);
+        return;
+    }
+    const bool extend = repeat && keyboard_ && keyboard_->inner == inner &&
+                        direction * (keyboard_->from - keyboard_->to) > 0;
+    if (extend && !inner && direction * (edge - keyboard_->to) >= 0) return;
+    const float from = inner ? 0.f : estimated_;
+    const float remaining = extend ? keyboard_->to - keyboard_->applied : 0.f;
+    const float target = from + remaining - direction * distance;
     if (!keyboard_ && onSyntheticScroll) onSyntheticScroll(0, Phase::Began);
-    keyboard_ = Glide{now, line ? .12 : .24, estimated_, target};
+    keyboard_ = Glide{now, line ? .12 : .24, from, target, from, inner};
     if (reducedMotion) advanceGlide(now + 1);
 }
 } // namespace safarium

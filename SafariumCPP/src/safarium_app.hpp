@@ -258,6 +258,7 @@ struct RecentlyClosedEntry {
 // Windows within one running browser share the same in-memory saved pages and preferences.
 class SafariumApp;
 class MenuDismissal;
+class WelcomeScreen;
 struct BrowserProfile {
     std::function<decltype(resolveAppLink)> appLinkResolver = resolveAppLink;
     std::weak_ptr<SafariumApp> settingsWindow, privacyReportWindow;
@@ -355,6 +356,7 @@ public:
     bool isEmptyTitlebar(float x, float y) const override;
     bool isMaximizeButton(float x, float y) const override;
 
+    void beginWelcome(bool firstLaunch);
     void openInitialTabs(bool restore, std::string sourcePage = {});
     void openExternalURLs(const std::vector<std::string>& urls);
     void openDefaultPage(const std::string& choice, const std::string& sourcePage = {});
@@ -565,6 +567,12 @@ private:
     void openBookmarkFileDialog(bool importing);
     void openBrowserProfileImport(const std::string& browser);
     BrowserSettingsStore& settingsStore_;
+    std::unique_ptr<WelcomeScreen> welcome_;
+    int welcomeTrafficPress_ = -1;
+    void welcomeInput(const lg::InputEvent& event);
+    void finishWelcome(bool apply, bool immediately = false);
+    void releaseWelcome();
+    lg::Image loadWallpaper(const std::filesystem::path& path) const;
     uint64_t savedPagesRevision_ = 0;
     PrivacyEngine& privacyEngine_;
     BrowserProfile::ProfileRuntime* activeRuntime() const;

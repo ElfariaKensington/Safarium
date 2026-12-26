@@ -6,7 +6,6 @@
 
 #ifdef __APPLE__
 #include "external_open_mac.hpp"
-extern "C" void SafariumStartFirstLaunchPermissions();
 #endif
 
 #ifdef _WIN32
@@ -33,6 +32,7 @@ int main(int argc, char** argv) {
     struct OleLifetime { bool initialized; ~OleLifetime() { if (initialized) OleUninitialize(); } } ole{SUCCEEDED(oleStatus)};
     if (FAILED(oleStatus)) std::fprintf(stderr, "[SafariumCPP] OLE initialization failed: 0x%08lx\n", static_cast<unsigned long>(oleStatus));
 #endif
+    const bool firstLaunch = safarium::BrowserSettingsStore::isNewInstallation();
     safarium::SafariumApp app;
     if (!engine.initialize(argc, argv, sandbox, &app.privacyEngine(),
                            app.settingsStore().data().downloadsLocation)) {
@@ -42,8 +42,8 @@ int main(int argc, char** argv) {
     }
 #ifdef __APPLE__
     safarium::installBrowserFullscreenToolbarHandling();
-    SafariumStartFirstLaunchPermissions();
 #endif
+    app.beginWelcome(firstLaunch);
     auto lifecycle = app.configureNativeApplication();
     app.openInitialTabs(true);
 #ifdef __APPLE__

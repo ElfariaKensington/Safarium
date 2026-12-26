@@ -1,6 +1,7 @@
 #pragma once
 
 #include "bookmark_import.hpp"
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <random>
@@ -107,6 +108,33 @@ inline void runBookmarkImportTests() {
     check(gecko.error.empty() && gecko.bookmarks.size() == 1 && gecko.bookmarks[0].title == "Bookmark" &&
           gecko.history.size() == 1 && gecko.history[0].lastVisitedUnix == 1700000000,
           "Gecko profile reads joined bookmarks and history");
+#ifdef __linux__
+    {
+        struct RestoreEnv {
+            const char* key;
+            bool present = std::getenv(key) != nullptr;
+            std::string value = present ? std::getenv(key) : "";
+            ~RestoreEnv() { if (present) setenv(key, value.c_str(), 1); else unsetenv(key); }
+        } savedHome{"HOME"}, savedConfig{"XDG_CONFIG_HOME"};
+        const auto home = dir / "home", config = dir / "config";
+        const auto chrome = config / "google-chrome/Default";
+        const auto geckoDir = home / ".mozilla/firefox/sample.default";
+        fs::create_directories(chrome);
+        fs::create_directories(geckoDir);
+        fs::copy_file(chromium, chrome / "Bookmarks");
+        fs::copy_file(firefox / "places.sqlite", geckoDir / "places.sqlite");
+        check(setenv("HOME", home.c_str(), 1) == 0 && setenv("XDG_CONFIG_HOME", config.c_str(), 1) == 0,
+              "Isolate Linux import discovery");
+        auto profiles = discoverImportProfiles();
+        check(profiles.size() == 2 && profiles[0].directory == chrome && profiles[1].directory == geckoDir,
+              "Setup finds the Linux Chrome and Firefox profiles");
+        unsetenv("XDG_CONFIG_HOME");
+        fs::rename(config, home / ".config");
+        profiles = discoverImportProfiles();
+        check(profiles.size() == 2 && profiles[0].directory == home / ".config/google-chrome/Default",
+              "Linux discovery defaults to the user configuration directory");
+    }
+#endif
     const std::string extID(32, 'a');
     const std::string sideID(32, 'b');
     const auto extPath = dir / "Extensions" / extID;

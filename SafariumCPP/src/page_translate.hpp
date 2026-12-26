@@ -20,6 +20,8 @@ std::string normalizeTranslateLanguageCode(const std::string& raw);
 // Returns true when two language tags refer to the same base language.
 bool sameTranslateLanguage(const std::string& a, const std::string& b);
 
+bool isPreferredPageLanguage(const std::string& tag, const std::vector<PreferredLanguage>& languages);
+
 // Human-readable English/localized display name for a language code.
 std::string translateLanguageDisplayName(const std::string& code);
 

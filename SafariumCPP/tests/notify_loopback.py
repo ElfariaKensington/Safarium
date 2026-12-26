@@ -15,6 +15,10 @@ PAGE = b'''<!doctype html>
 <head><title>Local test</title></head>
 <body><main><h1>Store</h1><p id="price">Price: $79.00</p><span id="clock">10:16:53</span></main>
 <script>
+if (location.search.startsWith("?lang=")) {
+    document.documentElement.lang = new URLSearchParams(location.search).get("lang");
+    document.title = "Language " + document.documentElement.lang;
+}
 if (location.search === "?clock=live") {
     const tick = () => document.getElementById("clock").textContent =
         "10:17:" + String(new Date().getSeconds()).padStart(2, "0");

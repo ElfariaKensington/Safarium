@@ -1,5 +1,6 @@
 #include "../resources/fonts/ui_fonts.hpp"
 #include "site_permission.hpp"
+#include "welcome_cases.hpp"
 #include "sf_icons.hpp"
 #include "trackpad_replay_cases.hpp"
 #include "toolbar_rows_cases.hpp"
@@ -32,8 +33,9 @@
 #include <cmath>
 #include <iostream>
 
-int main() {
+int main(int argc, char** argv) {
     safarium::configureUI();
+    runWelcomeTests(argc > 1 ? std::filesystem::path(argv[1]) : safarium::BrowserSettingsStore::componentsDir().parent_path());
     runPagePinchTests();
     runPullRefreshTests();
     runElasticScrollTests();

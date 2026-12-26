@@ -93,11 +93,18 @@ else()
     endif()
 endif()
 if(APPLE)
-    set(_font_license_dir "$<TARGET_BUNDLE_DIR:SafariumCPP>/Contents/Resources/Assets/FontLicenses")
+    set(_asset_dir "$<TARGET_BUNDLE_DIR:SafariumCPP>/Contents/Resources/Assets")
 else()
-    set(_font_license_dir "$<TARGET_FILE_DIR:SafariumCPP>/Assets/FontLicenses")
+    set(_asset_dir "$<TARGET_FILE_DIR:SafariumCPP>/Assets")
 endif()
+set(_font_license_dir "${_asset_dir}/FontLicenses")
+set(_shared_assets "${CMAKE_CURRENT_SOURCE_DIR}/../SafariShell/Resources/Assets")
+set(_welcome_assets welcome/intro.mjpg welcome/wordmark.png welcome/pearl.jpg)
+list(TRANSFORM _welcome_assets PREPEND "${_shared_assets}/")
+set_property(TARGET SafariumCPP APPEND PROPERTY LINK_DEPENDS ${_welcome_assets})
 add_custom_command(TARGET SafariumCPP POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${_asset_dir}/welcome"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different ${_welcome_assets} "${_asset_dir}/welcome"
     COMMAND ${CMAKE_COMMAND} -E make_directory "${_font_license_dir}"
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
         "${_ui_font_dir}/Inter-OFL.txt" "${_ui_font_dir}/NotoSansSymbols2-OFL.txt"
@@ -171,6 +178,9 @@ set(SAFARIUM_RUNTIME_SOURCES
     src/fullscreen_zoom.cpp
     src/page_failure.cpp
     src/customize_sheet.cpp
+    src/app_welcome.cpp
+    src/welcome.cpp
+    src/welcome_film.cpp
     src/toolbar_customization.cpp
     src/toolbar_actions.cpp
     src/application_menu.cpp
@@ -493,7 +503,7 @@ else()
             "${SAFARIUM_SHADER_FILE}"
             "$<TARGET_FILE_DIR:SafariumCPP>/"
         COMMAND ${CMAKE_COMMAND} -E copy_directory
-            "${CMAKE_CURRENT_SOURCE_DIR}/../SafariShell/Resources/Assets/Components"
+            "${_shared_assets}/Components"
             "$<TARGET_FILE_DIR:SafariumCPP>/Assets/Components"
         COMMAND ${CMAKE_COMMAND} -E copy_if_different
             "${CMAKE_CURRENT_SOURCE_DIR}/../SafariShell/Resources/AppIcon.icns"
@@ -551,7 +561,7 @@ if(BUILD_TESTING)
     add_test(NAME SafariumDescribedExtensionTests COMMAND SafariumStoreTests --described-extension)
 
     add_executable(SafariumTabTests tests/tabs.cpp src/trackpad_replay.cpp src/website_data.cpp src/distraction_dust.cpp src/video_overlay.cpp src/pip_overlay.cpp src/page_translate_core.cpp src/reader_mode.cpp src/page_pinch.cpp src/pull_refresh.cpp src/elastic_scroll.cpp src/swipe_navigation.cpp src/fullscreen_zoom.cpp src/browser_toolbar.cpp src/separate_strip.cpp src/vertical_rail.cpp src/toolbar_customization.cpp src/tab_thumbnail_cache.cpp
-        src/browser_settings.cpp "${BROWSER_CORE}/SXPrivacyEngine.mm")
+        src/browser_settings.cpp src/welcome.cpp src/welcome_film.cpp "${BROWSER_CORE}/SXPrivacyEngine.mm")
     if(APPLE)
         target_sources(SafariumTabTests PRIVATE src/page_translate_mac.mm)
     endif()
@@ -564,7 +574,7 @@ if(BUILD_TESTING)
             target_link_options(SafariumTabTests PRIVATE -static)
         endif()
     endif()
-    add_test(NAME SafariumTabTests COMMAND SafariumTabTests)
+    add_test(NAME SafariumTabTests COMMAND SafariumTabTests "${_shared_assets}")
 
     if(WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
         option(SAFARIUM_TEST_CEF "Run live CEF tests with the desktop renderer" OFF)
@@ -645,6 +655,14 @@ if(BUILD_TESTING)
             add_test(NAME SafariumToolbarScrollTests COMMAND SafariumLiveTabTests --test-type)
             set_tests_properties(SafariumToolbarScrollTests PROPERTIES TIMEOUT 35
                 ENVIRONMENT "SAFARIUM_TEST_NATIVE_GESTURES=toolbar"
+                FAIL_REGULAR_EXPRESSION "Skipping CefShutdown")
+            add_test(NAME SafariumToolbarMotionTests COMMAND SafariumLiveTabTests --test-type)
+            set_tests_properties(SafariumToolbarMotionTests PROPERTIES TIMEOUT 45
+                ENVIRONMENT "SAFARIUM_TEST_NATIVE_GESTURES=toolbar-motion"
+                FAIL_REGULAR_EXPRESSION "Skipping CefShutdown")
+            add_test(NAME SafariumKeyboardScrollTests COMMAND SafariumLiveTabTests --test-type)
+            set_tests_properties(SafariumKeyboardScrollTests PROPERTIES TIMEOUT 35
+                ENVIRONMENT "SAFARIUM_TEST_NATIVE_GESTURES=keyboard"
                 FAIL_REGULAR_EXPRESSION "Skipping CefShutdown")
             add_test(NAME SafariumNativeTabColorTests COMMAND SafariumLiveTabTests --test-type)
             set_tests_properties(SafariumNativeTabColorTests PROPERTIES TIMEOUT 35
@@ -747,6 +765,11 @@ if(BUILD_TESTING)
             set(desktop_test_command "$<TARGET_FILE:SafariumLiveTabTests>" --test-type)
         endif()
         if(desktop_test_command)
+            add_test(NAME SafariumTranslatePreferenceTests COMMAND "${Python3_EXECUTABLE}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/notify_loopback.py" ${desktop_test_command})
+            set_tests_properties(SafariumTranslatePreferenceTests PROPERTIES TIMEOUT 90 RUN_SERIAL TRUE
+                ENVIRONMENT "SAFARIUM_TEST_TRANSLATE_ONLY=1"
+                FAIL_REGULAR_EXPRESSION "Skipping CefShutdown;Safarium renderer terminated;FATAL:")
             add_test(NAME SafariumAppLinkTests COMMAND "${Python3_EXECUTABLE}"
                 "${CMAKE_CURRENT_SOURCE_DIR}/tests/notify_loopback.py" ${desktop_test_command})
             set_tests_properties(SafariumAppLinkTests PROPERTIES TIMEOUT 90 RUN_SERIAL TRUE

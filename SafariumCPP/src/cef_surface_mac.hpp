@@ -7,6 +7,13 @@
 namespace safarium {
 
 #if defined(__APPLE__)
+// The viewport that requested the JPEG can be several scroll events behind
+// the one being displayed when decoding completes. Zero scale means unknown.
+struct CefCaptureViewport {
+    float x = 0, y = 0, scale = 0;
+};
+CefCaptureViewport macCaptureViewport(const lg::NativeImageSurface& surface);
+
 struct CefSurfaceStats {
     int width = 0;
     int height = 0;
@@ -32,7 +39,7 @@ public:
                                                               bool computeStats = true);
     std::shared_ptr<lg::NativeImageSurface> decodeEncodedImageToSurface(
         const uint8_t* bytes, size_t length, bool sampleBand, CefSurfaceStats& outStats,
-        std::shared_ptr<const std::vector<uint8_t>> navigationData = {});
+        std::shared_ptr<const std::vector<uint8_t>> navigationData = {}, CefCaptureViewport viewport = {});
     void clear();
     void trimIdle();
 
@@ -156,7 +163,7 @@ bool macToggleTextMenuPref(int kind);
 
 #ifdef SAFARIUM_HEADLESS_TESTS
 bool macUnderlayMatchesPageForTesting(uintptr_t windowNumber);
-uintptr_t visibleMacPreviewForTesting(uintptr_t windowNumber, lg::Rect& box);
+uintptr_t visibleMacPreviewForTesting(uintptr_t windowNumber, lg::Rect& box, bool* dark = nullptr);
 int runMacWindowTest(const std::function<int()>& test);
 #endif
 struct MacTestWindowMetrics {

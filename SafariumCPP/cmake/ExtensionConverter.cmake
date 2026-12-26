@@ -1,6 +1,5 @@
 find_program(SAFARIUM_SWIFTC swiftc REQUIRED)
 set(SX_CONVERTER "${CMAKE_CURRENT_SOURCE_DIR}/../SafariShell/Sources/Safarium/ExtensionCompatibilityConverter.swift")
-set(SX_PERMISSIONS "${CMAKE_CURRENT_SOURCE_DIR}/../SafariShell/Sources/Safarium/FirstLaunchPermissions.swift")
 set(SX_PANEL "${CMAKE_CURRENT_SOURCE_DIR}/../SafariShell/Sources/Safarium/UI/ExtensionPopoverController.swift")
 set(SX_PANEL_BRIDGE "${CMAKE_CURRENT_SOURCE_DIR}/src/extension_panel_mac.swift")
 set(SX_POPUP "${CMAKE_CURRENT_SOURCE_DIR}/../SafariShell/Sources/Safarium/UI/ExtensionPopupSizes.swift")
@@ -17,8 +16,8 @@ set(SX_SWIFT_TARGET "${SX_SWIFT_ARCH}-apple-macosx26.0")
 add_custom_command(OUTPUT "${SX_CONVERTER_LIB}"
     COMMAND "${SAFARIUM_SWIFTC}" -parse-as-library -O -emit-library -static
         -target "${SX_SWIFT_TARGET}" -module-name SafariumConverter
-        "${SX_CONVERTER}" "${SX_PERMISSIONS}" "${SX_LITERAL}" "${SX_POPUP}" "${SX_PANEL}" "${SX_PANEL_BRIDGE}" "${SX_CONVERTER_BRIDGE}" "${SX_WEB_SCROLLER}" "${SX_WEB_SCROLLER_BRIDGE}" -o "${SX_CONVERTER_LIB}"
-    DEPENDS "${SX_CONVERTER}" "${SX_PERMISSIONS}" "${SX_LITERAL}" "${SX_POPUP}" "${SX_PANEL}" "${SX_PANEL_BRIDGE}" "${SX_CONVERTER_BRIDGE}" "${SX_WEB_SCROLLER}" "${SX_WEB_SCROLLER_BRIDGE}" VERBATIM)
+        "${SX_CONVERTER}" "${SX_LITERAL}" "${SX_POPUP}" "${SX_PANEL}" "${SX_PANEL_BRIDGE}" "${SX_CONVERTER_BRIDGE}" "${SX_WEB_SCROLLER}" "${SX_WEB_SCROLLER_BRIDGE}" -o "${SX_CONVERTER_LIB}"
+    DEPENDS "${SX_CONVERTER}" "${SX_LITERAL}" "${SX_POPUP}" "${SX_PANEL}" "${SX_PANEL_BRIDGE}" "${SX_CONVERTER_BRIDGE}" "${SX_WEB_SCROLLER}" "${SX_WEB_SCROLLER_BRIDGE}" VERBATIM)
 add_custom_target(SafariumConverter DEPENDS "${SX_CONVERTER_LIB}")
 function(link_safarium_converter target)
     add_dependencies(${target} SafariumConverter)

@@ -68,11 +68,9 @@ Windows, Linux and offscreen sessions use `SafariumCPP/src/site_permission.hpp` 
 
 The local macOS executable has SHA-256 `a3395f9d5de121232dcb76e951f6cc3bd70206d05197eb8bc1dd5b353ecb07aa`. Its deep signature passed verification. No installed copy or running session was replaced.
 
-## First-launch macOS authorization
+## macOS permissions and Dock updates
 
-Both the Swift app delegate and the Metal browser entry point start FirstLaunchPermissions.swift. Each bundle tracks completed steps in its own defaults. Existing installations start the sequence once after this update. The sequence waits for an active main window and resumes after an interrupted launch. A denial counts as a completed request. Location and Bluetooth wait up to 30 seconds for a transition. Notifications can fail if the system service is unavailable. Review unresolved access in System Settings. Accessibility and Full Disk Access offer links to Settings, where the user must enable the app manually. The links do not confirm a grant. Website permissions remain separate.
-
-The local Metal executable SHA-256 is b357cc0c0e69a41a68a1f364d242081d1eb726a687fc02fd809895a7129e88fa. Deep signature validation passed. The startup entry point and usage descriptions were present in the bundle. The 140 selected Swift tests passed, including simulated interruption, continuation and repeat launch using isolated defaults. No live system authorization was requested, no user privacy preferences were reset and no installed or running browser was replaced.
+Neither browser shell requests device access at launch. Website prompts and feature-specific requests remain in their respective handlers. Users can manage optional Accessibility and Full Disk Access grants in System Settings. Branding updates refresh the application’s own Dock tile and leave the Dock process and its icon cache alone.
 
 ## Signed desktop build and inline menu regression
 

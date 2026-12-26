@@ -98,6 +98,7 @@ void SafariumApp::openExternalURLs(const std::vector<std::string>& urls) {
         if (!openApplicationWindow(child)) return;
         target = child.get();
     }
+    if (target->welcome_) target->finishWelcome(false, true);
     if (target->tabOverviewOpen_ || target->overviewAnimating_) target->setTabOverviewOpen(false, true);
     for (const auto& url : urls) {
         if (target->bar_.tabs.empty() || target->activeTabIsStartPage()) {
@@ -190,6 +191,7 @@ AppLifecycleConfig SafariumApp::configureNativeApplication() {
         }
         if (visible) return;
         auto child = std::make_shared<SafariumApp>(false, profile);
+        child->beginWelcome(false);
         child->openInitialTabs(false);
         child->primaryWindow_ = true;
         openApplicationWindow(child);
@@ -308,7 +310,13 @@ void SafariumApp::installApplicationMenu() {
     auto active = [weak]() -> SafariumApp* {
         auto profile = weak.lock();
         auto* browser = profile ? profile->activeBrowserWindow : nullptr;
-        return browser && !browser->privateLocked_ ? browser : nullptr;
+        return browser && !browser->privateLocked_ && !browser->welcome_ ? browser : nullptr;
+    };
+    // Settings and New Window also work without an active browser. Keep
+    // their fallback windows from opening behind the first-run sheet.
+    auto inSetup = [weak] {
+        auto profile = weak.lock();
+        return profile && profile->activeBrowserWindow && profile->activeBrowserWindow->welcome_;
     };
     using Action = std::function<void(SafariumApp&)>;
     auto item = [active](std::string title, Action action, MenuBarShortcut shortcut = {}, std::string symbol = {}) {
@@ -337,12 +345,14 @@ void SafariumApp::installApplicationMenu() {
         return MenuBarShortcut::primaryKey(std::move(value), shift, alt, ctrl);
     };
     auto separator = AppMenuItem::makeSeparator();
-    auto settings = [weak, active](std::string title, int pane, MenuBarShortcut shortcut = {}, std::string symbol = {}) {
+    auto settings = [weak, active, inSetup](std::string title, int pane, MenuBarShortcut shortcut = {}, std::string symbol = {}) {
         AppMenuItem menuItem;
         menuItem.title = std::move(title);
         menuItem.shortcut = std::move(shortcut);
         menuItem.symbol = std::move(symbol);
-        menuItem.onAction = [weak, active, pane] {
+        menuItem.onValidate = [inSetup](AppMenuItemState& state) { state.enabled = !inSetup(); };
+        menuItem.onAction = [weak, active, inSetup, pane] {
+            if (inSetup()) return;
             if (auto profile = weak.lock()) {
                 if (auto* browser = active()) {
                     browser->setSettingsTab(pane);
@@ -361,11 +371,13 @@ void SafariumApp::installApplicationMenu() {
         };
         return menuItem;
     };
-    auto windowItem = [weak, key, active](bool privateMode) {
+    auto windowItem = [weak, key, active, inSetup](bool privateMode) {
         AppMenuItem result;
         result.title = privateMode ? "New Private Window" : "New Window";
         result.shortcut = key("n", privateMode);
-        result.onAction = [weak, active, privateMode] {
+        result.onValidate = [inSetup](AppMenuItemState& state) { state.enabled = !inSetup(); };
+        result.onAction = [weak, active, inSetup, privateMode] {
+            if (inSetup()) return;
             if (auto profile = weak.lock()) {
                 std::string sourcePage;
                 auto* source = active();
@@ -434,8 +446,9 @@ void SafariumApp::installApplicationMenu() {
     }});
     AppMenuItem browserImport;
     browserImport.title = "Import from Browser";
-    browserImport.onWillOpen = [item](auto& children) {
+    browserImport.onWillOpen = [item, inSetup](auto& children) {
         children.clear();
+        if (inSetup()) return;
         std::set<std::string> browsers;
         for (const auto& profile : discoverImportProfiles()) {
             if (!browsers.insert(profile.browser).second) continue;
@@ -462,7 +475,7 @@ void SafariumApp::installApplicationMenu() {
     closeTab.onAction = [activeKey] {
         if (auto* app = activeKey()) {
             if (app->closeFocusedDevTools()) return;
-            if (app->auxiliaryWindow_ != AuxiliaryWindow::None) app->closeWindow();
+            if (app->welcome_ || app->auxiliaryWindow_ != AuxiliaryWindow::None) app->closeWindow();
             else app->closeTab(app->bar_.selected);
         }
     };
@@ -481,8 +494,9 @@ void SafariumApp::installApplicationMenu() {
     };
     AppMenuItem profilesSubmenu;
     profilesSubmenu.title = "New Window With Profile";
-    profilesSubmenu.onWillOpen = [weak, settings](std::vector<AppMenuItem>& items) {
+    profilesSubmenu.onWillOpen = [weak, settings, inSetup](std::vector<AppMenuItem>& items) {
         items.clear();
+        if (inSetup()) return;
         auto profile = weak.lock();
         if (profile && profile->profiles.isEnabled()) {
             for (const auto& p : profile->profiles.profiles()) {

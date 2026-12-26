@@ -4155,6 +4155,14 @@ std::string BrowserToolbar::previewHost(const BrowserTab& tab) const {
     return host;
 }
 
+static Vec4 previewTitleInk(const ElementContext& c) {
+    return c.darkMode ? Vec4::rgba(1, 1, 1, .95f) : Vec4::rgba(.10f, .10f, .10f, 1.f);
+}
+
+static Vec4 previewHostInk(const ElementContext& c, Vec4 light) {
+    return c.darkMode ? Vec4::rgba(1, 1, 1, .78f) : light;
+}
+
 void BrowserToolbar::drawPreviewGlass(const ElementContext& c, DrawList& out, Rect box) const {
     out.beginOverlayGroup(DrawList::OverlayLayer::Panel);
     const Rect page = out.underlayPunchoutRect;
@@ -4208,17 +4216,15 @@ void BrowserToolbar::drawTabPreview(const ElementContext &c, DrawList &out, Rend
                    std::max(anchor.bottom() + 6.f, out.underlayPunchoutRect.y),
                    width, 40.f + 16.f * lines.size()};
     if (box.bottom() > height_) return;
-    auto preview = c;
-    preview.darkMode = false;
-    drawPreviewGlass(preview, out, box);
+    drawPreviewGlass(c, out, box);
     const Vec4 clip{box.x + 12.f, box.y, textWidth, box.h};
     float y = box.y + 20.f;
     for (const auto& line : lines) {
-        putTextCmd(preview, out, line, clip.x, y, size, regular, Vec4::rgba(.1f,.1f,.1f,1.f), 0, 2, clip);
+        putTextCmd(c, out, line, clip.x, y, size, regular, previewTitleInk(c), 0, 2, clip);
         y += 16.f;
     }
-    putTextCmd(preview, out, renderer.fitText(host, textWidth, 12.f, regular), clip.x, y + 1.f, 12.f,
-               regular, Vec4::rgba(0,0,0,.52f), 0, 2, clip);
+    putTextCmd(c, out, renderer.fitText(host, textWidth, 12.f, regular), clip.x, y + 1.f, 12.f,
+               regular, previewHostInk(c, Vec4::rgba(0,0,0,.52f)), 0, 2, clip);
 }
 
 void BrowserToolbar::drawPreviewCard(const ElementContext& c, DrawList& out, Renderer& renderer,
@@ -4236,8 +4242,8 @@ void BrowserToolbar::drawPreviewCard(const ElementContext& c, DrawList& out, Ren
     const bool start = tab.address.empty() || tab.address == "safarium://start";
     const auto host = previewHost(tab);
     std::string title = start ? "Start Page" : tab.title.empty() ? host : tab.title;
-    const Vec4 titleInk = preview.darkMode ? Vec4::rgba(1, 1, 1, .95f) : Vec4::rgba(.10f, .10f, .10f, 1.f);
-    const Vec4 domainInk = preview.darkMode ? Vec4::rgba(1, 1, 1, .78f) : Vec4::rgba(.25f, .25f, .27f, 1.f);
+    const Vec4 titleInk = previewTitleInk(preview);
+    const Vec4 domainInk = previewHostInk(preview, Vec4::rgba(.25f, .25f, .27f, 1.f));
     putTextCmd(preview, out, renderer.fitText(title, clip.z, 13.5f, FontWeight::Medium), clip.x, footer.y + 20, 13.5f,
                FontWeight::Medium, titleInk, 0, 2, clip);
     putTextCmd(preview, out, renderer.fitText(host, clip.z, 12.f, regular), clip.x, footer.y + 39, 12,

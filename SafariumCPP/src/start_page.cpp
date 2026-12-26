@@ -1,4 +1,5 @@
 #include "safarium_app.hpp"
+#include "welcome.hpp"
 #include <algorithm>
 #include <cmath>
 
@@ -69,6 +70,7 @@ SafariumApp::StartLayout SafariumApp::startLayout(float offsetY) const {
 }
 
 Image SafariumApp::startWallpaper() const {
+    if (welcome_ && !welcome_->closing()) return welcome_->preview();
     if (!showBackgroundImg_) return {};
     auto find = [&](const std::string& key) -> Image {
         auto it = images_.find(key);

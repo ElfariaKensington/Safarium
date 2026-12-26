@@ -38,7 +38,6 @@ std::vector<PreferredLanguage> macSystemPreferredLanguages() {
             if (name.empty()) name = translateLanguageDisplayName(code);
             if (name.empty()) name = code;
             result.push_back({code, std::move(name)});
-            if (result.size() >= 6) break;
         }
         return result;
     }

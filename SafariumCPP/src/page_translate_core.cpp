@@ -135,6 +135,12 @@ bool sameTranslateLanguage(const std::string& a, const std::string& b) {
     return !na.empty() && na == nb;
 }
 
+bool isPreferredPageLanguage(const std::string& tag, const std::vector<PreferredLanguage>& languages) {
+    return std::any_of(languages.begin(), languages.end(), [&](const auto& lang) {
+        return sameTranslateLanguage(tag, lang.code);
+    });
+}
+
 std::string translateLanguageDisplayName(const std::string& code) {
     const std::string norm = normalizeTranslateLanguageCode(code);
     if (norm.empty()) return {};
@@ -172,7 +178,6 @@ std::vector<PreferredLanguage> systemPreferredLanguages() {
                 const std::string code = normalizeTranslateLanguageCode(utf8);
                 if (!code.empty() && seen.insert(code).second) {
                     list.push_back({code, translateLanguageDisplayName(code)});
-                    if (list.size() >= 6) break;
                 }
                 while (*p) ++p;
                 ++p;

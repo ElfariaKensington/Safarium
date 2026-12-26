@@ -335,21 +335,10 @@ enum AppIconManager {
             let dockLabelChanged = updateDockPersistentLabel(bundleID: bundleID, desiredLabel: desiredName)
 
             if bundleChanged || dockLabelChanged {
-                if bundleChanged {
-                    // Clear Dock's per-user icon cache so Dock immediately reads the new CFBundleIconFile
-                    // instead of serving the previously cached icon when Safarium is quit or after a reboot.
-                    var buf = [CChar](repeating: 0, count: Int(PATH_MAX))
-                    if confstr(_CS_DARWIN_USER_CACHE_DIR, &buf, buf.count) > 0 {
-                        let cacheDir = String(cString: buf)
-                        let dockCacheURL = URL(fileURLWithPath: cacheDir, isDirectory: true)
-                            .appendingPathComponent("com.apple.dock.iconcache")
-                        try? fm.removeItem(at: dockCacheURL)
-                    }
-                }
                 DispatchQueue.main.async {
                     NSWorkspace.shared.noteFileSystemChanged(bundleURL.path)
+                    NSApp.dockTile.display()
                 }
-                _ = runProcess("/usr/bin/killall", ["Dock"])
             }
         }
     }
@@ -787,7 +776,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        FirstLaunchPermissions.start()
         // Prevent macOS Sudden Termination from SIGKILLing us without saving state or closing Chromium cleanly.
         ProcessInfo.processInfo.disableSuddenTermination()
         // Catch external termination signals (SIGTERM, SIGINT, SIGHUP, SIGQUIT) so state is saved & quit is graceful.

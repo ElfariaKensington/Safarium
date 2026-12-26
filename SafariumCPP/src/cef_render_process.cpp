@@ -228,6 +228,17 @@ public:
                  CefRefPtr<CefV8Value>&,
                  CefString&) override {
         if (!frame_ || !frame_->IsValid()) return false;
+        if (name == "spaceScroll" && arguments.size() == 5) {
+            auto msg = CefProcessMessage::Create("sx.space_scroll");
+            auto args = msg->GetArgumentList();
+            args->SetInt(0, arguments[0]->GetIntValue());
+            args->SetBool(1, arguments[1]->GetBoolValue());
+            args->SetDouble(2, arguments[2]->GetDoubleValue());
+            args->SetDouble(3, arguments[3]->GetDoubleValue());
+            args->SetBool(4, arguments[4]->GetBoolValue());
+            frame_->SendProcessMessage(PID_BROWSER, msg);
+            return true;
+        }
         if (name == "reportMetrics" && arguments.size() >= 11) {
             auto msg = CefProcessMessage::Create("sx.telemetry");
             auto args = msg->GetArgumentList();
@@ -754,7 +765,7 @@ public:
             }
 #endif
             // Keep individual raw literals below the MSVC C2026 size limit.
-            constexpr auto scrollTelemetry = R"JS((function(report) {
+            constexpr auto scrollTelemetry = R"JS((function(report, spaceScroll) {
               let target = null, pending = false, previous = '', inner = [], activeOverlayEl = null;
               const documentRoot = () => document.scrollingElement || document.documentElement;
               const modalHintRe = /(lightbox|modal|viewer|gallery|fancybox|pswp|dialog|backdrop|scrim|overlay)/i;
@@ -1006,42 +1017,56 @@ public:
                 }
                 return true;
               }
-              function findFixedRectFromNode(el, vw, vh, maxTop) {
+              function fixedMaskInfo(el, cache) {
+                let info = cache.get(el);
+                if (!info) {
+                  const cs = getComputedStyle(el);
+                  const hidden = cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity || '1') <= 0.05;
+                  const pos = hidden ? null : cs.position;
+                  info = {cs, hidden, parent: composedParent(el),
+                          pinned: pos === 'fixed' || pos === 'sticky', paints: !hidden && elementPaints(el, cs)};
+                  cache.set(el, info);
+                }
+                return info;
+              }
+              function findFixedRectFromNode(el, vw, vh, cache, maxTop) {
                 let cur = el, hops = 0, paintEl = null;
                 while (cur && cur !== document.body && cur !== document.documentElement && hops++ < 28) {
-                  const cs = getComputedStyle(cur);
-                  if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity || '1') <= 0.05) return null;
-                  if (elementPaints(cur, cs)) paintEl = cur;
-                  if (isFixedOrPinnedHeader(cur, cs, vw, vh, maxTop)) {
-                    const target = elementPaints(cur, cs) ? cur : paintEl;
-                    return target ? target.getBoundingClientRect() : null;
+                  const info = fixedMaskInfo(cur, cache);
+                  if (info.hidden) return null;
+                  if (info.paints) paintEl = cur;
+                  if (info.pinned && isFixedOrPinnedHeader(cur, info.cs, vw, vh, maxTop)) {
+                    return paintEl ? paintEl.getBoundingClientRect() : null;
                   }
-                  cur = composedParent(cur);
+                  cur = info.parent;
                 }
                 return null;
               }
-              function hitTestFixedRect(root, x, y, vw, vh, seen, maxTop = 46) {
+              function hitTestFixedRect(root, x, y, vw, vh, seen, cache, maxTop = 46) {
                 if (!root || typeof root.elementsFromPoint !== 'function') return {state: 0};
                 let list;
                 try { list = root.elementsFromPoint(x, y); } catch (_) { return {state: 0}; }
                 for (const el of list) {
                   if (!el || seen.has(el) || el === document.documentElement || el === document.body) continue;
                   seen.add(el);
-                  const cs = getComputedStyle(el);
-                  if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity || '1') <= 0.05) continue;
+                  const info = fixedMaskInfo(el, cache);
+                  if (info.hidden) continue;
                   if (el.shadowRoot) {
-                    const sub = hitTestFixedRect(el.shadowRoot, x, y, vw, vh, seen, maxTop);
+                    const sub = hitTestFixedRect(el.shadowRoot, x, y, vw, vh, seen, cache, maxTop);
                     if (sub.state !== 0) return sub;
                   }
-                  const fixedRect = findFixedRectFromNode(el, vw, vh, maxTop);
+                  const fixedRect = findFixedRectFromNode(el, vw, vh, cache, maxTop);
                   if (fixedRect) return {state: 1, rect: fixedRect};
-                  if (elementPaints(el, cs)) return {state: -1};
+                  if (info.paints) return {state: -1};
                 }
                 return {state: 0};
               }
               function detectFixedTopMask() {
                 const vw = Math.max(1, innerWidth), vh = Math.max(1, innerHeight);
                 let lo = 0, hi = 0, fixedH = 0;
+                // Hit tests revisit the same ancestors. Share style and paint checks
+                // only for this synchronous scan so the next one sees any DOM changes.
+                const cache = new Map();
                 const xs = [0.5, 0.05, 0.95, 0.16, 0.84, 0.28, 0.72, 0.39, 0.61, 0.10, 0.90, 0.22, 0.78, 0.34, 0.66];
                 const ys = [6, 26];
                 for (const y of ys) {
@@ -1050,7 +1075,7 @@ public:
                     const col = Math.min(63, Math.floor(xf * 64));
                     const already = col < 32 ? ((lo & (1 << col)) !== 0) : ((hi & (1 << (col - 32))) !== 0);
                     if (already) continue;
-                    const res = hitTestFixedRect(document, xf * vw, y, vw, vh, new Set());
+                    const res = hitTestFixedRect(document, xf * vw, y, vw, vh, new Set(), cache);
                     if (res.state === 1 && res.rect) {
                       const c0 = Math.max(0, Math.min(63, Math.floor((res.rect.left / vw) * 64)));
                       const c1 = Math.max(0, Math.min(63, Math.floor(((res.rect.right - 0.5) / vw) * 64)));
@@ -1065,7 +1090,7 @@ public:
                         // Full horizontal coverage can be just the first navigation row.
                         // Follow adjoining wide pinned rows, never the scrolling card below.
                         for (let n = 0; n < 2 && fixedH > 0 && fixedH + 4 < Math.min(vh, 180); ++n) {
-                          const next = hitTestFixedRect(document, vw / 2, fixedH + 4, vw, vh, new Set(), fixedH + 1);
+                          const next = hitTestFixedRect(document, vw / 2, fixedH + 4, vw, vh, new Set(), cache, fixedH + 1);
                           const r = next.rect;
                           if (!r || r.width < vw * 0.5 || r.top > fixedH + 1 || r.bottom <= fixedH || r.bottom > 180) break;
                           fixedH = r.bottom;
@@ -1121,7 +1146,7 @@ public:
                     lastFixedMaskAt = nowMask;
                   }
                 } else {
-                  fixedHeaderH = 0;
+                  fixedHeaderH = !overlay && vv ? Math.max(0, cachedFixedHeaderH - vv.offsetTop) : 0;
                 }
                 const metrics = [y, Math.max(root.scrollHeight, innerHeight), scale, false, innerHeight, up, down, left, right, false, x, false, overlay, fixedLo, fixedHi, fixedHeaderH];
                 const key = metrics.join(',');
@@ -1153,6 +1178,26 @@ public:
               addEventListener('click', scheduleInteractive, {passive:true,capture:true});
               addEventListener('pointerup', scheduleInteractive, {passive:true,capture:true});
               addEventListener('keydown', scheduleInteractive, {passive:true,capture:true});
+)JS" R"JS(
+              // Let site shortcuts and focused controls consume the key first.
+              // Deliver page scrolling through the same glide as the Mac helper.
+              function ownsKey(el) {
+                if (!el || el === document.body || el === document.documentElement) return false;
+                if (el.isContentEditable || /^(INPUT|TEXTAREA|SELECT|OPTION|BUTTON|SUMMARY|VIDEO|AUDIO)$/.test(el.tagName)) return true;
+                return /^(textbox|searchbox|combobox|listbox|option|button|checkbox|radio|switch|menuitem|menuitemcheckbox|menuitemradio|slider|spinbutton|tab|treeitem)$/.test(el.getAttribute?.('role') || '');
+              }
+              if (typeof spaceScroll === 'function') addEventListener('keydown', e => {
+                if (!e.isTrusted || e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey) return;
+                const space = e.code === 'Space' || e.key === ' ';
+                const up = e.key === 'ArrowUp' || e.code === 'ArrowUp';
+                if (!space && (e.shiftKey || (!up && e.key !== 'ArrowDown' && e.code !== 'ArrowDown'))) return;
+                if (document.designMode === 'on' || ownsKey(document.activeElement) || ownsKey(e.composedPath?.()[0] || e.target)) return;
+                probe(innerWidth / 2, innerHeight / 2);
+                // Keep Chromium's native handling for nested scroll targets.
+                if (inner.some(({el,scrollY}) => scrollY && el.scrollHeight > el.clientHeight + 1)) return;
+                e.preventDefault();
+                spaceScroll(up || e.shiftKey ? 1 : -1, !!e.repeat, .5, .5, !space);
+              });
               addEventListener('popstate', scheduleInteractive, {passive:true});
               addEventListener('hashchange', scheduleInteractive, {passive:true});
               addEventListener('transitionend', () => scheduleOverlay(false), {passive:true,capture:true});
@@ -1204,7 +1249,11 @@ public:
             CefRefPtr<CefV8Value> installer;
             CefRefPtr<CefV8Exception> ex;
             if (context->Eval(scrollTelemetry, CefString(), 0, installer, ex) && installer && installer->IsFunction()) {
-                auto hooks = installer->ExecuteFunction(nullptr, {CefV8Value::CreateFunction("reportMetrics", new SafariumRenderV8Handler(frame))});
+                CefRefPtr<SafariumRenderV8Handler> handler = new SafariumRenderV8Handler(frame);
+                CefV8ValueList args{CefV8Value::CreateFunction("reportMetrics", handler)};
+                if (!extensionPopupBrowsers_.contains(browser->GetIdentifier()))
+                    args.push_back(CefV8Value::CreateFunction("spaceScroll", handler));
+                auto hooks = installer->ExecuteFunction(nullptr, args);
                 if (hooks && hooks->IsArray() && hooks->GetArrayLength() == 2) {
                     scrollHooks_[frame->GetIdentifier().ToString()] = {context, hooks->GetValue(0), hooks->GetValue(1)};
                 }

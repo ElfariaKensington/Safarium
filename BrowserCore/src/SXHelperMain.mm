@@ -6710,21 +6710,32 @@ class SXHelperApp : public CefApp,
           }
           return true;
         }
-        function sxFindFixedRectFromNode(el, vw, vh, maxTop) {
+        function sxFixedMaskInfo(el, cache) {
+          let info = cache.get(el);
+          if (!info) {
+            const cs = window.getComputedStyle ? window.getComputedStyle(el) : null;
+            const hidden = !cs || cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity || '1') <= 0.05;
+            const pos = hidden ? null : cs.position;
+            info = {cs, hidden, parent: sxComposedParent(el),
+                    pinned: pos === 'fixed' || pos === 'sticky', paints: !hidden && sxElementPaints(el, cs)};
+            cache.set(el, info);
+          }
+          return info;
+        }
+        function sxFindFixedRectFromNode(el, vw, vh, cache, maxTop) {
           let cur = el, hops = 0, paintEl = null;
           while (cur && cur !== document.body && cur !== document.documentElement && hops++ < 28) {
-            const cs = window.getComputedStyle ? window.getComputedStyle(cur) : null;
-            if (!cs || cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity || '1') <= 0.05) return null;
-            if (sxElementPaints(cur, cs)) paintEl = cur;
-            if (sxIsFixedOrPinnedHeader(cur, cs, vw, vh, maxTop)) {
-              const target = sxElementPaints(cur, cs) ? cur : paintEl;
-              return target ? target.getBoundingClientRect() : null;
+            const info = sxFixedMaskInfo(cur, cache);
+            if (info.hidden) return null;
+            if (info.paints) paintEl = cur;
+            if (info.pinned && sxIsFixedOrPinnedHeader(cur, info.cs, vw, vh, maxTop)) {
+              return paintEl ? paintEl.getBoundingClientRect() : null;
             }
-            cur = sxComposedParent(cur);
+            cur = info.parent;
           }
           return null;
         }
-        function sxHitTestFixedRect(root, x, y, vw, vh, seen, maxTop = 46) {
+        function sxHitTestFixedRect(root, x, y, vw, vh, seen, cache, maxTop = 46) {
           if (!root || typeof root.elementsFromPoint !== 'function') return {state: 0};
           let list;
           try { list = root.elementsFromPoint(x, y); } catch (_) { return {state: 0}; }
@@ -6732,15 +6743,15 @@ class SXHelperApp : public CefApp,
             const el = list[i];
             if (!el || seen.has(el) || el === document.documentElement || el === document.body) continue;
             seen.add(el);
-            const cs = window.getComputedStyle ? window.getComputedStyle(el) : null;
-            if (!cs || cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity || '1') <= 0.05) continue;
+            const info = sxFixedMaskInfo(el, cache);
+            if (info.hidden) continue;
             if (el.shadowRoot) {
-              const sub = sxHitTestFixedRect(el.shadowRoot, x, y, vw, vh, seen, maxTop);
+              const sub = sxHitTestFixedRect(el.shadowRoot, x, y, vw, vh, seen, cache, maxTop);
               if (sub.state !== 0) return sub;
             }
-            const fixedRect = sxFindFixedRectFromNode(el, vw, vh, maxTop);
+            const fixedRect = sxFindFixedRectFromNode(el, vw, vh, cache, maxTop);
             if (fixedRect) return {state: 1, rect: fixedRect};
-            if (sxElementPaints(el, cs)) return {state: -1};
+            if (info.paints) return {state: -1};
           }
           return {state: 0};
         }
@@ -6766,6 +6777,9 @@ class SXHelperApp : public CefApp,
               }
             }
           }
+          // Hit tests revisit the same ancestors. Share style and paint checks
+          // only for this synchronous scan so the next one sees any DOM changes.
+          const cache = new Map();
           const xs = [0.5, 0.05, 0.95, 0.16, 0.84, 0.28, 0.72, 0.39, 0.61, 0.10, 0.90, 0.22, 0.78, 0.34, 0.66];
           const ys = [6, 26];
           for (let yi = 0; yi < ys.length; yi++) {
@@ -6776,7 +6790,7 @@ class SXHelperApp : public CefApp,
               const col = Math.min(63, Math.floor(xf * 64));
               const already = col < 32 ? ((lo & (1 << col)) !== 0) : ((hi & (1 << (col - 32))) !== 0);
               if (already) continue;
-              const res = sxHitTestFixedRect(document, xf * vw, y, vw, vh, new Set());
+              const res = sxHitTestFixedRect(document, xf * vw, y, vw, vh, new Set(), cache);
               if (res.state === 1 && res.rect) {
                 const c0 = Math.max(0, Math.min(63, Math.floor((res.rect.left / vw) * 64)));
                 const c1 = Math.max(0, Math.min(63, Math.floor(((res.rect.right - 0.5) / vw) * 64)));
@@ -6791,7 +6805,7 @@ class SXHelperApp : public CefApp,
                   // Full horizontal coverage can be just the first navigation row.
                   // Follow adjoining wide pinned rows, never the scrolling card below.
                   for (let n = 0; n < 2 && fixedH > 0 && fixedH + 4 < Math.min(vh, 180); ++n) {
-                    const next = sxHitTestFixedRect(document, vw / 2, fixedH + 4, vw, vh, new Set(), fixedH + 1);
+                    const next = sxHitTestFixedRect(document, vw / 2, fixedH + 4, vw, vh, new Set(), cache, fixedH + 1);
                     const r = next.rect;
                     if (!r || r.width < vw * 0.5 || r.top > fixedH + 1 || r.bottom <= fixedH || r.bottom > 180) break;
                     fixedH = r.bottom;
@@ -6891,7 +6905,9 @@ class SXHelperApp : public CefApp,
               lastFixedMaskAt = nowMask;
             }
           } else {
-            fixedHeaderH = 0;
+            // Zoom pans inside the layout viewport. Only the visible part
+            // of a pinned header still covers the document's leading rows.
+            fixedHeaderH = !isPinching && !viewportOverlay ? Math.max(0, cachedFixedHeaderH - vvPan) : 0;
           }
           if (!force &&
               Math.abs(x - lastX) < 0.25 && Math.abs(y - lastY) < 0.25 &&
