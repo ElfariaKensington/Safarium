@@ -2,6 +2,7 @@
 #include "store_json.hpp"
 #include "distraction_scripts.hpp"
 #include "reader_mode.hpp"
+#include "reader_session.hpp"
 #include "safarium_app.hpp"
 #include "welcome.hpp"
 #include "scroll_units.hpp"
@@ -1117,6 +1118,8 @@ void SafariumApp::closeWebTabs(bool stopNotifications) {
             updateAndPersistThumbnail(i, true);
         }
         if (webTabs_[i].tab) {
+            cancelDownloadPrompts(webTabs_[i].slotId);
+            webTabs_[i].reader.reset();
             webTabs_[i].tab->close();
             webTabs_[i].tab.reset();
         }
@@ -5052,50 +5055,63 @@ void SafariumApp::showNextPermission() {
 }
 
 void SafariumApp::requestDownloadPermission(uint64_t slot, const std::string& host, std::function<void(bool)> respond) {
+    if (findTabIndexBySlotId(slot) < 0) {
+        if (respond) respond(false);
+        return;
+    }
     const std::string norm = BrowserSettingsStore::normalizeHost(host);
     if (!norm.empty() && sessionAllowedDownloadHosts_.count(norm)) {
         if (respond) respond(true);
         return;
     }
-    DownloadPermissionPrompt req{slot, norm.empty() ? host : norm, std::move(respond)};
-    if (!activeDownloadPrompt_) {
-        activeDownloadPrompt_ = std::move(req);
-        downloadPromptHover_ = downloadPromptPress_ = 0;
-    } else {
-        pendingDownloadPrompts_.push_back(std::move(req));
-    }
+    pendingDownloadPrompts_.push_back({slot, norm.empty() ? host : norm, std::move(respond)});
     wakeDisplay();
 }
 
-void SafariumApp::resolveDownloadPermission(bool allow) {
-    auto prompt = std::exchange(activeDownloadPrompt_, std::nullopt);
-    downloadPromptHover_ = downloadPromptPress_ = 0;
-    if (prompt) {
-        if (allow && !prompt->host.empty()) {
-            sessionAllowedDownloadHosts_.insert(prompt->host);
-            if (!privateMode_) {
-                SiteSettings ss = settingsStore_.siteSettingsForHost(prompt->host);
-                ss.downloads = "Allow";
-                settingsStore_.setSiteSettingsForHost(prompt->host, ss);
-            }
-        }
-        if (prompt->respond) prompt->respond(allow);
+void SafariumApp::cancelDownloadPrompts(uint64_t slot) {
+    if (pendingDownloadPrompts_.empty()) return;
+    std::vector<DownloadPermissionPrompt> canceled;
+    for (auto& item : std::exchange(pendingDownloadPrompts_, {})) {
+        if (item.slot != slot) pendingDownloadPrompts_.push_back(std::move(item));
+        else canceled.push_back(std::move(item));
     }
-    if (!pendingDownloadPrompts_.empty()) {
-        auto next = std::move(pendingDownloadPrompts_.front());
-        pendingDownloadPrompts_.erase(pendingDownloadPrompts_.begin());
-        if (!next.host.empty() && sessionAllowedDownloadHosts_.count(next.host)) {
-            if (next.respond) next.respond(true);
-            resolveDownloadPermission(false); // drain any subsequent already-allowed prompts
-            return;
+    if (downloadPromptPressSlot_ == slot) downloadPromptPress_ = 0;
+    for (auto& item : canceled) if (item.respond) item.respond(false);
+}
+
+void SafariumApp::resolveDownloadPermission(bool allow) {
+    const auto current = downloadPrompt();
+    if (current == pendingDownloadPrompts_.end()) return;
+    auto prompt = std::move(*current);
+    pendingDownloadPrompts_.erase(current);
+    downloadPromptPress_ = 0;
+    if (allow && !prompt.host.empty()) {
+        sessionAllowedDownloadHosts_.insert(prompt.host);
+        if (!privateMode_) {
+            SiteSettings ss = settingsStore_.siteSettingsForHost(prompt.host);
+            ss.downloads = "Allow";
+            settingsStore_.setSiteSettingsForHost(prompt.host, ss);
         }
-        activeDownloadPrompt_ = std::move(next);
+    }
+    if (prompt.respond) prompt.respond(allow);
+    if (!allow) {
+        // The blank target belongs to this request until the user decides.
+        // The normal deferred cleanup rechecks that it has not navigated.
+        pendingDownloadTabClosures_.push_back(prompt.slot);
+    } else if (!prompt.host.empty()) {
+        std::vector<DownloadPermissionPrompt> approved;
+        for (auto& item : std::exchange(pendingDownloadPrompts_, {})) {
+            if (item.host != prompt.host) pendingDownloadPrompts_.push_back(std::move(item));
+            else approved.push_back(std::move(item));
+        }
+        for (auto& item : approved) if (item.respond) item.respond(true);
     }
     wakeDisplay();
 }
 
 bool SafariumApp::handleDownloadPromptInput(const lg::InputEvent& ev) {
-    if (!activeDownloadPrompt_) return false;
+    const auto prompt = downloadPrompt();
+    if (prompt == pendingDownloadPrompts_.end()) return false;
     const Vec2 pt{ev.x, ev.y};
     auto hitBtn = [&](Vec2 p) -> int {
         if (downloadPromptCancelRect_.contains(p)) return 1;
@@ -5103,20 +5119,17 @@ bool SafariumApp::handleDownloadPromptInput(const lg::InputEvent& ev) {
         return 0;
     };
     switch (ev.type) {
-    case InputEvent::MouseMove:
-        downloadPromptHover_ = hitBtn(pt);
-        return true;
     case InputEvent::PointerLeave:
-        downloadPromptHover_ = 0;
+        downloadPromptPress_ = 0;
         return true;
     case InputEvent::MouseDown:
         downloadPromptPress_ = hitBtn(pt);
-        downloadPromptHover_ = downloadPromptPress_;
+        downloadPromptPressSlot_ = prompt->slot;
         return true;
     case InputEvent::MouseUp: {
         const int target = hitBtn(pt);
         const int pressed = std::exchange(downloadPromptPress_, 0);
-        if (target != 0 && target == pressed) {
+        if (target != 0 && target == pressed && downloadPromptPressSlot_ == prompt->slot) {
             resolveDownloadPermission(target == 2);
         }
         return true;
@@ -5137,7 +5150,8 @@ bool SafariumApp::handleDownloadPromptInput(const lg::InputEvent& ev) {
 }
 
 void SafariumApp::drawDownloadPermissionDialog(const ElementContext& ctx, DrawList& out, Renderer& renderer) {
-    if (!activeDownloadPrompt_) return;
+    const auto prompt = downloadPrompt();
+    if (prompt == pendingDownloadPrompts_.end()) return;
     const Rect webR = webBounds();
     const bool dark = ctx.darkMode;
     // Calibrated to Safari's download permission sheet (440x145pt, r=16pt, 40pt footer, 40% light scrim).
@@ -5166,7 +5180,7 @@ void SafariumApp::drawDownloadPermissionDialog(const ElementContext& ctx, DrawLi
     const float textMaxW = std::max(80.f, card.w - 2.f * kPadX);
     constexpr float kTitleFontPt = 14.75f;
     constexpr float kBodyFontPt = 13.5f;
-    std::string host = activeDownloadPrompt_->host;
+    std::string host = prompt->host;
     const std::string prefix = "Do you want to allow downloads on \xE2\x80\x9C";
     const std::string suffix = "\xE2\x80\x9D?";
     std::string title = prefix + host + suffix;
@@ -5206,15 +5220,8 @@ void SafariumApp::drawDownloadPermissionDialog(const ElementContext& ctx, DrawLi
     downloadPromptCancelRect_ = {downloadPromptAllowRect_.x - (kTextGap - 2.f * kBtnPadX) - cancelW, btnY, cancelW, btnH};
 
     auto drawAction = [&](const Rect& r, const char* label, FontWeight weight, int id) {
-        const bool hov = downloadPromptHover_ == id;
-        const bool prs = downloadPromptPress_ == id;
-        if (hov || prs) {
-            const Vec4 hl = dark ? Vec4::rgba(1.f, 1.f, 1.f, prs ? 0.14f : 0.08f)
-                                 : Vec4::rgba(0.15f, 0.47f, 0.96f, prs ? 0.14f : 0.08f);
-            out.uiOverlayRects.push_back(makeRectCmd(ctx, r, 7.f, hl));
-        }
         Vec4 ink = accent;
-        if (prs) ink.w *= 0.70f;
+        if (downloadPromptPressSlot_ == prompt->slot && downloadPromptPress_ == id) ink.w *= 0.70f;
         putTextCmd(ctx, out, label, r.center().x, r.center().y, kBtnFontPt, weight, ink, 1, 2);
     };
     drawAction(downloadPromptCancelRect_, "Cancel", FontWeight::Regular, 1);
@@ -5438,6 +5445,7 @@ WebTabCallbacks SafariumApp::callbacksForTab(uint64_t sid) {
         if (idx < 0) return;
         auto& slot = webTabs_[idx];
         if (!url.empty() && url != "about:blank") {
+            cancelDownloadPrompts(sid);
             slot.awaitingLinkCommit = false;
             if (url != slot.pendingNavFromUrl) {
                 slot.pendingNavFromUrl.clear();
@@ -5866,11 +5874,8 @@ WebTabCallbacks SafariumApp::callbacksForTab(uint64_t sid) {
             wakeDisplay();
         }
 #endif
-        // A new compositor zoom can arrive while the previous below-1x
-        // spring is settling. Never stack that spring on the new zoom.
-        if (index == bar_.selected && overshoot_.returning && !pinch_.active() &&
-            slot.viewportScale <= 1.001f && view.scale > 1.001f)
-            overshoot_.snap(1.f);
+        if (index == bar_.selected && !pinch_.active())
+            overshoot_.observeViewport(view.scale, view.pinching);
         slot.viewport = view;
         slot.scrollX = view.x;
         slot.viewportScale = view.scale <= 1.001f ? 1.f : view.scale;
@@ -6165,12 +6170,11 @@ WebTabCallbacks SafariumApp::callbacksForTab(uint64_t sid) {
                         ent.detail = "Stopped";
                     }
                 });
-                const Rect dlRect = bar_.downloadButton();
 #if defined(__APPLE__)
-                const Vec2 button = dlRect.w > 1.f ? dlRect.center() : Vec2{-1.f, -1.f};
                 beginDownloadDockFlight(dockItem, lastDownloadClickOrigin_.x, lastDownloadClickOrigin_.y,
-                                        button.x, button.y, reinterpret_cast<void*>(tabWindowHandle_));
+                                        reinterpret_cast<void*>(tabWindowHandle_));
 #else
+                const Rect dlRect = bar_.downloadButton();
                 const Vec2 targetPt = (dlRect.w > 1.f) ? dlRect.center() : Vec2{std::max(40.f, vpW_ - 120.f), 22.f};
                 const Vec2 originPt = (lastDownloadClickOrigin_.x >= 0.f && lastDownloadClickOrigin_.y >= 0.f)
                     ? lastDownloadClickOrigin_
@@ -7475,6 +7479,10 @@ void SafariumApp::findNext(bool forward) {
 void SafariumApp::resetReaderState(int idx) {
     if (idx < 0 || idx >= int(webTabs_.size())) return;
     auto& slot = webTabs_[idx];
+    if (slot.reader) {
+        slot.reader->close(true);
+        slot.reader.reset();
+    }
     slot.readerMode = false;
     slot.readerAvailable = false;
     slot.readerCheckInFlight = false;
@@ -7489,14 +7497,20 @@ std::string SafariumApp::effectiveReaderTheme() const {
     return readerTheme_.empty() ? std::string(darkMode_ ? "black" : "white") : readerTheme_;
 }
 
+Vec4 SafariumApp::readerSurround() const {
+    const auto theme = effectiveReaderTheme();
+    if (theme == "black") return Vec4::hex(0x08080a);
+    if (theme == "gray") return Vec4::hex(0x3a3a3d);
+    if (theme == "sepia") return Vec4::hex(0xece1cb);
+    return Vec4::hex(0xe6e6e6);
+}
+
 void SafariumApp::setReaderTheme(const std::string& theme) {
     if (theme != "white" && theme != "sepia" && theme != "gray" && theme != "black") return;
     readerTheme_ = theme;
     syncWebTabsSize();
-    if (bar_.selected >= 0 && bar_.selected < int(webTabs_.size()) &&
-        webTabs_[bar_.selected].readerMode && webTabs_[bar_.selected].tab) {
-        webTabs_[bar_.selected].tab->executeJavaScript(readerSetThemeScript(readerTheme_));
-    }
+    for (auto& slot : webTabs_)
+        if (slot.reader) slot.reader->update(readerSetThemeScript(readerTheme_));
     wakeDisplay();
 }
 
@@ -7504,10 +7518,8 @@ void SafariumApp::setReaderFont(const std::string& font) {
     if (font.empty()) return;
     readerFont_ = font;
     syncWebTabsSize();
-    if (bar_.selected >= 0 && bar_.selected < int(webTabs_.size()) &&
-        webTabs_[bar_.selected].readerMode && webTabs_[bar_.selected].tab) {
-        webTabs_[bar_.selected].tab->executeJavaScript(readerSetFontScript(readerFont_));
-    }
+    for (auto& slot : webTabs_)
+        if (slot.reader) slot.reader->update(readerSetFontScript(readerFont_));
     wakeDisplay();
 }
 
@@ -7575,10 +7587,13 @@ bool SafariumApp::toggleReaderMode() {
     bar_.clearReaderAvailableHint();
     if (slot.readerMode) {
         slot.readerRecheckAt = 0.0;
-        slot.tab->executeJavaScript(readerEnterScript(readerFontScript(), darkMode_, prefersReducedMotion(),
+        slot.reader = std::make_shared<ReaderSession>(*slot.tab,
+            std::shared_ptr<AIProviderStore>(profile_, &profile_->aiProviders));
+        slot.reader->open(slot.url, readerEnterScript(readerFontScript(), darkMode_, prefersReducedMotion(),
                                                       readerTheme_, readerFont_));
-    } else {
-        slot.tab->executeJavaScript(readerExitScript(prefersReducedMotion()));
+    } else if (slot.reader) {
+        slot.reader->close(prefersReducedMotion());
+        slot.reader.reset();
     }
     wakeDisplay();
     return slot.readerMode;
@@ -9402,9 +9417,7 @@ void SafariumApp::setDarkMode(bool dark, bool snap) {
     for (auto& slot : webTabs_) {
         if (slot.tab) {
             slot.tab->setColorScheme(dark);
-            if (slot.readerMode) {
-                slot.tab->executeJavaScript(readerDarkModeSyncScript(dark));
-            }
+            if (slot.reader) slot.reader->update(readerDarkModeSyncScript(dark));
         }
     }
     if (extensionPopupTab_) {
@@ -9889,6 +9902,7 @@ bool SafariumApp::hasActiveDownloads(uint64_t slotId) const {
 }
 
 void SafariumApp::closeOrKeepDownloading(WebTabSlot& slot) {
+    cancelDownloadPrompts(slot.slotId);
     if (!slot.tab) return;
     if (!hasActiveDownloads(slot.slotId)) {
         slot.tab->close();
@@ -9916,6 +9930,8 @@ void SafariumApp::processDownloadTabs() {
         if (i < 0 || bar_.tabs.size() <= 1 || bar_.tabs[i].pinned ||
             isShellNativeAddress(bar_.tabs[i].address) || !webTabs_[i].awaitingLinkCommit)
             continue;
+        if (std::any_of(pendingDownloadPrompts_.begin(), pendingDownloadPrompts_.end(),
+                        [sid](const auto& prompt) { return prompt.slot == sid; })) continue;
         removeTab(i, false);
     }
     std::erase_if(downloadBrowsers_, [this](const auto& entry) {
@@ -10215,6 +10231,11 @@ void SafariumApp::tick(float dt) {
         for (int i = 0; i < int(webTabs_.size()); ++i) {
             auto& slot = webTabs_[i];
             if (!slot.tab) continue;
+            if (slot.reader && slot.reader->failed()) {
+                resetReaderState(i);
+                if (!slot.isLoading) slot.readerRecheckAt = now + .5;
+                wakeDisplay();
+            }
             if (slot.readerRecheckAt > 0.0 && now >= slot.readerRecheckAt) {
                 slot.readerRecheckAt = 0.0;
                 if (!slot.isLoading && !slot.readerAvailable && !slot.readerMode) {
@@ -11113,7 +11134,7 @@ void SafariumApp::onInput(const InputEvent& ev) {
         if (describedEditorSheet_.isOpen() && describedEditorInput(ev)) return;
         if (addExtensionsMenu_.isOpen()) { extensionSettingsInput(ev); return; }
         if (isPermissionDialogOpen()) { permissionAlert_.input(ev); return; }
-    if (isDownloadPromptOpen()) { handleDownloadPromptInput(ev); return; }
+        if (isDownloadPromptOpen()) { handleDownloadPromptInput(ev); return; }
         if (clearHistoryHelpAlert_.isOpen()) { clearHistoryHelpAlert_.input(ev,time_); return; }
         if (clearHistorySheet_.isOpen()) { clearHistoryInput(ev); return; }
         if (auxiliaryWindow_ == AuxiliaryWindow::PrivacyReport) {
@@ -13628,8 +13649,8 @@ void SafariumApp::drawWebView(const ElementContext& ctx, DrawList& out, std::opt
             st.scale = ImageScale::Stretch;
             st.opacity = 1.0f;
             const float scale = webFullscreen_ ? 1 : std::min(1.f,overshoot_.value);
-            const auto pageBg = slot.pageBackground.w > 0 ? slot.pageBackground :
-                Vec4::hex(ctx.darkMode ? 0x161618 : 0xffffff);
+            const auto pageBg = slot.readerMode ? readerSurround() :
+                slot.pageBackground.w > 0 ? slot.pageBackground : Vec4::hex(ctx.darkMode ? 0x161618 : 0xffffff);
             const float pixelScale = slot.lastResizeScale > 0 ? slot.lastResizeScale : webDeviceScale();
             const bool nativeChild = [&]() {
 #ifdef __APPLE__
@@ -13691,7 +13712,8 @@ void SafariumApp::drawWebView(const ElementContext& ctx, DrawList& out, std::opt
             const bool underToolbar = !webFullscreen_ && (notifyBanner_.height() > 0
                 ? webR.y == toolbarBackdropBottom() && !findBarOpen_ && !findBarHiding_
                 : webR.y == chromeBottom() - underlap);
-            const bool overlayActive = !webFullscreen_ && (slot.viewport.viewportOverlay || slot.domFixedOverlay);
+            const bool overlayActive = !webFullscreen_ &&
+                (slot.readerMode || slot.viewport.viewportOverlay || slot.domFixedOverlay);
             const float activeVpScale = slot.viewport.scale > .01f ? slot.viewport.scale : slot.viewportScale;
             const bool freezeChromeColor = overlayActive || zooming || activeVpScale > 1.005f;
             const bool showArrival = nativeChild && time_ < slot.nativeRevealUntil &&
@@ -14037,7 +14059,9 @@ void SafariumApp::drawWebView(const ElementContext& ctx, DrawList& out, std::opt
             }
             if (settledNativeGlass && !drewRows) drawZoomGlass();
             }
-            if (keepEdge) {
+            if (slot.readerMode) {
+                chromeColor = pageBg;
+            } else if (keepEdge) {
                 chromeColor = edgeColor.displayed;
             } else if (!webFullscreen_) {
                 if (useLiveNativeToolbar) {
@@ -14079,7 +14103,7 @@ void SafariumApp::drawWebView(const ElementContext& ctx, DrawList& out, std::opt
                 // rubber-band gap. Keep it synchronized with the page paint.
                 // Native pages have a separate gap and async toolbar captures.
                 const auto pageFill = chromeColor;
-                if (useLiveNativeToolbar || prefersReducedMotion()) toolbarReflection_.reset();
+                if (slot.readerMode || useLiveNativeToolbar || prefersReducedMotion()) toolbarReflection_.reset();
                 else if (!keepEdge) {
                     auto& reflection = toolbarReflection_;
                     reflection.beginDocument(slotTopEdgeKey(this, slot.slotId, slot.navigationRevision));
@@ -14165,8 +14189,8 @@ void SafariumApp::drawWebView(const ElementContext& ctx, DrawList& out, std::opt
                 extensionManagementAlert_.isOpen() || customizeSheet_.isOpen() || settingsSheetOpen_ ||
                 privacySheetOpen_ || tabOverviewOpen_ || bar_.editing();
             if (!blocked && webR.contains(mouse_)) out.cursorShape = slot.cursorShape;
-            if (slot.pageBackground.w > 0.f) {
-                pageBg = slot.pageBackground;
+            if (slot.readerMode || slot.pageBackground.w > 0.f) {
+                pageBg = slot.readerMode ? readerSurround() : slot.pageBackground;
                 out.backdropRects.back().fillColor = pageBg;
             }
             const bool useNativeTopInset = !webFullscreen_ && macSupportsNativeTopContentInset();
@@ -14178,12 +14202,16 @@ void SafariumApp::drawWebView(const ElementContext& ctx, DrawList& out, std::opt
             const float scale = webFullscreen_ ? 1.f : std::min(1.f, overshoot_.value);
             const float rawShiftY = webFullscreen_ ? 0.f : pullRefresh_.overscrollOffset() + elastic_.overscrollY();
             const float shiftY = pixelScale > 0.f ? (std::round(rawShiftY * pixelScale) / pixelScale) : rawShiftY;
-            const bool overlayActive = !webFullscreen_ && (slot.viewport.viewportOverlay || slot.domFixedOverlay);
+            const bool overlayActive = !webFullscreen_ &&
+                (slot.readerMode || slot.viewport.viewportOverlay || slot.domFixedOverlay);
             const bool zooming = pinch_.active() || slot.pinchMetricsPending || slot.viewport.pinching;
             const float activeVpScale = slot.viewport.scale > .01f ? slot.viewport.scale : slot.viewportScale;
             const bool freezeChromeColor = overlayActive || zooming || activeVpScale > 1.005f;
             Vec4 initChromeColor = pageBg;
-            if (!webFullscreen_) {
+            if (slot.readerMode) {
+                topColor = pageBg;
+                toolbarReflection_.reset();
+            } else if (!webFullscreen_) {
                 if (slot.hasDomFixedHeader) {
                     const float a = std::clamp(slot.domFixedHeaderColor.w, 0.f, 1.f);
                     initChromeColor = Vec4::rgba(
@@ -16169,7 +16197,10 @@ void SafariumApp::buildDrawList(DrawList& out, Renderer& renderer) {
             rawPageTop = slot.pageBackground;
             sampledTop = true;
         }
-        if (webChromeColor && sampleIdx == bar_.selected) {
+        if (slot.readerMode) {
+            rawPageTop = readerSurround();
+            sampledTop = true;
+        } else if (webChromeColor && sampleIdx == bar_.selected) {
             rawPageTop = *webChromeColor;
             sampledTop = true;
         } else if (const Image& edgeImg = slot.frame ? slot.frame : slot.thumbnail) {
@@ -16319,7 +16350,7 @@ void SafariumApp::buildDrawList(DrawList& out, Renderer& renderer) {
         params.r = topColor.x;
         params.g = topColor.y;
         params.b = topColor.z;
-        params.hasFixedHeader = activeSlot.hasDomFixedHeader;
+        params.hasFixedHeader = !activeSlot.readerMode && activeSlot.hasDomFixedHeader;
         params.fixedR = activeSlot.domFixedHeaderColor.x;
         params.fixedG = activeSlot.domFixedHeaderColor.y;
         params.fixedB = activeSlot.domFixedHeaderColor.z;

@@ -34,6 +34,8 @@ constexpr std::array<AIProviderInfo,8> providers{{
     {"local","Local model","http://127.0.0.1:11434/v1/chat/completions",false,true,false}
 }};
 const char* featureName(AIFeature feature) {
+    // Reader uses the primary AI settings and credential. Only Notify Me
+    // has an optional, independently configured provider.
     return feature==AIFeature::NotifyMe?"NotifyMe":"DescribedExtension";
 }
 std::string trim(std::string value) {
@@ -325,7 +327,7 @@ std::shared_ptr<AICompletion> AICompletion::start(const AIProviderStore& store,A
                 CefPostTask(TID_UI,new Deadline([weak,answer=std::move(answer),error=std::move(error)]()mutable{
                     if(auto state=weak.lock())state->finish(std::move(answer),std::move(error));
                 }));
-            },feature==AIFeature::NotifyMe);
+            },feature!=AIFeature::DescribedExtension);
         return result;
     }
     if(config.model.empty()||!AIProviderStore::validateEndpoint(config.provider,config.endpoint)){

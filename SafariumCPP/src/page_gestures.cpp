@@ -417,6 +417,11 @@ void SafariumApp::pageScroll(const InputEvent& ev, int x, int y) {
             // Keep the wheel target under the pointer as the spinner gap closes.
             if (elastic_.isElasticInteractionActive()) elastic_.resetImmediately();
             y = std::max(0, y - int(std::round(pullRefresh_.overscrollOffset())));
+        } else if (slot.tab->hasNativeChildView()) {
+            // As in the native window controller, pass ordinary scrolling to
+            // Chromium. Only its compositor knows whether a diagram consumed
+            // the wheel, an inner scroller moved or the root hit an edge.
+            if (ev.dx || dy) elastic_.interruptKeyboardScroll();
         } else if (v.height > 1 && v.contentHeight > 0) {
             // The shell owns the edge translation. Forward the bounded part
             // of the gesture to Chromium so the paint can reach the edge.

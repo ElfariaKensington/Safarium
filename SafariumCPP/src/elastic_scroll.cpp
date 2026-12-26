@@ -320,6 +320,11 @@ void ElasticScrollEngine::finishGlide() {
     if (onSyntheticScroll) onSyntheticScroll(0, Phase::Ended);
 }
 
+void ElasticScrollEngine::interruptKeyboardScroll() {
+    finishGlide();
+    if (arrival_ && arrival_->keyVelocity) arrival_.reset();
+}
+
 void ElasticScrollEngine::keyboardImpact(float velocity, double now) {
     if (reducedMotion) return;
     const bool painted = velocity > 0 ? metrics_.isAtTopEdge() : metrics_.isAtBottomEdge();

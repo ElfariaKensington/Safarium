@@ -39,6 +39,7 @@ public:
     void stepAnimation(double nowSeconds);
     void resetImmediately();
     void triggerSpaceScroll(int direction, bool isRepeat, bool isStartPage, bool isLine, double nowSeconds);
+    void interruptKeyboardScroll();
     float pageStepDistance(bool isStartPage) const;
     const PageScrollMetrics& metrics() const { return metrics_; }
     float estimatedScrollY() const { return estimated_; }

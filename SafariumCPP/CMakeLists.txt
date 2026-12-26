@@ -163,7 +163,7 @@ set(SAFARIUM_RUNTIME_SOURCES
     src/site_data_cef.cpp
     src/website_data.cpp
     src/distraction_dust.cpp src/video_overlay.cpp src/pip_overlay.cpp
-    src/page_translate_core.cpp src/page_translate.cpp src/reader_mode.cpp
+    src/page_translate_core.cpp src/page_translate.cpp src/reader_mode.cpp src/reader_session.cpp
     src/favorites_bar.cpp
     src/start_page.cpp
     src/touch_discovery.cpp
@@ -514,6 +514,7 @@ endif()
 include(cmake/DistractionScripts.cmake)
 include(cmake/FullscreenVideo.cmake)
 include(cmake/NotifyPage.cmake)
+include(cmake/Reader.cmake)
 include(cmake/WebElements.cmake)
 
 if(WIN32)
@@ -598,7 +599,8 @@ if(BUILD_TESTING)
                 set(desktop_test_command "$<TARGET_FILE:SafariumDesktopTests>" --test-type)
             endif()
             target_include_directories(SafariumDesktopTests PRIVATE "$<TARGET_PROPERTY:SafariumCPP,INCLUDE_DIRECTORIES>")
-            target_compile_definitions(SafariumDesktopTests PRIVATE "$<TARGET_PROPERTY:SafariumCPP,COMPILE_DEFINITIONS>")
+            target_compile_definitions(SafariumDesktopTests PRIVATE "$<TARGET_PROPERTY:SafariumCPP,COMPILE_DEFINITIONS>"
+                SAFARIUM_DESKTOP_TESTS=1)
             target_compile_options(SafariumDesktopTests PRIVATE "$<TARGET_PROPERTY:SafariumCPP,COMPILE_OPTIONS>")
             target_link_libraries(SafariumDesktopTests PRIVATE "$<TARGET_PROPERTY:SafariumCPP,LINK_LIBRARIES>")
             add_dependencies(SafariumDesktopTests SafariumCPP)
@@ -673,6 +675,10 @@ if(BUILD_TESTING)
                 ENVIRONMENT "SAFARIUM_TEST_ZOOM_SCROLL=1"
                 FAIL_REGULAR_EXPRESSION "Skipping CefShutdown")
             add_test(NAME SafariumNativeGestureTests COMMAND SafariumLiveTabTests --test-type)
+            add_test(NAME SafariumNativePageMotionTests COMMAND SafariumLiveTabTests --test-type)
+            set_tests_properties(SafariumNativePageMotionTests PROPERTIES TIMEOUT 35
+                ENVIRONMENT "SAFARIUM_TEST_NATIVE_GESTURES=motion"
+                FAIL_REGULAR_EXPRESSION "Skipping CefShutdown")
             add_test(NAME SafariumTabPreviewTests COMMAND SafariumLiveTabTests --test-type)
             set_tests_properties(SafariumTabPreviewTests PROPERTIES TIMEOUT 35
                 ENVIRONMENT "SAFARIUM_TEST_NATIVE_GESTURES=previews"
@@ -765,6 +771,11 @@ if(BUILD_TESTING)
             set(desktop_test_command "$<TARGET_FILE:SafariumLiveTabTests>" --test-type)
         endif()
         if(desktop_test_command)
+            add_test(NAME SafariumReaderTests COMMAND "${Python3_EXECUTABLE}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/notify_loopback.py" ${desktop_test_command})
+            set_tests_properties(SafariumReaderTests PROPERTIES TIMEOUT 65 RUN_SERIAL TRUE
+                ENVIRONMENT "SAFARIUM_TEST_READER_ONLY=1"
+                FAIL_REGULAR_EXPRESSION "Skipping CefShutdown;Safarium renderer terminated;FATAL:")
             add_test(NAME SafariumTranslatePreferenceTests COMMAND "${Python3_EXECUTABLE}"
                 "${CMAKE_CURRENT_SOURCE_DIR}/tests/notify_loopback.py" ${desktop_test_command})
             set_tests_properties(SafariumTranslatePreferenceTests PROPERTIES TIMEOUT 90 RUN_SERIAL TRUE

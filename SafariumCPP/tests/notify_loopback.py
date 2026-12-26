@@ -29,11 +29,43 @@ if (location.search === "?clock=live") {
 </html>'''
 
 
+READER_PAGE = b"""<!doctype html><html style="overflow-y:auto!important">
+<title>Local article</title>
+<style>
+body {background:#214088}
+article p, article h1 {color:blue!important;font-size:11px!important}
+button {display:none!important}
+</style>
+<nav>Outside the story</nav><article>
+<h1>Exploring a tide pool</h1>
+<p>At low tide the water draws back, leaving pools in the rocks. A careful
+observer can see small fish sheltering under the seaweed. On the next tide
+these pools will be connected to the ocean once again.</p>
+<h2>Where to look</h2>
+<p>We watched the water move over the rocks. As the waves came in, the
+reflections changed and it became easier to see below the surface.</p>
+<ol><li><span>1</span><strong>Look closely</strong></li><li>Leave the shells in place</li></ol>
+<div class="promo-redeem"><a href="/promo">Extra action</a></div>
+<details><summary>Field notes</summary><p>A crab hid beneath the rocks.</p></details>
+<p>Our last stop was a sheltered pool by the sand. We returned along the
+beach just as the first waves reached the edge of the trail.</p>
+<p hidden>Hidden content</p>
+</article></html>"""
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *_args):
         pass
 
     def do_GET(self):
+        if self.path == "/reader":
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(READER_PAGE)))
+            self.send_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; font-src data:")
+            self.end_headers()
+            self.wfile.write(READER_PAGE)
+            return
         if self.path == "/app-link":
             self.send_response(302)
             self.send_header("Location", "fixture-app://connector/oauth_callback?state=return-marker%2B1&scope=a%20b#done")
@@ -44,7 +76,9 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Location", "/attachment")
             self.end_headers()
             return
-        if self.path in ("/attachment", "/second"):
+        if self.path == "/preflight":
+            self.server.unapproved_request = True
+        if self.path in ("/attachment", "/second", "/preflight"):
             name = self.path[1:] + ".bin"
             self.send_response(200)
             self.send_header("Content-Disposition", f'attachment; filename="{name}"')
@@ -52,7 +86,13 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(64 * 16384))
             self.end_headers()
             for i in range(64):
-                self.wfile.write(bytes([i]) * 16384)
+                try:
+                    self.wfile.write(bytes([i]) * 16384)
+                except (BrokenPipeError, ConnectionResetError):
+                    # The consent check can decline the attachment at its headers.
+                    if self.path == "/attachment":
+                        self.server.canceled_bytes.append(i * 16384)
+                    return
                 # Exercise a paused and resumed transfer with a quiet server.
                 time.sleep(4 if i == 15 and self.path == "/second" else 0.035)
             return
@@ -78,7 +118,23 @@ class Handler(BaseHTTPRequestHandler):
         messages = request.get("messages", [])
         instruction = messages[0]["content"]
         data = json.loads(messages[-1]["content"])
-        if "read-only website notification" in instruction:
+        if "article" in data:
+            article = data["article"]
+            if (set(data) != {"article", "title"} or data["title"] != "Exploring a tide pool"
+                    or "low tide" not in article or "Outside the story" in article
+                    or "Hidden content" in article or "Extra action" in article or "<strong>" in article):
+                self.server.reader_failed = True
+                self.send_error(400)
+                return
+            self.server.reader_requests += 1
+            number = self.server.reader_requests
+            if number == 1:
+                self.send_error(400)
+                return
+            if number in (2, 4):
+                time.sleep(1.5)
+            result = {"summary": "The tide receded. <b>Text only</b>" if number == 3 else "Old result"}
+        elif "read-only website notification" in instruction:
             elements = data["elements"]
             if data["request"] == "Automatic fixture":
                 price = next(x for x in elements if "Price" in x["text"])
@@ -110,7 +166,10 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(payload)))
         self.end_headers()
-        self.wfile.write(payload)
+        try:
+            self.wfile.write(payload)
+        except (BrokenPipeError, ConnectionResetError):
+            pass  # Reader canceled an in-flight completion.
 
 
 def main(command):
@@ -118,6 +177,10 @@ def main(command):
         raise SystemExit("Usage: notify_loopback.py <live-test-command> [args...]")
     with TemporaryDirectory(prefix="SafariumNotify-") as profile:
         with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+            server.unapproved_request = False
+            server.canceled_bytes = []
+            server.reader_requests = 0
+            server.reader_failed = False
             thread = Thread(target=server.serve_forever, daemon=True)
             thread.start()
             try:
@@ -134,7 +197,15 @@ def main(command):
                         if result.returncode:
                             return result.returncode
                     return 0
-                return subprocess.run(command, env=env, check=False).returncode
+                result = subprocess.run(command, env=env, check=False).returncode
+                if not result and env.get("SAFARIUM_TEST_READER_ONLY"):
+                    if server.reader_failed or server.reader_requests != 4:
+                        raise SystemExit(f"Unexpected Reader payload or request count: {server.reader_requests}")
+                if not result and env.get("SAFARIUM_TEST_DOWNLOADS_ONLY"):
+                    print("Bytes sent before attachment rejection:", server.canceled_bytes)
+                    if server.unapproved_request or not server.canceled_bytes or server.canceled_bytes[0] >= 32 * 16384:
+                        raise SystemExit("Pending permission allowed a transfer")
+                return result
             finally:
                 server.shutdown()
                 thread.join()

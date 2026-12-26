@@ -43,6 +43,7 @@
 #include "download_flight.hpp"
 #include "web_engine.hpp"
 #include "tab_thumbnail_cache.hpp"
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <deque>
@@ -171,6 +172,7 @@ struct WebTabSlot {
     int findTotal = 0;
     int lastResizeW = 0, lastResizeH = 0;
     float lastResizeScale = 0.f;
+    std::shared_ptr<class ReaderSession> reader;
     bool readerMode = false;
     bool readerAvailable = false;
     bool readerCheckInFlight = false;
@@ -399,9 +401,11 @@ public:
     }
     void setNativeWindowHandleForTesting(uintptr_t h) { tabWindowHandle_ = h; }
     uintptr_t nativeWindowHandleForTesting() const { return tabWindowHandle_; }
+#if defined(SAFARIUM_HEADLESS_TESTS) || defined(SAFARIUM_DESKTOP_TESTS)
+    const WebTabSlot& activeWebSlotForTesting() const { return webTabs_.at(bar_.selected); }
+#endif
 #ifdef SAFARIUM_HEADLESS_TESTS
     NotifyService& notificationsForTesting() { return profile_->notifications; }
-    const WebTabSlot& activeWebSlotForTesting() const { return webTabs_.at(bar_.selected); }
     void openDescribedDraftForTesting(DescribedExtensionDraft draft, std::string id = "test-described") {
         openDescribedDraft(std::move(draft), std::move(id), false);
     }
@@ -945,14 +949,20 @@ private:
         std::string host;
         std::function<void(bool)> respond;
     };
-    std::optional<DownloadPermissionPrompt> activeDownloadPrompt_;
     std::vector<DownloadPermissionPrompt> pendingDownloadPrompts_;
     std::unordered_set<std::string> sessionAllowedDownloadHosts_;
     lg::Rect downloadPromptCancelRect_{};
     lg::Rect downloadPromptAllowRect_{};
-    int downloadPromptHover_ = 0; // 1 = Cancel, 2 = Allow
+    uint64_t downloadPromptPressSlot_ = 0;
     int downloadPromptPress_ = 0;
-    bool isDownloadPromptOpen() const { return activeDownloadPrompt_.has_value(); }
+    auto downloadPrompt() {
+        if (bar_.selected < 0 || bar_.selected >= int(webTabs_.size())) return pendingDownloadPrompts_.end();
+        const auto id = webTabs_[bar_.selected].slotId;
+        return std::find_if(pendingDownloadPrompts_.begin(), pendingDownloadPrompts_.end(),
+                            [id](const auto& prompt) { return prompt.slot == id; });
+    }
+    bool isDownloadPromptOpen() { return downloadPrompt() != pendingDownloadPrompts_.end(); }
+    void cancelDownloadPrompts(uint64_t slot);
     void requestDownloadPermission(uint64_t slot, const std::string& host, std::function<void(bool)> respond);
     void resolveDownloadPermission(bool allow);
     bool handleDownloadPromptInput(const lg::InputEvent& ev);
@@ -1447,6 +1457,7 @@ private:
     bool devToolsDividerDragging_ = false;
     lg::Rect pageBannerBounds() const;
     float lastBannerHeight_ = 0;
+    lg::Vec4 readerSurround() const;
     std::string readerTheme_;
     std::string readerFont_ = "sf";
     float webDeviceScale() const;

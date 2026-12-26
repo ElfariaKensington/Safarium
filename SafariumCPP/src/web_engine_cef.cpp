@@ -4792,19 +4792,61 @@ public:
     }
 
     // CefDownloadHandler
+    void checkDownloadPermission(CefRefPtr<CefBrowser> browser, const std::string& url,
+                                 std::function<void(bool)> respond) {
+        if (detached_.load() || callbacks_.backgroundCheck || !browser || !browser->IsValid()) {
+            respond(false);
+            return;
+        }
+        auto frame = browser->GetMainFrame();
+        const auto page = frame ? frame->GetURL().ToString() : std::string{};
+        // A new target may still have an empty or about:blank main frame.
+        const auto host = BrowserSettingsStore::normalizeHost(
+            page.starts_with("https://") || page.starts_with("http://") ? page : url);
+        const auto policy = permissionSettings(host).downloads;
+        if (policy == "Ask" && !host.empty() && callbacks_.onDownloadPermissionRequest)
+            callbacks_.onDownloadPermissionRequest(host, std::move(respond));
+        else
+            respond(policy == "Allow" || (policy == "Ask" && host.empty()));
+    }
+
+    void startDownload(const std::string& url) {
+        // StartDownload bypasses CanDownload. Ask before issuing the request.
+        auto target = browser();
+        checkDownloadPermission(target, url, [target, url](bool allow) {
+            if (allow && target->IsValid()) target->GetHost()->StartDownload(url);
+        });
+    }
+
+    bool CanDownload(CefRefPtr<CefBrowser> browser, const CefString& url,
+                     const CefString& method) override {
+        if (detached_.load() || callbacks_.backgroundCheck) return false;
+        const auto target = url.ToString();
+        // Only a plain HTTP GET can be retried. Keep POST bodies, blob URLs
+        // and renderer-owned streams on their original OnBeforeDownload path.
+        if (method != "GET" || !(target.starts_with("https://") || target.starts_with("http://")))
+            return true;
+        // CanDownload is synchronous. While consent is outstanding reject
+        // this response before Chromium starts writing a temporary file.
+        // A remembered decision keeps the original response without a retry.
+        struct Decision { bool deferred = false, allowed = false; };
+        auto decision = std::make_shared<Decision>();
+        checkDownloadPermission(browser, target, [decision, browser, target](bool allow) {
+            decision->allowed = allow;
+            if (decision->deferred && allow && browser->IsValid())
+                browser->GetHost()->StartDownload(target);
+        });
+        decision->deferred = true;
+        if (!decision->allowed) cancelPendingMainFrameNavigation(false);
+        return decision->allowed;
+    }
+
     bool OnBeforeDownload(CefRefPtr<CefBrowser> browser,
                           CefRefPtr<CefDownloadItem> download_item,
                           const CefString& suggested_name,
                           CefRefPtr<CefBeforeDownloadCallback> callback) override {
         cancelPendingMainFrameNavigation(false);
-        if (callbacks_.backgroundCheck) return true;
-        std::string host;
-        if (browser && browser->GetMainFrame())
-            host = BrowserSettingsStore::normalizeHost(browser->GetMainFrame()->GetURL().ToString());
-        if (host.empty() && download_item)
-            host = BrowserSettingsStore::normalizeHost(download_item->GetURL().ToString());
-        const std::string dlPolicy = permissionSettings(host).downloads;
-        if (dlPolicy == "Deny") return true;
+        if (detached_.load() || callbacks_.backgroundCheck || !download_item || !callback) return true;
         std::string dir;
         {
             auto& cfg = engineConfig();
@@ -4820,25 +4862,31 @@ public:
 #endif
             dir = std::string(home ? home : ".") + "/Downloads";
         }
-        std::error_code ec;
-        std::filesystem::create_directories(dir, ec);
         std::string name = suggested_name.ToString();
         if (name.empty()) name = "download";
-        std::string fullPath = dir + "/" + name;
-        if (dlPolicy == "Ask" && !host.empty() && callbacks_.onDownloadPermissionRequest) {
-            callbacks_.onDownloadPermissionRequest(host, [callback, fullPath, ask](bool allow) {
-                if (allow && callback) callback->Continue(fullPath, ask);
+        const auto id = download_item->GetId();
+        checkDownloadPermission(browser, download_item->GetURL().ToString(),
+            [self = CefRefPtr<SafariumCefClient>(this), callback, dir, name, ask, id](bool allow) {
+                if (!allow || self->detached_.load()) return;
+                std::error_code ec;
+                std::filesystem::create_directories(dir, ec);
+                self->authorizedDownloads_.insert(id);
+                callback->Continue(dir + "/" + name, ask);
             });
-            return true;
-        }
-        if (callback) callback->Continue(fullPath, ask);
         return true;
     }
 
     void OnDownloadUpdated(CefRefPtr<CefBrowser> browser,
                            CefRefPtr<CefDownloadItem> download_item,
                            CefRefPtr<CefDownloadItemCallback> callback) override {
-        if (detached_.load(std::memory_order_acquire) || !download_item || !callbacks_.onDownloadUpdated) return;
+        if (detached_.load(std::memory_order_acquire) || !download_item || !callbacks_.onDownloadUpdated ||
+            callbacks_.backgroundCheck) return;
+        // CEF can report bytes before OnBeforeDownload. Those updates must
+        // not create a row, start a flight or dispose of the requesting tab.
+        const auto id = download_item->GetId();
+        if (!authorizedDownloads_.contains(id)) return;
+        if (download_item->IsComplete() || download_item->IsCanceled() || download_item->IsInterrupted())
+            authorizedDownloads_.erase(id);
         WebDownloadUpdate u;
         u.id = download_item->GetId();
         u.fullPath = download_item->GetFullPath().ToString();
@@ -5021,6 +5069,7 @@ private:
     }
 
     std::shared_ptr<PendingHttpsUpgradeState> pendingHttpsUpgrade_ = std::make_shared<PendingHttpsUpgradeState>();
+    std::set<uint32_t> authorizedDownloads_;
     struct PendingPermission {
         std::optional<uint64_t> prompt;
         std::shared_ptr<std::function<void(bool)>> respond;
@@ -5668,11 +5717,20 @@ private:
 
 class PageReplies final : public CefDevToolsMessageObserver {
     using Clock = std::chrono::steady_clock;
-    struct Pending { Clock::time_point deadline; std::function<void(Json)> done; };
+    struct Pending { Clock::time_point deadline; std::function<void(Json)> done; WebTab::RequestScope scope; };
     std::map<int, Pending> requests_;
+    int readerWait_ = 0;
 public:
-    void add(int id, std::function<void(Json)> done) {
-        requests_[id] = {Clock::now()+std::chrono::seconds(2),std::move(done)};
+    void add(int id, std::function<void(Json)> done, WebTab::RequestScope scope) {
+        const bool readerWait = scope == WebTab::RequestScope::ReaderAction;
+        // Reader has one outstanding user-action promise per tab. It
+        // resolves on click or close, including when the context goes away.
+        if (readerWait) {
+            requests_.erase(readerWait_);
+            readerWait_ = id;
+        }
+        auto deadline = readerWait ? Clock::time_point::max() : Clock::now() + std::chrono::seconds(2);
+        requests_[id] = {deadline, std::move(done), scope};
     }
     void expire() {
         auto now = Clock::now();
@@ -5684,10 +5742,19 @@ public:
         }
         for (auto& done : timedOut) done({});
     }
-    void clear() { requests_.clear(); }
+    void clearWindowRequests() {
+        std::erase_if(requests_, [](const auto& entry) {
+            return entry.second.scope == WebTab::RequestScope::Window;
+        });
+    }
+    void clear() {
+        requests_.clear();
+        readerWait_ = 0;
+    }
     void OnDevToolsMethodResult(CefRefPtr<CefBrowser>, int id, bool ok, const void* bytes, size_t size) override {
         auto req = requests_.extract(id);
         if (req.empty()) return;
+        if (id == readerWait_) readerWait_ = 0;
         Json value;
         if (ok && bytes && size && !Json::parse(std::string(static_cast<const char*>(bytes), size), value)) value = {};
         req.mapped().done(std::move(value));
@@ -5724,7 +5791,7 @@ public:
     }
 
     void setCallbacks(WebTabCallbacks callbacks) override {
-        if (replies_) replies_->clear();
+        if (replies_) replies_->clearWindowRequests();
         client_->setCallbacks(std::move(callbacks));
     }
 
@@ -6279,7 +6346,8 @@ public:
         }
     }
 
-    void requestPageInfo(const std::string& method, const Json& args, std::function<void(Json)> done) override {
+    void requestPageInfo(const std::string& method, const Json& args, std::function<void(Json)> done,
+                         RequestScope scope) override {
         auto b = client_->browser();
         if (!b || closed_) { done({}); return; }
         auto host = b->GetHost();
@@ -6304,7 +6372,7 @@ public:
             else { done({}); return; }
         }
         int id = registration_ ? host->ExecuteDevToolsMethod(0,method,params) : 0;
-        if (id > 0) replies_->add(id,std::move(done));
+        if (id > 0) replies_->add(id,std::move(done),scope);
         else done({});
     }
     void expirePageRequests() override {
@@ -6716,9 +6784,7 @@ public:
     }
 
     void startDownload(const std::string& url) override {
-        if (auto b = client_->browser()) {
-            if (auto h = b->GetHost()) h->StartDownload(url);
-        }
+        client_->startDownload(url);
     }
 
     void setFocus(bool focused) override {

@@ -1,4 +1,5 @@
 #import "download_dock.hpp"
+#include "download_dock_target.hpp"
 #import <AppKit/AppKit.h>
 #import <ApplicationServices/ApplicationServices.h>
 #import <QuartzCore/QuartzCore.h>
@@ -127,12 +128,10 @@ NSURL* onDiskProgressURL(const std::string& fullPath, CFAbsoluteTime sinceStart)
     return bestPath ? [NSURL fileURLWithPath:bestPath] : nil;
 }
 
-bool dockStackContains(NSURL* folder) {
-    if (!folder) return false;
+NSUInteger dockStackIndex(NSArray* others, NSURL* folder) {
     NSString* target = folder.URLByStandardizingPath.URLByResolvingSymlinksInPath.path;
-    NSUserDefaults* dockDefaults = [[NSUserDefaults alloc] initWithSuiteName:@"com.apple.dock"];
-    NSArray* others = [dockDefaults arrayForKey:@"persistent-others"];
-    for (id entry in others) {
+    for (NSUInteger i = 0; i < others.count; ++i) {
+        id entry = others[i];
         if (![entry isKindOfClass:NSDictionary.class]) continue;
         NSDictionary* td = entry[@"tile-data"];
         NSDictionary* fd = [td isKindOfClass:NSDictionary.class] ? td[@"file-data"] : nil;
@@ -140,18 +139,22 @@ bool dockStackContains(NSURL* folder) {
         if (![s isKindOfClass:NSString.class]) continue;
         NSURL* u = [NSURL URLWithString:s];
         NSString* p = u.URLByStandardizingPath.URLByResolvingSymlinksInPath.path;
-        if (p && [p isEqualToString:target]) return true;
+        if (p && [p isEqualToString:target]) return i;
     }
-    return false;
+    return NSNotFound;
+}
+
+bool dockStackContains(NSURL* folder) {
+    NSUserDefaults* prefs = [[NSUserDefaults alloc] initWithSuiteName:@"com.apple.dock"];
+    return dockStackIndex([prefs arrayForKey:@"persistent-others"], folder) != NSNotFound;
 }
 
 NSURL* downloadsFolder() {
     return [NSFileManager.defaultManager URLsForDirectory:NSDownloadsDirectory inDomains:NSUserDomainMask].firstObject;
 }
 
-// The Dock can move, magnify icons and display minimized windows. Never infer
-// the position of a stack from the number of applications in preferences.
-std::optional<NSPoint> dockDownloadsTarget(NSScreen* screen) {
+// Prefer the actual tile, including when the user magnifies the Dock.
+std::optional<NSPoint> accessibleDownloadsTarget(NSScreen* screen) {
     if (!AXIsProcessTrusted()) return {};
     NSRunningApplication* dock = [NSRunningApplication runningApplicationsWithBundleIdentifier:@"com.apple.dock"].firstObject;
     if (!dock) return {};
@@ -187,6 +190,43 @@ std::optional<NSPoint> dockDownloadsTarget(NSScreen* screen) {
     return {};
 }
 
+NSPoint estimatedDownloadsTarget(NSScreen* screen) {
+    // No permission prompts. Estimate the position in the Dock on the
+    // window's screen when accessibility cannot locate the stack.
+    NSUserDefaults* prefs = [[NSUserDefaults alloc] initWithSuiteName:@"com.apple.dock"];
+    NSString* orientation = [prefs stringForKey:@"orientation"];
+    const auto side = [orientation isEqualToString:@"left"] ? DownloadDockLayout::Left :
+                      [orientation isEqualToString:@"right"] ? DownloadDockLayout::Right : DownloadDockLayout::Bottom;
+    NSArray* apps = [prefs arrayForKey:@"persistent-apps"];
+    NSArray* others = [prefs arrayForKey:@"persistent-others"];
+    const bool recents = ![prefs objectForKey:@"show-recents"] || [prefs boolForKey:@"show-recents"];
+    NSArray* recent = recents ? [prefs arrayForKey:@"recent-apps"] : nil;
+    NSMutableSet* known = [NSMutableSet setWithObject:@"com.apple.finder"];
+    for (NSArray* tiles in @[apps ?: @[], recent ?: @[]]) {
+        for (id tile in tiles) {
+            NSDictionary* data = [tile isKindOfClass:NSDictionary.class] ? tile[@"tile-data"] : nil;
+            NSString* name = [data isKindOfClass:NSDictionary.class] ? data[@"bundle-identifier"] : nil;
+            if ([name isKindOfClass:NSString.class]) [known addObject:name];
+        }
+    }
+    NSUInteger count = apps.count + recent.count + 1; // Finder
+    for (NSRunningApplication* app in NSWorkspace.sharedWorkspace.runningApplications) {
+        if (app.activationPolicy == NSApplicationActivationPolicyRegular && app.bundleIdentifier &&
+            ![known containsObject:app.bundleIdentifier]) {
+            [known addObject:app.bundleIdentifier];
+            ++count;
+        }
+    }
+    const auto stack = dockStackIndex(others, downloadsFolder());
+    const DownloadDockLayout layout{side, [prefs doubleForKey:@"tilesize"], count, recent.count > 0,
+                            others.count, stack};
+    auto rect = [](NSRect r) {
+        return lg::Rect{float(r.origin.x), float(r.origin.y), float(r.size.width), float(r.size.height)};
+    };
+    const auto p = layout.target(rect(screen.frame), rect(screen.visibleFrame));
+    return NSMakePoint(p.x, p.y);
+}
+
 void postDownloadFinished(const std::string& finalPath) {
     if (finalPath.empty()) return;
     NSString* p = [NSString stringWithUTF8String:finalPath.c_str()];
@@ -200,7 +240,6 @@ void postDownloadFinished(const std::string& finalPath) {
 
 struct PendingFlight {
     NSRect originRect;
-    NSPoint toolbarPoint;
     CFAbsoluteTime startedAt;
     DownloadDockItem lastItem;
     __weak NSWindow* hostWindow;
@@ -226,14 +265,8 @@ void animateFallbackFlight(const PendingFlight& flight) {
     if (NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion) return;
     NSScreen* screen = hostWindow.screen ?: NSScreen.mainScreen;
     if (!screen) return;
-    auto target = dockDownloadsTarget(screen);
-    if (!target) {
-        if (flight.toolbarPoint.x < 0 || flight.toolbarPoint.y < 0) return;
-        NSView* view = hostWindow.contentView;
-        NSPoint point = flight.toolbarPoint;
-        if (!view.isFlipped) point.y = NSMaxY(view.bounds) - point.y;
-        target = [hostWindow convertPointToScreen:[view convertPoint:point toView:nil]];
-    }
+    auto point = accessibleDownloadsTarget(screen);
+    const auto target = point ? *point : estimatedDownloadsTarget(screen);
     const NSRect frame = screen.frame;
     const NSWindowLevel level = (NSWindowLevel)(CGWindowLevelForKey(kCGDockWindowLevelKey) - 1);
 
@@ -258,7 +291,7 @@ void animateFallbackFlight(const PendingFlight& flight) {
     overlay.contentView = rootView;
 
     const CGPoint s = CGPointMake(NSMidX(originRect) - NSMinX(frame), NSMidY(originRect) - NSMinY(frame));
-    const CGPoint e = CGPointMake(target->x - NSMinX(frame), target->y - NSMinY(frame));
+    const CGPoint e = CGPointMake(target.x - NSMinX(frame), target.y - NSMinY(frame));
     const CGFloat dist = std::hypot(e.x - s.x, e.y - s.y);
     CGFloat rise1 = dist * 0.315;
     CGFloat rise2 = dist * 0.93;
@@ -368,7 +401,7 @@ void setDownloadDockCancelHandler(std::function<void(uint32_t)> handler) {
 }
 
 void beginDownloadDockFlight(DownloadDockItem item, float originXPt, float originYPt,
-                             float toolbarXPt, float toolbarYPt, void* nativeWindowHandle) {
+                             void* nativeWindowHandle) {
     dispatch_async(dispatch_get_main_queue(), ^{
         NSWindow* win = nativeWindowHandle
             ? [NSApp windowWithWindowNumber:(NSInteger)(uintptr_t)nativeWindowHandle]
@@ -383,7 +416,7 @@ void beginDownloadDockFlight(DownloadDockItem item, float originXPt, float origi
         if (!view.isFlipped) click.y = NSMaxY(view.bounds) - click.y;
         NSPoint p = [win convertPointToScreen:[view convertPoint:click toView:nil]];
         NSRect originRect = NSMakeRect(p.x - kFlyCanvas / 2, p.y - kFlyCanvas / 2, kFlyCanvas, kFlyCanvas);
-        state().pendingFlights[item.id] = {originRect, NSMakePoint(toolbarXPt, toolbarYPt), CFAbsoluteTimeGetCurrent(), item, win};
+        state().pendingFlights[item.id] = {originRect, CFAbsoluteTimeGetCurrent(), item, win};
         pollDownloadDockFlights();
     });
 }

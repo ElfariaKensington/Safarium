@@ -1,5 +1,6 @@
 #include "../resources/fonts/ui_fonts.hpp"
 #include "page_tool_cases.hpp"
+#include "reader_cases.hpp"
 #include "app_link_cases.hpp"
 #include "profile_data_cases.hpp"
 #include "trackpad_replay.hpp"
@@ -356,6 +357,10 @@ int main(int argc, char** argv) {
                     constexpr bool settings = true;
 #endif
                     return exerciseProfileWebsiteData(app, renderer, url, settings);
+                }
+                if (std::getenv("SAFARIUM_TEST_READER_ONLY")) {
+                    const char* url = std::getenv("SAFARIUM_FIXTURE_URL");
+                    return url ? exerciseReader(app, url) : 1;
                 }
                 if (std::getenv("SAFARIUM_TEST_APP_LINKS")) {
                     const char* url = std::getenv("SAFARIUM_FIXTURE_URL");

@@ -3280,8 +3280,8 @@ void applyPrivatePillSurface(const ElementContext &toolbarTheme, DrawList &out, 
 void BrowserToolbar::drawButtonPress(const ElementContext&, DrawList&, Hit, Vec2) const {}
 
 static void drawReaderCap(const ElementContext& c, DrawList& out, Rect pill, bool hot, float alpha) {
-    const Rect inner = pill.inset(1.f);
-    const float capW = std::min(34.f, inner.w * 0.35f);
+    const Rect inner = pill.inset(std::max(1.f, (pill.h - 30.f) * .5f));
+    const float capW = std::min(29.f, inner.w * 0.35f);
     if (capW <= 4.f || inner.h <= 4.f) return;
     const float capLeft = inner.right() - capW;
     const Vec4 capFill = c.darkMode

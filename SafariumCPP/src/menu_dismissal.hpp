@@ -1,6 +1,7 @@
 #pragma once
 
 #include "elements.hpp"
+#include <algorithm>
 
 namespace safarium {
 
@@ -39,6 +40,12 @@ class MenuDismissal {
 
     std::vector<Layer> layers_;
     lg::Rect popupFrame_{};
+    bool hostedOnPopover_ = false;
+
+    static bool hasPopover(const List& popup) {
+        return std::any_of(popup.glassOverlay.begin(), popup.glassOverlay.end(),
+                           [](const auto& g) { return g.menuSurface && g.shapeCount == 2; });
+    }
     lg::Vec2 viewport_{};
     float started_ = -1.f;
 
@@ -76,22 +83,34 @@ public:
         auto* popup = out.popupTarget;
         const bool overflow = popup && popup->popupFrame.w > 0 && capture(*popup, popup->uiOverlayRects.size());
         if (overflow || capture(out, firstBorder)) {
+            hostedOnPopover_ = overflow && hasPopover(*popup);
             popupFrame_ = overflow ? popup->popupFrame : lg::Rect{};
             viewport_ = {ctx.vpW, ctx.vpH};
             started_ = -1.f;
             return;
         }
         if (layers_.empty()) return;
-        if (viewport_.x != ctx.vpW || viewport_.y != ctx.vpH ||
-            (popupFrame_.w > 0 && (!popup || popup->popupFrame.w > 0))) return clear();
+        if (viewport_.x != ctx.vpW || viewport_.y != ctx.vpH) return clear();
+        const bool livePopup = popup && popup->popupFrame.w > 0;
+        if (popupFrame_.w > 0 && (!popup || (livePopup && (!hostedOnPopover_ || !hasPopover(*popup)))))
+            return clear();
 
         constexpr float duration = .15f;
         if (!animating()) started_ = ctx.time;
         const float remaining = 1.f - (ctx.time - started_) / duration;
         if (remaining <= 0.f) return clear();
         if (popupFrame_.w > 0) {
-            popup->popupFrame = popupFrame_;
-            popup->popupIgnoresMouse = true;
+            if (livePopup) {
+                // A detached Downloads panel keeps its own input. Reserve
+                // enough room for the fading menu even if a row was removed.
+                auto& area = popup->popupFrame;
+                const float x = std::min(area.x, popupFrame_.x), y = std::min(area.y, popupFrame_.y);
+                area = {x, y, std::max(area.right(), popupFrame_.right()) - x,
+                              std::max(area.bottom(), popupFrame_.bottom()) - y};
+            } else {
+                popup->popupFrame = popupFrame_;
+                popup->popupIgnoresMouse = true;
+            }
         }
         auto& target = popupFrame_.w > 0 ? *popup : out;
         const float opacity = remaining * remaining * (3.f - 2.f * remaining);

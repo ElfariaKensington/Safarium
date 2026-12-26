@@ -45,6 +45,12 @@ void PageOvershootSpring::snap(float scale) {
     value=scale;
     returning=false;
 }
+void PageOvershootSpring::observeViewport(float scale, bool pinching) {
+    // A whole zoom in and out can be queued before the first paint. An
+    // intermediate frame from that sequence cannot cancel its own return.
+    // A settled external zoom, on the other hand, owns the page scale.
+    if (returning && !pinching && scale > 1.001f) snap(1.f);
+}
 void PageOvershootSpring::release(float speed) {
     displacement=value-1;
     if(displacement>=-.0005f){snap(1);return;}
@@ -133,6 +139,7 @@ void PagePinchCoordinator::reset() {
     hasPhysicalContacts_ = pendingPhysicalEnd_ = false;
     physicalContacts_ = 0;
     tracker_.begin(1);
+    lastNativeZoomEnd_ = -1;
     accum_ = 0;
     ratio_ = 1;
     velocity_ = 0;
@@ -170,7 +177,35 @@ Rect PagePinchCoordinator::pinchFrame(float ratio, float posT, Rect page, Rect c
 }
 
 void PagePinchCoordinator::overshootTick(float mag, double time, PagePinchResult& result) {
-    overshootAccum_ += mag;
+    // Began can carry the entire regrab. Spend its travel exactly as a
+    // Changed sample, including any part that crosses back into page zoom.
+    const float total = overshootAccum_ + mag;
+    if (total > kExitHysteresis) {
+        const float excess = total - kExitHysteresis;
+        overshootAccum_ = overshootVelocity_ = 0;
+        overshootCurrent_ = 1;
+        result.overshootScale = 1;
+        result.overshootAnchor = overshootAnchor_;
+        resetScaleOnEnd_ = false;
+        tracker_.resume(excess, time);
+        mode_ = PagePinchMode::ChromiumZoom;
+        // The rest of the update already went into unwinding the spring.
+        beganPassed_ = true;
+        forward(result, excess);
+        return;
+    }
+    if (total >= 0) {
+        overshootAccum_ = total;
+        if (overshootCurrent_ < .9999f) {
+            overshootCurrent_ = 1;
+            overshootVelocity_ = 0;
+            overshootTime_ = time;
+            result.overshootScale = 1;
+            result.overshootAnchor = overshootAnchor_;
+        }
+        return;
+    }
+    overshootAccum_ = total;
     const float next = overshootScale(overshootAccum_);
     const double dt = time - overshootTime_;
     if (dt >= .002) {
@@ -266,18 +301,7 @@ PagePinchResult PagePinchCoordinator::handle(const InputEvent& event, const Page
             overshootTime_ = time;
             overshootVelocity_ = 0;
             if (event.phase == ScrollPhase::Began && std::abs(mag) > .0001f) {
-                if (overshootAccum_ + mag > kExitHysteresis) {
-                    const float excess = overshootAccum_ + mag - kExitHysteresis;
-                    overshootAccum_ = overshootVelocity_ = 0;
-                    overshootCurrent_ = 1;
-                    result.overshootScale = 1;
-                    result.overshootAnchor = overshootAnchor_;
-                    resetScaleOnEnd_ = false;
-                    tracker_.resume(excess,time);
-                    mode_ = PagePinchMode::ChromiumZoom;
-                    beganPassed_ = true;
-                    forward(result,excess);
-                } else overshootTick(mag,time,result);
+                overshootTick(mag, time, result);
             }
             return result;
         }
@@ -298,15 +322,21 @@ PagePinchResult PagePinchCoordinator::handle(const InputEvent& event, const Page
             result.overshootReleaseVelocity.reset();
             result.overshootScale = liveOvershoot;
             result.overshootAnchor = point;
-            if (event.phase == ScrollPhase::Began && std::abs(mag) > .0001f) overshootTick(mag, time, result);
             beganPassed_ = mag <= .0001f;
             if (beganPassed_) forward(result, 0);
+            if (event.phase == ScrollPhase::Began && std::abs(mag) > .0001f) overshootTick(mag, time, result);
             return result;
         }
         mode_ = PagePinchMode::Undecided;
-        const float scale = scaleFor(ctx);
+        // A new pinch can start before the last compositor frame is
+        // reported. Keep the factors already sent across that boundary.
+        const bool continuing = ctx.nativePinchRouting && !ctx.nativeInternalPage &&
+            !ctx.overviewPresented && time - lastNativeZoomEnd_ <= kTelemetryLatency;
+        const float scale = continuing ? tracker_.estimated : scaleFor(ctx);
+        if (event.phase == ScrollPhase::Began) lastNativeZoomEnd_ = -1;
         startedAtBase_ = scale <= 1.001f;
         tracker_.begin(scale);
+        tracker_.reported = scaleFor(ctx);
         accum_ = event.phase == ScrollPhase::Began && std::abs(mag) > .0001f ? mag : 0.f;
         ratio_ = 1;
         velocity_ = 0;
@@ -351,7 +381,7 @@ PagePinchResult PagePinchCoordinator::handle(const InputEvent& event, const Page
             beginOverview = true;
         } else {
             mode_ = PagePinchMode::ChromiumZoom;
-            tracker_.begin(scaleFor(ctx));
+            if (!ctx.nativePinchRouting) tracker_.begin(scaleFor(ctx));
             tracker_.cumulativeMag = accum_;
             if (!ctx.nativePinchRouting) {
                 forward(result, mag);
@@ -374,6 +404,10 @@ PagePinchResult PagePinchCoordinator::handle(const InputEvent& event, const Page
     switch (mode_) {
     case PagePinchMode::ChromiumZoom: {
         if (ended) {
+            if (ctx.nativePinchRouting && !ctx.nativeInternalPage &&
+                event.phase == ScrollPhase::Ended && tracker_.estimated > 1.001f &&
+                std::abs(tracker_.estimated - scaleFor(ctx)) > .001f)
+                lastNativeZoomEnd_ = time;
             mode_ = PagePinchMode::Idle;
             result.refreshPageScale = true;
             forward(result, mag);
@@ -424,31 +458,6 @@ PagePinchResult PagePinchCoordinator::handle(const InputEvent& event, const Page
             const float release = time - overshootTime_ > .05 && std::abs(mag) < .0001f ? 0.f : overshootVelocity_;
             finishOvershoot(ctx, release, result);
             if (beganPassed_) forward(result, mag);
-            return result;
-        }
-        const float next = overshootAccum_ + mag;
-        if (next > kExitHysteresis) {
-            const float excess = next - kExitHysteresis;
-            overshootAccum_ = overshootVelocity_ = 0;
-            overshootCurrent_ = 1;
-            result.overshootScale = 1;
-            result.overshootAnchor = overshootAnchor_;
-            resetScaleOnEnd_ = false;
-            tracker_.resume(excess, time);
-            mode_ = PagePinchMode::ChromiumZoom;
-            // The rest of the update already went into unwinding the spring.
-            forward(result, excess);
-            return result;
-        }
-        if (next >= 0) {
-            overshootAccum_ = next;
-            if (overshootCurrent_ < .9999f) {
-                overshootCurrent_ = 1;
-                overshootVelocity_ = 0;
-                overshootTime_ = time;
-                result.overshootScale = 1;
-                result.overshootAnchor = overshootAnchor_;
-            }
             return result;
         }
         overshootTick(mag, time, result);

@@ -4,11 +4,14 @@
 #include "local_extension_install.hpp"
 #include "extension_runtime_mac.hpp"
 #include "cef_surface_mac.hpp"
+#include "download_dock_target.hpp"
 #include "json_lite.hpp"
 #include "notify_live_cases.hpp"
 #include "profile_window_cases.hpp"
 #include "profile_data_cases.hpp"
 #include "page_tool_cases.hpp"
+#include "reader_cases.hpp"
+#include "native_motion_cases.hpp"
 #include "app_link_cases.hpp"
 #include "trackpad_replay.hpp"
 #include <CoreFoundation/CFRunLoop.h>
@@ -7218,6 +7221,8 @@ static int exerciseNativeGestures(SafariumApp& app, Renderer& renderer, const fs
         }
         return draw();
     };
+    if (const auto* mode = std::getenv("SAFARIUM_TEST_NATIVE_GESTURES"); mode && std::string_view(mode) == "motion")
+        return exerciseNativePageMotion(app, renderer, dir, draw);
     if (const auto* mode = std::getenv("SAFARIUM_TEST_NATIVE_GESTURES"); mode && std::string_view(mode) == "previews") {
         const char* shots = std::getenv("SAFARIUM_PREVIEW_SHOTS");
         if (!renderTabPreviews(app, renderer, shots ? fs::path(shots) : dir))
@@ -8640,22 +8645,43 @@ static int exerciseDownloads(SafariumApp& app, Renderer& renderer, const fs::pat
     auto fail = [](const char* reason) { std::cerr << "Downloads: " << reason << '\n'; return 1; };
     if (!page.starts_with("http://127.0.0.1:") || !page.ends_with("/index.html"))
         return fail("Expected isolated loopback server");
+    // In the absence of accessibility coordinates, the icon must still
+    // land in the Dock on this screen, including side and hidden Docks.
+    const lg::Rect screen{-1300, 100, 1200, 900};
+    DownloadDockLayout layout{DownloadDockLayout::Bottom, 48, 10, true, 2, 0};
+    auto bottom = layout.target(screen, lg::Rect{-1300, 170, 1200, 800});
+    ++layout.downloads;
+    auto next = layout.target(screen, screen);
+    if (bottom.y != 135 || next.y != 101 || next.x <= bottom.x || !screen.contains(next))
+        return fail("Incorrect bottom or hidden Dock landing point");
+    layout.side = DownloadDockLayout::Left;
+    auto left = layout.target(screen, lg::Rect{-1230, 100, 1130, 870});
+    layout.side = DownloadDockLayout::Right;
+    auto right = layout.target(screen, lg::Rect{-1300, 100, 1130, 870});
+    if (left.x != -1265 || right.x != -135 || left.y != right.y || !screen.contains(right))
+        return fail("Incorrect side Dock landing point");
+
     const auto root = page.substr(0, page.rfind('/'));
     WebEngine::shared().setDownloadsDirectory(dir.string());
     auto& bar = app.toolbar();
     app.setViewport(1200, 800);
+    bool promptVisible = false, autoAllow = false;
+    Vec2 allowPoint{}, cancelPoint{};
     auto until = [&](auto ready, std::chrono::seconds timeout = 8s) {
         auto deadline = std::chrono::steady_clock::now() + timeout;
         while (std::chrono::steady_clock::now() < deadline) {
             app.tick(.01f);
-            // Chromium can report received bytes while the isolated test
-            // profile is still waiting for its first download permission.
             DrawList frame;
             app.buildDrawList(frame, renderer);
-            if (std::any_of(frame.texts.begin(), frame.texts.end(), [](const auto& label) {
+            promptVisible = std::any_of(frame.texts.begin(), frame.texts.end(), [](const auto& label) {
                 return label.text.starts_with("Do you want to allow downloads on") &&
                        label.text.find("127.0.0.1") != std::string::npos;
-            })) {
+            });
+            if (promptVisible) for (const auto& text : frame.texts) {
+                if (text.text == "Allow") allowPoint = {text.x, text.y};
+                if (text.text == "Cancel") cancelPoint = {text.x, text.y};
+            }
+            if (autoAllow && promptVisible) {
                 auto allow = InputEvent::signal(InputEvent::KeyDown);
                 allow.keyCode = KeyCode::Return;
                 app.onInput(allow);
@@ -8693,10 +8719,71 @@ static int exerciseDownloads(SafariumApp& app, Renderer& renderer, const fs::pat
 
     app.navigateActiveTab(page);
     if (!until(loaded)) return fail("Opener did not load");
+    auto pressDownload = [&](InputEvent::Type type, Vec2 p) {
+        auto ev = InputEvent::signal(type);
+        ev.x = p.x; ev.y = p.y;
+        app.onInput(ev);
+    };
+    auto overlaySize = [&] {
+        DrawList frame;
+        app.buildDrawList(frame, renderer);
+        return frame.uiOverlayRects.size();
+    };
+    app.startDownloadOnActiveTab(root + "/preflight");
+    if (!until([&] { return promptVisible; })) return fail("Missing explicit download prompt");
+    auto escape = InputEvent::signal(InputEvent::KeyDown);
+    escape.keyCode = KeyCode::Escape;
+    app.onInput(escape);
+    if (!until([&] { return !promptVisible; }) || !loaded() || !bar.downloads.entries.empty())
+        return fail("Escape did not cancel an explicit download on its source page");
+
     app.openBackgroundTab(root + "/redirect");
-    if (bar.tabs.size() != 2) return fail("Download tab was not created");
+    const auto background = std::chrono::steady_clock::now() + 350ms;
+    if (!until([&] { return promptVisible || std::chrono::steady_clock::now() >= background; }) ||
+        promptVisible || bar.selected != 0 || !bar.downloads.entries.empty())
+        return fail("Background download showed a prompt or started on the opener");
     app.selectTab(1);
+    if (!until([&] { return promptVisible; }) || !allowPoint.x || !cancelPoint.x)
+        return fail("Missing download permission in the new tab");
+    // Hold the decision through multiple Chromium progress updates.
+    const auto hold = std::chrono::steady_clock::now() + 1200ms;
+    if (!until([&] { return std::chrono::steady_clock::now() >= hold; })) return fail("Permission wait failed");
+    pressDownload(InputEvent::MouseMove, {});
+    auto before = overlaySize();
+    pressDownload(InputEvent::MouseMove, allowPoint);
+    auto allowHover = overlaySize();
+    pressDownload(InputEvent::MouseMove, cancelPoint);
+    auto cancelHover = overlaySize();
+    std::cerr << "Download pending: selected=" << bar.selected << " tabs=" << bar.tabs.size()
+              << " entries=" << bar.downloads.entries.size() << " overlays=" << before << "/"
+              << allowHover << "/" << cancelHover << '\n';
+    if (!promptVisible || bar.selected != 1 || bar.tabs.size() != 2 ||
+        !app.activeWebSlotForTesting().awaitingLinkCommit || !bar.downloads.entries.empty() ||
+        fs::exists(dir / "attachment.bin"))
+        return fail("Pending download started or lost its blank tab before Allow");
+    if (before != allowHover || before != cancelHover) return fail("Hover added a download button background");
+    pressDownload(InputEvent::MouseDown, allowPoint);
+    pressDownload(InputEvent::MouseUp, cancelPoint);
+    if (!until([&] { return promptVisible; }) || !bar.downloads.entries.empty())
+        return fail("Drag off Allow committed the choice");
+    pressDownload(InputEvent::MouseDown, cancelPoint);
+    pressDownload(InputEvent::MouseUp, cancelPoint);
+    if (!until([&] { return !promptVisible && bar.tabs.size() == 1 && loaded(); }) ||
+        !bar.downloads.entries.empty() || fs::exists(dir / "attachment.bin") || !bar.recentlyClosed.empty())
+        return fail("Cancel left a transfer, a file or a download-only tab behind");
+    // Repeat via Chromium's real target=_blank popup path, without
+    // selecting the tab from the test or bypassing the permission sheet.
+    Json args;
+    args["expression"] = "(()=>{const a=document.createElement('a');a.href='/redirect';"
+                         "a.target='_blank';document.body.append(a);a.click();a.remove()})()";
+    args["userGesture"] = true;
+    app.activeWebSlotForTesting().tab->requestPageInfo("Runtime.evaluate", args, [](Json) {});
+    if (!until([&] { return promptVisible; }) || bar.tabs.size() != 2 || bar.selected != 1 ||
+        !app.activeWebSlotForTesting().awaitingLinkCommit || !bar.downloads.entries.empty())
+        return fail("Redirect did not ask in its foreground blank tab");
+    autoAllow = true;
     if (!until(started)) return fail("Redirect did not start a transfer");
+    autoAllow = false;
     if (bar.tabs.size() != 1 || bar.selected != 0 || bar.tabs[0].address != page || !bar.recentlyClosed.empty())
         return fail("Download-only tab was retained or entered Recently Closed");
     app.openHistoryPage();
@@ -9222,6 +9309,75 @@ static int exerciseMenuDismissal(const fs::path& shots) {
                 return fail("History context menu did not fade");
             tick(4);
             if (glass()) return fail("History dismissal left a glass layer");
+
+            for (bool detached : {false, true}) {
+                DownloadPopover::Entry file;
+                file.name = "Archive.zip";
+                file.progress = 1.f;
+                bar.downloads.entries = {file};
+                app.setDownloadsPopoverOpen(true, true);
+                DrawList popup;
+                frame.popupTarget = detached ? &popup : nullptr;
+                frame.popupRoom = detached ? 260.f : 0.f;
+                auto render = [&](int frames = 0) {
+                    do {
+                        popup.clear();
+                        if (frames) app.tick(.025f);
+                        draw();
+                    } while (--frames > 0);
+                };
+                auto& list = detached ? popup : frame;
+                auto findItem = [&](const std::string& name) -> const DrawList::TextCall* {
+                    for (const auto& text : list.texts) if (text.text == name) return &text;
+                    return nullptr;
+                };
+                render(3);
+                const auto* filename = findItem(file.name);
+                if (!filename) return fail("Download missing from popover");
+                auto click = InputEvent::signal(InputEvent::ContextMenu);
+                click.x = filename->x + 5;
+                click.y = filename->y;
+                app.onInput(click);
+                render();
+                const auto* action = findItem("Remove From List");
+                if (!bar.downloads.isContextMenuOpen() || !action)
+                    return fail("Download context menu missing");
+                const auto original = *action;
+                const auto originalFrame = popup.popupFrame;
+                auto escape = InputEvent::signal(InputEvent::KeyDown);
+                escape.keyCode = KeyCode::Escape;
+                app.onInput(escape);
+                render();
+                if (bar.downloads.isContextMenuOpen() || !bar.downloads.isOpen() || !findItem("Remove From List"))
+                    return fail(detached ? "Detached download menu vanished on dismissal" :
+                                           "Attached download menu vanished on dismissal");
+                render(3);
+                const auto* fading = findItem("Remove From List");
+                if (!fading || std::abs(fading->color.w - .5f * original.color.w) > .01f ||
+                    fading->x != original.x || fading->y != original.y || !findItem(file.name) ||
+                    (detached && (popup.popupIgnoresMouse || popup.popupFrame.w < originalFrame.w ||
+                                  popup.popupFrame.h < originalFrame.h)))
+                    return fail("Download menu did not fade in place over an interactive popover");
+                render(4);
+                if (findItem("Remove From List") || !findItem(file.name))
+                    return fail("Download menu survived dismissal or closed the popover");
+                app.onInput(click);
+                render();
+                if (!bar.downloads.isContextMenuOpen()) return fail("Could not reopen download context menu");
+                auto outside = InputEvent::signal(InputEvent::MouseDown);
+                outside.x = 20; outside.y = 380;
+                app.onInput(outside);
+                outside.type = InputEvent::MouseUp;
+                app.onInput(outside);
+                render();
+                if (!findItem("Remove From List")) return fail("Outside click skipped download menu dismissal");
+                render(7);
+                if (findItem("Remove From List")) return fail("Outside click left a stale menu");
+                app.setDownloadsPopoverOpen(false, true);
+                frame.popupTarget = nullptr;
+                frame.popupRoom = 0;
+                draw();
+            }
         }
         return 0;
     });
@@ -9589,6 +9745,7 @@ int main(int argc, char** argv) {
             if (std::getenv("SAFARIUM_TEST_PROGRESS_ONLY")) return exerciseProgressBarStability(app, renderer);
             if (std::getenv("SAFARIUM_TEST_NESTED_SCROLL_ONLY")) return exerciseNestedScrolling(app, page, renderer);
             if (const char* url = std::getenv("SAFARIUM_FIXTURE_URL")) {
+                if (std::getenv("SAFARIUM_TEST_READER_ONLY")) return exerciseReader(app, url);
                 if (std::getenv("SAFARIUM_TEST_APP_LINKS")) return exerciseAppLinks(app, renderer, url);
                 if (std::getenv("SAFARIUM_TEST_PROFILE_DATA")) return exerciseProfileWebsiteData(app, renderer, url);
                 if (std::getenv("SAFARIUM_TEST_DOWNLOADS_ONLY")) return exerciseDownloads(app, renderer, dir, url);

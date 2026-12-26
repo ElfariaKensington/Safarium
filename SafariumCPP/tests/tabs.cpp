@@ -3137,8 +3137,9 @@ int main(int argc, char** argv) {
                               enterJs.find("translate3d(0,calc(100vh + 48px),0)") != std::string::npos &&
                               enterJs.find("sr-open") != std::string::npos &&
                               enterJs.find("safarium-reader-controls") == std::string::npos &&
-                              exitJs.find("sr-exiting") != std::string::npos &&
-                              exitJs.find("transitionend") != std::string::npos &&
+                              enterJs.find("sr-exiting") != std::string::npos &&
+                              enterJs.find("transitionend") != std::string::npos &&
+                              exitJs.find("__safariumReader?.hide(false)") != std::string::npos &&
                               themeJs.find("__safariumReaderSetTheme('sepia')") != std::string::npos &&
                               fontJs.find("__safariumReaderSetFont('georgia')") != std::string::npos &&
                               darkJs.find("__safariumReaderSetDark(true)") != std::string::npos,

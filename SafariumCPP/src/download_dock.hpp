@@ -20,7 +20,7 @@ struct DownloadDockItem {
 void setDownloadDockCancelHandler(std::function<void(uint32_t)> handler);
 // The macOS implementation queues these values on the main thread after the CEF callback returns.
 void beginDownloadDockFlight(DownloadDockItem item, float originXPt, float originYPt,
-                             float toolbarXPt, float toolbarYPt, void* nativeWindowHandle);
+                             void* nativeWindowHandle);
 void pollDownloadDockFlights();
 void syncDownloadDockProgress(DownloadDockItem item);
 void finishDownloadDockProgress(uint32_t id, std::string finalPath, bool success);

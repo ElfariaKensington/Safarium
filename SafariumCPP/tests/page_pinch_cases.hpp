@@ -210,6 +210,38 @@ inline void runPagePinchTests() {
     check(result.forwardToPage && near(result.forwardMagnification, residual + .1f - .008f),
           "Reversal spends only the unused part of the event on native zoom");
     step(ScrollPhase::Ended, 0);
+
+    pinch.reset();
+    ctx.pageScale = 1;
+    ctx.currentOvershootScale = PagePinchCoordinator::overshootScale(-.08f);
+    result = step(ScrollPhase::Began, .2f);
+    check(result.overshootScale && near(*result.overshootScale, 1) &&
+          result.forwardToPage && near(result.forwardMagnification, .2f - .08f - .008f),
+          "The first sample of a spring regrab can carry the entire zoom");
+    step(ScrollPhase::Ended, 0);
+
+    // A second contact can arrive before the renderer has reported the
+    // last zoom. Reversing must not open the tab grid or double-count travel.
+    for (float report : {1.f, 1.1f, 1.21f}) {
+        pinch.reset();
+        ctx.pageScale = 1;
+        ctx.currentOvershootScale = 1;
+        step(ScrollPhase::Began, 0);
+        step(ScrollPhase::Changed, .1f);
+        step(ScrollPhase::Changed, .1f);
+        step(ScrollPhase::Ended, 0);
+        ctx.pageScale = report;
+        step(ScrollPhase::Began, 0);
+        result = step(ScrollPhase::Changed, -.15f);
+        check(result.forwardToPage && !result.overview && !result.overshootScale,
+              "A back-to-back pinch inherits the zoom still in flight");
+        result = step(ScrollPhase::Changed, -.1f);
+        check(result.overshootScale && near(*result.overshootScale,
+              PagePinchCoordinator::overshootScale(1.21f * .85f * .90f - 1)),
+              "Back-to-back pinches agree on the actual crossing");
+        step(ScrollPhase::Ended, 0);
+    }
+    pinch.reset();
     ctx.nativePinchRouting = false;
     ctx.pageScale = 1;
 
@@ -224,6 +256,17 @@ inline void runPagePinchTests() {
           "A paused overshoot release discards stale velocity");
     ctx.currentOvershootScale = 1;
     PageOvershootSpring spring;
+    spring.snap(.943f);
+    spring.release(0);
+    spring.observeViewport(1.139f, true);
+    spring.step(1.f / 120);
+    spring.observeViewport(1.f, true);
+    spring.observeViewport(1.f, false);
+    check(spring.returning && spring.value > .943f && spring.value < .95f,
+          "An intermediate compositor report cannot cancel the release frame");
+    spring.observeViewport(2.5f, false);
+    check(!spring.returning && spring.value == 1,
+          "A confirmed external zoom supersedes a returning pinch");
     spring.snap(.82f);
     spring.release(20.f);
     float current=spring.value;

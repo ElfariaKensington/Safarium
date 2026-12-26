@@ -9,7 +9,7 @@
 
 namespace safarium {
 
-enum class AIFeature { DescribedExtension, NotifyMe };
+enum class AIFeature { DescribedExtension, NotifyMe, Reader };
 enum class AIProvider { Antigravity, ClaudeCode, Codex, OpenAI, Claude, Gemini, Compatible, Local };
 
 struct AIProviderInfo {

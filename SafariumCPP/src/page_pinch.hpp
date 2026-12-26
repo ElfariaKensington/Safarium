@@ -12,6 +12,7 @@ struct PageOvershootSpring {
     float displacement = 0, velocity = 0, elapsed = 0;
     bool returning = false;
     void snap(float scale);
+    void observeViewport(float scale, bool pinching);
     void release(float speed);
     void step(float dt);
 };
@@ -87,6 +88,7 @@ private:
 
     PagePinchMode mode_ = PagePinchMode::Idle;
     ScaleTracker tracker_;
+    double lastNativeZoomEnd_ = -1;
     bool beganPassed_ = false, startedAtBase_ = true, resetScaleOnEnd_ = false;
     bool hasPhysicalContacts_ = false, pendingPhysicalEnd_ = false;
     int physicalContacts_ = 0;

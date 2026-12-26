@@ -308,7 +308,11 @@ public:
     virtual void setPageScale(float scale) = 0;
     virtual void sendPinch(WebPinchPhase phase, float x, float y, float factor = 1.f,
                            WebPinchRoute route = WebPinchRoute::WheelFirst) = 0;
-    virtual void requestPageInfo(const std::string& method, const Json& args, std::function<void(Json)> done) = 0;
+    // Only window-independent callbacks may survive a tab transfer. Reader
+    // also keeps one promise open until the next user action or dismissal.
+    enum class RequestScope { Window, Tab, ReaderAction };
+    virtual void requestPageInfo(const std::string& method, const Json& args, std::function<void(Json)> done,
+                                 RequestScope scope = RequestScope::Window) = 0;
     virtual void expirePageRequests() = 0;
     virtual void setColorScheme(bool dark) = 0;
     virtual void setAudioMuted(bool muted) = 0;
