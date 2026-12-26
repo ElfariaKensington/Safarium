@@ -432,6 +432,9 @@ inline void runElasticScrollTests() {
             engine.triggerSpaceScroll(sign, true, false, line, 12);
             check(!engine.isAnimatingRubberBand(), "Key repeat rearmed at the same edge");
             engine.triggerSpaceScroll(sign, false, false, line, 12.1);
+            // Key dispatch and the next animation tick can share a run-loop turn.
+            engine.stepAnimation(12.100010);
+            check(engine.isAnimatingRubberBand(), "The first tick mistook a launching keyboard bounce for rest");
             engine.stepAnimation(12.15);
             check(sign * engine.overscrollY() > 5 && ended == 1, "A fresh key tap at the edge must bounce without a wheel event");
             engine.triggerSpaceScroll(-sign, false, false, line, 12.16);

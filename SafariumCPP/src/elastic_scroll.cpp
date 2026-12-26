@@ -299,10 +299,11 @@ void ElasticScrollEngine::stepAnimation(double now) {
     if (idleAt_ > 0 && now >= idleAt_) letGo(idleAt_);
     if (!release_) return;
     const auto s = *release_;
-    // A keyboard impact starts at zero displacement with outward velocity.
-    if (!s.origin && now <= s.start && !reducedMotion) return;
     offset_ = elasticDelta(s.origin, -s.speed, now - s.start);
-    if (std::abs(offset_) < .05f || reducedMotion) {
+    // A keyboard impact starts at zero. Its displacement grows until
+    // t = 1/rate, even if the first sample is below the settle threshold.
+    const bool launching = s.origin == 0 && now - s.start < 1. / rate;
+    if ((!launching && std::abs(offset_) < .05f) || reducedMotion) {
         offset_ = 0;
         release_.reset();
     }
