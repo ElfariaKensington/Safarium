@@ -6,13 +6,14 @@ function element(tag, id) {
   return node;
 }
 
+// The page may have replaced the article while the old sheet was closing.
+const candidate = findReaderCandidate();
+if (!candidate.available || !candidate.root) return false;
 const existing = window.__safariumReader;
 if (existing?.overlay.isConnected) {
   existing.show(prefs);
   return true;
 }
-const candidate = findReaderCandidate();
-if (!candidate.available || !candidate.root) return false;
 const {article, heading, body} = extractArticle(candidate.root);
 if (!body.textContent.trim()) return false;
 

@@ -46,6 +46,7 @@ void ReaderSession::open(std::string url, std::string script) {
                 auto reader = weak.lock();
                 if (!reader) return;
                 if (!reply.get("result").get("value").asBool()) { reader->failed_ = true; return; }
+                reader->opened_ = true;
                 reader->watch();
             }, WebTab::RequestScope::Tab);
             if (!session->pendingUpdates_.empty()) {

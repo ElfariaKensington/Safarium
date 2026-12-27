@@ -991,20 +991,29 @@ void SafariumApp::pageMagnify(const InputEvent& event) {
         if (result.forwardToPage) {
             const bool overlay = slot.viewport.viewportOverlay || slot.domFixedOverlay;
             if (event.phase == ScrollPhase::Began && ctx.nativePinchRouting && slot.frame &&
-                !overlay && !webFullscreen_ && !bar_.favoritesBarVisible && !stripHeight_) {
-                if (settingsStore_.data().refractiveGlassToolbar) {
-                    ToolbarGlassBacking::FrameParams bp;
-                    bp.slotId = slot.slotId;
-                    bp.navRevision = slot.navigationRevision;
-                    bp.zoomPercent = zoomPercent_;
-                    bp.webR = webBounds();
-                    bp.pixelScale = slot.lastResizeScale > 0 ? slot.lastResizeScale : webDeviceScale();
-                    bp.overshootScale = std::min(1.f, overshoot_.value);
-                    bp.underToolbar = true;
-                    bp.pinching = true;
-                    bp.viewport = slot.viewport;
-                    toolbarGlassBacking_.beginPinch(slot.frame, bp);
+                !overlay && !slot.readerMode && !webFullscreen_) {
+                ToolbarGlassBacking::FrameParams bp;
+                bp.slotId = slot.slotId;
+                bp.navRevision = slot.navigationRevision;
+                bp.zoomPercent = zoomPercent_;
+                bp.webR = webBounds();
+                bp.pixelScale = slot.lastResizeScale > 0 ? slot.lastResizeScale : webDeviceScale();
+                bp.overshootScale = std::min(1.f, overshoot_.value);
+                bp.underToolbar = true;
+                bp.pinching = true;
+                bp.viewport = slot.viewport;
+#ifdef __APPLE__
+                // A second gesture may arrive before the previous capture is decoded.
+                if (slot.tab->hasNativeChildView() && slot.frame.hasNativeSurface()) {
+                    const auto captured = macCaptureViewport(*slot.frame.nativeSurface());
+                    if (captured.scale > 0) {
+                        bp.viewport.x = captured.x;
+                        bp.viewport.y = captured.y;
+                        bp.viewport.scale = captured.scale;
+                    }
                 }
+#endif
+                toolbarGlassBacking_.beginPinch(slot.frame, bp);
             }
             // Lightbox images can zoom directly on the compositor without
             // waiting for the feed's wheel handlers on every sample.

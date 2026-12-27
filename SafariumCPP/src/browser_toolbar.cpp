@@ -1501,6 +1501,7 @@ void BrowserToolbar::send(Action a, int i) {
 }
 void BrowserToolbar::cancel() {
     down_ = {};
+    pagePressConsumed_ = false;
     gesture_ = SelectionGesture::None;
     dragging_ = false;
     standaloneDragCancelled_ = false;
@@ -1528,6 +1529,7 @@ Rect BrowserToolbar::selectionRect() const {
 }
 void BrowserToolbar::beginSwitch(int i) {
     if (selected == i) return;
+    cancelPagePress();
     dismissTabPreview();
     previousPill_ = selectionRect();
     departing_ = -1;
@@ -2245,6 +2247,7 @@ bool BrowserToolbar::input(const InputEvent &e) {
         return false;
     }
     if (e.type == E::PointerLeave) {
+        cancelPagePress();
         dismissTabPreview();
         if (down_.part == Part::Tab) return true;
         dwell_ = 0;
@@ -2430,13 +2433,6 @@ bool BrowserToolbar::input(const InputEvent &e) {
             if (e.shift) gesture_ = SelectionGesture::Range;
             else if (e.cmd || e.ctrl) gesture_ = SelectionGesture::Toggle;
         }
-        if ((h.part == Part::Page || h.part == Part::DistractionBadge) && !pageItems.empty()) {
-            editing_ = false;
-            activate(h);
-            menu_.trackOpeningPress(mouse_);
-            updateButtonTracking(0);
-            return true;
-        }
         if (h.part == Part::Translate && (prepareTranslateMenu || !translateItems.empty())) {
             editing_ = false;
             activate(h);
@@ -2458,6 +2454,7 @@ bool BrowserToolbar::input(const InputEvent &e) {
         return h.part != Part::Empty || (dismissingAddress && mouse_.y < safarium::Metrics::kToolbarHeight);
     }
     if (e.type == E::MouseMove) {
+        if (h != down_) cancelPagePress();
         if (down_.part == Part::Editor) edit_.handleMouseDrag(e.x, time_);
         const bool tabPress = down_.part == Part::Tab;
         const bool tabMoved = tabPress && (mouse_ - origin_).lenSq() > 25;
@@ -2517,6 +2514,7 @@ bool BrowserToolbar::input(const InputEvent &e) {
     }
     if (e.type == E::MouseUp) {
         auto pressed = down_;
+        const bool consumed = pagePressConsumed_;
         auto gesture = gesture_;
         bool drag = dragging_;
         bool addressDrag = standaloneDragCancelled_;
@@ -2543,7 +2541,7 @@ bool BrowserToolbar::input(const InputEvent &e) {
         cancel();
         hover_ = h;
         updateButtonTracking(0);
-        if (addressDrag) return true;
+        if (addressDrag || consumed) return true;
         if (drag) {
             if (!detached) {
                 moveTab(pressed.i, to);
@@ -3012,7 +3010,11 @@ void BrowserToolbar::tick(float dt) {
         hold_ += dt;
         const bool crossedDeadline = previousHold < longPressDelay && hold_ >= longPressDelay;
         const auto* group = actionGroupFor(down_.part);
-        if (crossedDeadline && group && group->cell(down_.i).inset(-4).contains(mouse_)) {
+        if (crossedDeadline && down_.part == Part::Page && !pagePressConsumed_ &&
+            down_.i == selected && hit(mouse_) == down_ && onReaderHold) {
+            // Capture the release even if Reader moves the button to the other end of the field.
+            if (onReaderHold()) cancelPagePress();
+        } else if (crossedDeadline && group && group->cell(down_.i).inset(-4).contains(mouse_)) {
             if (actionItem(down_) == CustomToolbarItem::newTab) {
                 cancel();
                 openRecent();

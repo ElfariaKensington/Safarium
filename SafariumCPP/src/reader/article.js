@@ -118,7 +118,10 @@ function extractArticle(root) {
           collect(label, block);
         } else if (label) {
           const summary = element('summary');
-          summary.textContent = label.textContent.trim() || 'Details';
+          // Comment headings can include inline scripts and hidden controls.
+          // Filter their descendants before flattening the disclosure label.
+          inline(label, summary);
+          summary.textContent = summary.textContent.trim() || 'Details';
           block.append(summary);
         }
         block.open = node.open;
@@ -159,8 +162,7 @@ function extractArticle(root) {
           tag = 'p';
         }
         block = element(tag);
-        if (tag === 'pre') block.textContent = node.textContent;
-        else if (node.localName === 'a') {
+        if (node.localName === 'a') {
           const a = safeLink(node);
           if (a) { inline(node, a); block.append(a); }
         } else inline(node, block);

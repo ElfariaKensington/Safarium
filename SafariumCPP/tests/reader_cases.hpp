@@ -6,7 +6,7 @@
 
 namespace safarium {
 
-inline int exerciseReader(SafariumApp& app, const std::string& fixture) {
+inline int exerciseReader(SafariumApp& app, lg::Renderer& renderer, const std::string& fixture) {
     using namespace std::chrono_literals;
     using Clock = std::chrono::steady_clock;
     auto fail = [](const char* text) { std::cerr << "Reader: " << text << '\n'; return 1; };
@@ -66,9 +66,58 @@ inline int exerciseReader(SafariumApp& app, const std::string& fixture) {
         return true;
     };
 
+    auto& bar = app.toolbar();
+    auto draw = [&] { lg::DrawList frame; app.buildDrawList(frame, renderer); return frame; };
+    auto pointer = [&](lg::InputEvent::Type type, lg::Vec2 at) {
+        auto event = lg::InputEvent::signal(type);
+        event.x = at.x; event.y = at.y;
+        app.onInput(event);
+    };
+    auto pageButton = [&] {
+        draw();
+        const auto tab = bar.captureVisualTabRects().at(bar.selected);
+        const bool trailing = bar.tabLayout == "compact" || bar.tabs[bar.selected].readerActive;
+        return lg::Vec2{trailing ? tab.right() - 20.f : tab.x + 20.f, tab.center().y};
+    };
+    auto holdPage = [&] {
+        const auto at = pageButton();
+        pointer(lg::InputEvent::MouseMove, at);
+        pointer(lg::InputEvent::MouseDown, at);
+        for (int i = 0; i < 40; ++i) pump();
+        return at;
+    };
+    // Exercise the real Page menu and the rendered press state before
+    // verifying that release actually opens the isolated Reader document.
+    auto pressShowReader = [&] {
+        const auto button = pageButton();
+        for (auto type : {lg::InputEvent::MouseMove, lg::InputEvent::MouseDown, lg::InputEvent::MouseUp})
+            pointer(type, button);
+        if (!bar.menuOpen()) return false;
+        delay(350ms);
+        const auto menu = draw();
+        for (const auto& label : menu.texts) {
+            if (label.text != "Show Reader") continue;
+            lg::Vec2 at{label.x + 8.f, label.y};
+            pointer(lg::InputEvent::MouseDown, at);
+            const auto pressed = draw();
+            bool dimmed = false;
+            for (const auto& text : pressed.texts)
+                if (text.text == label.text && text.color.w < label.color.w) dimmed = true;
+            if (!dimmed || app.isReaderModeActive() || !bar.menuOpen()) return false;
+            pointer(lg::InputEvent::MouseMove, {10, 900});
+            pointer(lg::InputEvent::MouseUp, {10, 900});
+            if (app.isReaderModeActive() || !bar.menuOpen()) return false;
+            pointer(lg::InputEvent::MouseDown, at);
+            pointer(lg::InputEvent::MouseUp, at);
+            return !bar.menuOpen();
+        }
+        return false;
+    };
     app.navigateActiveTab(root + "/reader");
-    if (!wait([&]{return !app.isActiveWebLoading() && app.isReaderModeAvailable();}, 10s) ||
-        !app.toggleReaderMode() || !opened()) return fail("Article did not open");
+    if (!wait([&]{return !app.isActiveWebLoading() && app.isReaderModeAvailable();}, 10s))
+        return fail("Reader did not become available");
+    if (!pressShowReader()) return fail("Show Reader press, drag-off or release failed");
+    if (!opened()) return fail("Article did not open");
     auto layout = evaluate(R"JS((()=>{
         const r=window.__safariumReader, a=r.article, sheet=a.parentNode.getBoundingClientRect();
         const p=getComputedStyle(a.querySelector('p')), title=getComputedStyle(a.querySelector('h1'));
@@ -82,6 +131,12 @@ inline int exerciseReader(SafariumApp& app, const std::string& fixture) {
         layout.aval[5].sval != "36px" || layout.aval[6].sval != "rgb(26, 26, 26)" ||
         layout.aval[7].asInt() != 58 || layout.aval[8].sval != "Look closely" || layout.aval[9].asInt() != 1)
         return fail("Site styling, numbering or geometry leaked into Reader");
+    if (!evaluate(R"JS((()=>{
+        const thread=window.__safariumReader.article.querySelector('details');
+        return thread.open && thread.querySelector('summary').textContent==='Field notes' &&
+               thread.querySelector('p').textContent==='A crab hid beneath the rocks.' &&
+               thread.querySelector('pre').textContent==='const count = 2;';
+    })())JS").asBool()) return fail("Reader leaked scripts or lost visible comment text");
     if (!evaluate("!window.__safariumReader && !document.querySelector('#safarium-reader-scroll').shadowRoot",
                   false).asBool()) return fail("The site can see Reader internals");
     app.setDarkMode(true, true);
@@ -112,17 +167,75 @@ inline int exerciseReader(SafariumApp& app, const std::string& fixture) {
                         "document.documentElement.style.overflowY==='auto' && "
                         "document.documentElement.style.getPropertyPriority('overflow-y')==='important'", false).asBool();
     };
-    if (app.toggleReaderMode() || !wait(removed, 3s)) return fail("Exit did not restore document scrolling");
-    if (!app.toggleReaderMode() || !opened() || !click() || !label("Summarizing… Cancel"))
-        return fail("Could not reopen Reader");
+    const auto closeAt = holdPage();
+    if (app.isReaderModeActive() || bar.menuOpen() || !wait(removed, 3s))
+        return fail("Holding the active Reader icon did not close the sheet before release");
+    pointer(lg::InputEvent::MouseUp, closeAt);
+    if (bar.menuOpen() || app.isReaderModeActive() || bar.capturesPointer())
+        return fail("Releasing the Reader icon opened a menu or retained the press");
+    const auto held = holdPage();
+    if (bar.menuOpen() || !opened() || !app.isReaderModeActive())
+        return fail("Holding Page did not open Reader before release");
+    pointer(lg::InputEvent::MouseUp, held);
+    if (bar.menuOpen() || !app.isReaderModeActive() || !click() || !label("Summarizing… Cancel"))
+        return fail("Release interrupted Reader or opened the Page menu");
     delay(200ms);
+    const auto host = BrowserSettingsStore::normalizeHost(root);
+    auto settings = app.settingsStore().siteSettingsForHost(host);
+    settings.readerAuto = true;
+    app.settingsStore().setSiteSettingsForHost(host, settings);
     app.navigateActiveTab(fixture);
+    if (app.isReaderModeAvailable() || app.toggleReaderMode()) return fail("Navigation reused the old article");
     if (!wait([&]{return !app.isActiveWebLoading() && !slot().reader && !app.isReaderModeActive() &&
                          app.toolbar().tabs[app.toolbar().selected].title == "Local test";}, 6s))
         return fail("Navigation kept a running summary");
     delay(1600ms);
     if (!evaluate("!document.querySelector('#safarium-reader-overlay') && document.title==='Local test'", false).asBool())
         return fail("Old reply changed a new document");
+    auto readerShortcut = [&] {
+        auto shortcut = lg::InputEvent::signal(lg::InputEvent::KeyDown);
+        shortcut.cmd = shortcut.shift = true;
+        shortcut.ch = 'r';
+        app.onInput(shortcut);
+    };
+    auto unsupported = [&] {
+        if (app.isReaderModeAvailable() || app.isReaderModeActive() || slot().reader) return false;
+        const auto at = holdPage();
+        if (slot().reader || bar.menuOpen()) return false;
+        pointer(lg::InputEvent::MouseUp, at);
+        if (!bar.menuOpen()) return false;
+        for (const auto& item : bar.pageItems)
+            if (item.id == 14 && (!item.hidden || item.enabled)) return false;
+        bar.closeMenu();
+        bar.onPageItem(14);
+        if (slot().reader || app.toggleReaderMode()) return false;
+        readerShortcut();
+        return !slot().reader && !app.isReaderModeActive() && !bar.tabs[bar.selected].readerActive;
+    };
+    if (!unsupported()) return fail("Non-article allowed Reader");
+    app.navigateActiveTab(root + "/reader-error");
+    if (!wait([&]{return !app.isActiveWebLoading() && bar.tabs[bar.selected].title == "Local article";}, 6s) ||
+        !unsupported()) return fail("HTTP error page with article markup allowed Reader");
+    app.navigateActiveTab(root + "/reader");
+    if (!opened() || !app.isReaderModeActive()) return fail("Automatic Reader did not open a supported article");
+    settings.readerAuto = false;
+    app.settingsStore().setSiteSettingsForHost(host, settings);
+    readerShortcut();
+    if (app.isReaderModeActive() || !wait(removed, 3s)) return fail("Reader shortcut did not close the article");
+    readerShortcut();
+    if (!opened() || !app.isReaderModeActive()) return fail("Reader shortcut did not reopen the article");
+    if (app.toggleReaderMode() || !wait(removed, 3s)) return fail("Could not exit Reader after shortcut");
+    if (!evaluate("document.querySelector('article').remove(); true", false).asBool())
+        return fail("Could not remove the live article");
+    const auto stale = holdPage();
+    pointer(lg::InputEvent::MouseUp, stale);
+    if (app.isReaderModeActive() || !wait([&]{return !slot().reader;}, 3s) ||
+        app.isReaderModeAvailable() || bar.menuOpen() ||
+        !evaluate("!document.querySelector('#safarium-reader-overlay')", false).asBool())
+        return fail("A stale availability result activated Reader");
+    app.navigateActiveTab(fixture);
+    if (!wait([&]{return !app.isActiveWebLoading() && bar.tabs[bar.selected].title == "Local test";}, 6s))
+        return fail("Could not leave the changed document");
     app.navigateActiveTab(root + "/reader");
     if (!wait([&]{return !app.isActiveWebLoading() && app.isReaderModeAvailable();}, 10s) ||
         !app.toggleReaderMode()) return fail("Could not reopen the article");

@@ -18,6 +18,7 @@ public:
     void update(const std::string& script);
     void close(bool reducedMotion);
     bool failed() const { return failed_; }
+    bool opened() const { return opened_; }
     int context() const { return context_; }
 
 private:
@@ -30,6 +31,6 @@ private:
     std::shared_ptr<AICompletion> completion_;
     std::string pendingUpdates_;
     int context_ = 0, serial_ = 0;
-    bool failed_ = false;
+    bool failed_ = false, opened_ = false;
 };
 } // namespace safarium

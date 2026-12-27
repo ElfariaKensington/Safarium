@@ -46,7 +46,10 @@ these pools will be connected to the ocean once again.</p>
 reflections changed and it became easier to see below the surface.</p>
 <ol><li><span>1</span><strong>Look closely</strong></li><li>Leave the shells in place</li></ol>
 <div class="promo-redeem"><a href="/promo">Extra action</a></div>
-<details><summary>Field notes</summary><p>A crab hid beneath the rocks.</p></details>
+<details open><summary><strong>Field notes</strong><span><script>(() => {
+  window.SML && SML.load(["widget"], "en-US", "auto");
+})();</script><span hidden>Hidden content</span></span></summary>
+<p>A crab hid beneath the rocks.</p><pre><code>const count = 2;</code><script>void "widget"</script></pre></details>
 <p>Our last stop was a sheltered pool by the sand. We returned along the
 beach just as the first waves reached the edge of the trail.</p>
 <p hidden>Hidden content</p>
@@ -58,8 +61,8 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
     def do_GET(self):
-        if self.path == "/reader":
-            self.send_response(200)
+        if self.path in ("/reader", "/reader-error"):
+            self.send_response(200 if self.path == "/reader" else 404)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(READER_PAGE)))
             self.send_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; font-src data:")
@@ -126,7 +129,7 @@ class Handler(BaseHTTPRequestHandler):
         if "article" in data:
             article = data["article"]
             if (set(data) != {"article", "title"} or data["title"] != "Exploring a tide pool"
-                    or "low tide" not in article or "Outside the story" in article
+                    or "low tide" not in article or "Outside the story" in article or "widget" in article
                     or "Hidden content" in article or "Extra action" in article or "<strong>" in article):
                 self.server.reader_failed = True
                 self.send_error(400)

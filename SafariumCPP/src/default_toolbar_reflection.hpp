@@ -3,6 +3,7 @@
 #include "renderer.hpp"
 #include <algorithm>
 #include <cmath>
+#include <optional>
 
 namespace safarium {
 
@@ -74,7 +75,7 @@ public:
     bool animating() const { return stripDirty_ || colorAnimating_; }
 
     void update(float now, Color& top, const lg::Image& strip,
-                lg::Rect bounds, lg::DrawList& out) {
+                lg::Rect bounds, lg::DrawList& out, std::optional<bool> fixedAppearance = {}) {
         const float dt = now - lastTime_;
         const bool snap = lastTime_ < 0 || dt < 0;
         // Time asleep before a new sample arrived is not animation time.
@@ -86,6 +87,7 @@ public:
             return v <= .04045f ? v / 12.92f : std::pow((v + .055f) / 1.055f, 2.4f);
         };
         auto useDarkAppearance = [&](Color value) {
+            if (fixedAppearance) return *fixedAppearance;
             const float luma = .2126f * linear(value.x) + .7152f * linear(value.y) + .0722f * linear(value.z);
             return luma < (snap ? .18f : dark_ ? .22f : .145f);
         };

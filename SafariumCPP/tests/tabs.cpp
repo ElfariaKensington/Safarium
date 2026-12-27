@@ -7,6 +7,7 @@
 #include "default_toolbar_reflection.hpp"
 #include "video_overlay_cases.hpp"
 #include "reader_mode.hpp"
+#include "reader_menu_button.hpp"
 #include "pip_overlay_cases.hpp"
 #include "page_translate_cases.hpp"
 #include "swipe_navigation_cases.hpp"
@@ -1529,8 +1530,55 @@ int main(int argc, char** argv) {
             tb.pageLoading = false;
             tb.pageItems = {{"Reload Page", 1}};
             x = tb.tabLayout == "compact" ? tabControls(tab).page : tab.x + 20;
-            check(!pressed(InputEvent::MouseDown, x) && tb.menuOpen() && !pressed(InputEvent::MouseUp, x),
-                  "Page menu opens without a circular background behind the three lines");
+            int prepared = 0;
+            tb.preparePageMenu = [&] { ++prepared; };
+            pressed(InputEvent::MouseDown, x);
+            pressed(InputEvent::MouseMove, tab.center().x);
+            pressed(InputEvent::MouseUp, tab.center().x);
+            check(!tb.menuOpen() && !prepared, "Releasing away from Page Menu cancels the press");
+            pressed(InputEvent::MouseDown, x);
+            pressed(InputEvent::Cancel, x);
+            pressed(InputEvent::MouseUp, x);
+            check(!tb.menuOpen() && !prepared, "Cancelled Page Menu presses cannot activate");
+            int holds = 0;
+            tb.onReaderHold = [&] { ++holds; return true; };
+            for (bool reduced : {false, true}) {
+                tb.setReducedMotion(reduced);
+                const int before = holds;
+                pressed(InputEvent::MouseDown, x);
+                tb.tick(.30f);
+                check(holds == before && !tb.menuOpen(), "Reader waits for the hold threshold");
+                tb.tick(.05f);
+                check(holds == before + 1 && tb.capturesPointer(), "Holding Page opens Reader before release");
+                tb.tick(.6f);
+                pressed(InputEvent::MouseUp, x);
+                check(holds == before + 1 && !tb.capturesPointer() && !prepared && !tb.menuOpen(),
+                      "Reader consumes exactly one press without opening Page Menu");
+                pressed(InputEvent::MouseDown, x);
+                pressed(InputEvent::MouseMove, tab.center().x);
+                pressed(InputEvent::MouseMove, x);
+                tb.tick(.5f);
+                pressed(InputEvent::MouseUp, x);
+                pressed(InputEvent::MouseDown, x);
+                pressed(InputEvent::Cancel, x);
+                tb.tick(.5f);
+                pressed(InputEvent::MouseUp, x);
+                check(holds == before + 1 && !prepared, "Leaving the button or cancelling disarms the hold");
+                tb.tabs[tb.selected].readerActive = true;
+                const float activeX = tab.right() - 18.f;
+                pressed(InputEvent::MouseDown, activeX);
+                tb.tick(.36f);
+                check(holds == before + 2 && tb.capturesPointer(), "Holding the active Reader icon requests exit");
+                tb.tabs[tb.selected].readerActive = false;
+                tb.tick(.5f);
+                pressed(InputEvent::MouseUp, activeX);
+                check(holds == before + 2 && !tb.capturesPointer() && !prepared && !tb.menuOpen(),
+                      "Closing Reader consumes release even when the icon moves");
+            }
+            tb.setReducedMotion(false);
+            check(!pressed(InputEvent::MouseDown, x) && !tb.menuOpen() && !prepared &&
+                  !pressed(InputEvent::MouseUp, x) && tb.menuOpen() && prepared == 1,
+                  "Page menu opens once on release without a circular background behind the three lines");
             for (int i = 0; i < 60; ++i) tb.tick(1.f / 60);
             DrawList page;
             tb.draw(ctx, page, renderer, nullptr, true);
@@ -3190,6 +3238,201 @@ int main(int argc, char** argv) {
                             if (rc.clipRect.w > 20.f && rc.clipRect.w <= 40.f && rc.fillColor.w > 0.8f) sawRightCap = true;
                         }
                         check(sawRightCap, "Active Reader mode draws the right-end gray Reader cap in the address pill");
+
+                        // 11) Page Menu Show/Hide Reader button press, drag-off, cancel, margin, and keyboard activation.
+                        {
+                            auto cmdRect = [](const UIRectCmdGPU& cmd) -> Rect {
+                                return {cmd.x, cmd.y, cmd.w, cmd.h};
+                            };
+                            auto colorNear = [](Vec4 a, Vec4 b) {
+                                return std::abs(a.x - b.x) < 1e-4f && std::abs(a.y - b.y) < 1e-4f &&
+                                       std::abs(a.z - b.z) < 1e-4f && std::abs(a.w - b.w) < 1e-4f;
+                            };
+                            auto makePtr = [](InputEvent::Type type, Vec2 pt) {
+                                InputEvent ev = InputEvent::signal(type);
+                                ev.x = pt.x;
+                                ev.y = pt.y;
+                                return ev;
+                            };
+                            auto drawReaderMenu = [&](ContextMenu& menu, bool dark) {
+                                ElementContext ctx{};
+                                ctx.vpW = 1000.f;
+                                ctx.vpH = 700.f;
+                                ctx.darkMode = dark;
+                                DrawList dl;
+                                menu.draw(ctx, dl, &dummy);
+                                return dl;
+                            };
+                            auto openReaderPopover = [&](bool dark, bool readerActive, int& activations,
+                                                         std::shared_ptr<safarium::ReaderMenuButtonState> state) {
+                                ContextMenu menu;
+                                menu.style.animates = false;
+                                ContextMenu::Item item;
+                                item.id = 14;
+                                safarium::configureReaderMenuItem(item, readerActive, true, true, state,
+                                                                  [&]() { ++activations; });
+                                menu.openPopover({400.f, 41.f}, {item}, 1000.f, 700.f, 264.f);
+                                return std::pair<ContextMenu, ContextMenu::Item>{std::move(menu), std::move(item)};
+                            };
+
+                            for (bool dark : {false, true}) {
+                                for (bool readerActive : {false, true}) {
+                                    int activations = 0;
+                                    auto state = std::make_shared<safarium::ReaderMenuButtonState>();
+                                    auto [menu, item] = openReaderPopover(dark, readerActive, activations, state);
+
+                                    check(item.label == (readerActive ? "Hide Reader" : "Show Reader") &&
+                                          item.picker && item.height.value_or(0.f) == 42.f,
+                                          "Reader menu item configures label, picker flag, and 42pt row height");
+
+                                    DrawList idleDL = drawReaderMenu(menu, dark);
+                                    const size_t minRects = readerActive ? 23u : 5u;
+                                    check(idleDL.uiOverlayRects.size() >= minRects,
+                                          "Reader menu button emits background, document icon, and cutout rects");
+                                    if (idleDL.uiOverlayRects.size() < minRects) continue;
+
+                                    const Rect btnRect = cmdRect(idleDL.uiOverlayRects[0]);
+                                    const Vec4 expectedIdleFill = safarium::readerMenuButtonFill(dark, false);
+                                    const Vec4 expectedPressedFill = safarium::readerMenuButtonFill(dark, true);
+                                    const Vec4 expectedIdleInk = safarium::readerMenuButtonInk(false);
+                                    const Vec4 expectedPressedInk = safarium::readerMenuButtonInk(true);
+
+                                    auto verifyIconCutouts = [&](const DrawList& dl, Vec4 fill, Vec4 ink) {
+                                        bool ok = colorNear(dl.uiOverlayRects[0].fillColor, fill) &&
+                                                  colorNear(dl.uiOverlayRects[1].fillColor, ink) &&
+                                                  colorNear(dl.uiOverlayRects[2].fillColor, fill) &&
+                                                  colorNear(dl.uiOverlayRects[3].fillColor, fill) &&
+                                                  colorNear(dl.uiOverlayRects[4].fillColor, fill);
+                                        if (readerActive) {
+                                            for (size_t idx = 5; idx + 1 < dl.uiOverlayRects.size(); idx += 2) {
+                                                ok = ok && colorNear(dl.uiOverlayRects[idx].fillColor, fill) &&
+                                                     colorNear(dl.uiOverlayRects[idx + 1].fillColor, ink);
+                                            }
+                                        }
+                                        return ok;
+                                    };
+
+                                    check(verifyIconCutouts(idleDL, expectedIdleFill, expectedIdleInk),
+                                          "Idle Reader menu button uses theme base fill and opaque white icon ink");
+
+                                    // 1) MouseDown inside btn darkens fill, lowers ink alpha, and matches icon cutouts.
+                                    menu.input(makePtr(InputEvent::MouseDown, btnRect.center()));
+                                    DrawList pressedDL = drawReaderMenu(menu, dark);
+                                    check(pressedDL.uiOverlayRects.size() == idleDL.uiOverlayRects.size() &&
+                                          expectedPressedFill.x < expectedIdleFill.x &&
+                                          expectedPressedFill.y < expectedIdleFill.y &&
+                                          expectedPressedFill.z < expectedIdleFill.z &&
+                                          std::abs(expectedPressedFill.w - 1.0f) < 1e-4f &&
+                                          verifyIconCutouts(pressedDL, expectedPressedFill, expectedPressedInk),
+                                          "MouseDown inside Reader button darkens fill, dims ink, and matches icon cutouts");
+
+                                    // 2) Dragging outside btn disarms pressed look; dragging back inside re-arms it.
+                                    const Vec2 outsidePt{btnRect.right() + 24.f, btnRect.center().y};
+                                    menu.input(makePtr(InputEvent::MouseMove, outsidePt));
+                                    DrawList dragOffDL = drawReaderMenu(menu, dark);
+                                    check(dragOffDL.uiOverlayRects.size() == idleDL.uiOverlayRects.size() &&
+                                          verifyIconCutouts(dragOffDL, expectedIdleFill, expectedIdleInk),
+                                          "Dragging outside Reader button disarms pressed visual state");
+
+                                    menu.input(makePtr(InputEvent::MouseMove, btnRect.center()));
+                                    DrawList dragBackDL = drawReaderMenu(menu, dark);
+                                    check(dragBackDL.uiOverlayRects.size() == idleDL.uiOverlayRects.size() &&
+                                          verifyIconCutouts(dragBackDL, expectedPressedFill, expectedPressedInk),
+                                          "Dragging back inside Reader button re-arms pressed visual state");
+
+                                    // 3) MouseUp outside btn cancels without activating.
+                                    menu.input(makePtr(InputEvent::MouseUp, outsidePt));
+                                    DrawList cancelUpDL = drawReaderMenu(menu, dark);
+                                    check(activations == 0 && !state->pressed &&
+                                          verifyIconCutouts(cancelUpDL, expectedIdleFill, expectedIdleInk),
+                                          "MouseUp outside Reader button cancels without activating");
+
+                                    // 4) MouseUp inside btn resets pressed state and invokes onActivate.
+                                    menu.input(makePtr(InputEvent::MouseDown, btnRect.center()));
+                                    menu.input(makePtr(InputEvent::MouseUp, btnRect.center()));
+                                    DrawList postClickDL = drawReaderMenu(menu, dark);
+                                    check(activations == 1 && !state->pressed &&
+                                          verifyIconCutouts(postClickDL, expectedIdleFill, expectedIdleInk),
+                                          "MouseUp inside Reader button resets pressed state and activates");
+                                }
+                            }
+
+                            // 5) Margin MouseDown inside row r outside btn consumes input without pressing or activating.
+                            {
+                                int activations = 0;
+                                auto state = std::make_shared<safarium::ReaderMenuButtonState>();
+                                auto [menu, item] = openReaderPopover(false, false, activations, state);
+                                DrawList initDL = drawReaderMenu(menu, false);
+                                const Rect btnRect = cmdRect(initDL.uiOverlayRects[0]);
+                                const Rect rowRect = btnRect.inset(-2.f, -4.f);
+                                const Vec2 marginPt{btnRect.x - 1.f, btnRect.center().y};
+                                menu.input(makePtr(InputEvent::MouseDown, marginPt));
+                                DrawList marginDownDL = drawReaderMenu(menu, false);
+                                check(menu.isOpen() && !state->pressed && !marginDownDL.uiOverlayRects.empty() &&
+                                      colorNear(marginDownDL.uiOverlayRects[0].fillColor, safarium::readerMenuButtonFill(false, false)),
+                                      "Margin MouseDown inside row consumes event without arming pressed state");
+                                menu.input(makePtr(InputEvent::MouseUp, btnRect.center()));
+                                check(activations == 0 && !state->pressed,
+                                      "MouseUp after margin MouseDown does not activate Reader button");
+
+                                check(item.onInput(makePtr(InputEvent::MouseDown, marginPt), rowRect) && !state->pressed,
+                                      "Direct item.onInput margin MouseDown returns true without pressing");
+                            }
+
+                            // 6) Cancel and FocusLost reset pressed state cleanly.
+                            {
+                                int activations = 0;
+                                auto state = std::make_shared<safarium::ReaderMenuButtonState>();
+                                auto [menu, item] = openReaderPopover(true, true, activations, state);
+                                DrawList initDL = drawReaderMenu(menu, true);
+                                const Rect btnRect = cmdRect(initDL.uiOverlayRects[0]);
+                                const Rect rowRect = btnRect.inset(-2.f, -4.f);
+
+                                check(item.onInput(makePtr(InputEvent::MouseDown, btnRect.center()), rowRect) && state->pressed,
+                                      "Direct MouseDown inside btn sets pressed state");
+                                check(item.onInput(InputEvent::signal(InputEvent::Cancel), rowRect) && !state->pressed,
+                                      "Direct Cancel resets Reader button pressed state");
+
+                                check(item.onInput(makePtr(InputEvent::MouseDown, btnRect.center()), rowRect) && state->pressed,
+                                      "Direct MouseDown re-arms pressed state before FocusLost");
+                                check(item.onInput(InputEvent::signal(InputEvent::FocusLost), rowRect) && !state->pressed,
+                                      "Direct FocusLost resets Reader button pressed state");
+
+                                menu.input(makePtr(InputEvent::MouseDown, btnRect.center()));
+                                menu.input(InputEvent::signal(InputEvent::FocusLost));
+                                check(!state->pressed && activations == 0,
+                                      "ContextMenu FocusLost clears Reader button pressed state without activating");
+                            }
+
+                            // 7) KeyDown returns false so keyboard navigation + Return activation still works.
+                            {
+                                int activations = 0;
+                                auto state = std::make_shared<safarium::ReaderMenuButtonState>();
+                                ContextMenu::Item readerItem;
+                                readerItem.id = 14;
+                                safarium::configureReaderMenuItem(readerItem, false, true, true, state,
+                                                                  [&]() { ++activations; });
+                                const Rect rowRect{0.f, 0.f, 252.f, 42.f};
+                                InputEvent down = InputEvent::signal(InputEvent::KeyDown);
+                                down.keyCode = KeyCode::DownArrow;
+                                check(!readerItem.onInput(down, rowRect),
+                                      "Reader menu item returns false for KeyDown so ContextMenu keeps keyboard navigation");
+
+                                ContextMenu navMenu;
+                                navMenu.style.animates = false;
+                                ContextMenu::Item reloadItem;
+                                reloadItem.label = "Reload Page";
+                                reloadItem.id = 1;
+                                navMenu.openPopover({400.f, 41.f}, {reloadItem, readerItem}, 1000.f, 700.f, 264.f);
+                                navMenu.input(down);
+                                navMenu.input(down);
+                                InputEvent ret = InputEvent::signal(InputEvent::KeyDown);
+                                ret.keyCode = KeyCode::Return;
+                                const int activatedId = navMenu.input(ret);
+                                check(activatedId == 14 && !navMenu.isOpen() && activations == 0,
+                                      "Keyboard DownArrow + Return activates Reader item id 14 via ContextMenu");
+                            }
+                        }
                     }
                 }
             }

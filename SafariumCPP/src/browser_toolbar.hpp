@@ -2,6 +2,7 @@
 #include "context_menu.hpp"
 #include "download_popover.hpp"
 #include "elastic_scroll.hpp"
+#include "reader_menu_button.hpp"
 #include "toolbar_customization.hpp"
 #include <array>
 #include <set>
@@ -117,6 +118,8 @@ class BrowserToolbar {
     ToolbarGroup &navigationGroup() { return nav_; }
     ToolbarGroup &actionGroup() { return tools_; }
     std::function<void()> preparePageMenu;
+    std::function<bool()> onReaderHold;
+    void cancelPagePress() { if (down_.part == Part::Page) pagePressConsumed_ = true; }
     std::vector<lg::ContextMenu::Item> pageItems;
     std::function<void(int)> onPageItem;
     std::function<void()> prepareTranslateMenu;
@@ -262,6 +265,7 @@ class BrowserToolbar {
     bool active() const { return active_; }
     bool editing() const { return editing_; }
     bool menuOpen() const { return menu_.isOpen(); }
+    void closeMenu() { menu_.close(); menuTrigger_ = {}; recentMenu_ = false; }
     lg::Rect tabRect(int i) const;
     int tabAt(lg::Vec2 point) const;
     lg::Rect downloadButton() const;
@@ -363,6 +367,7 @@ class BrowserToolbar {
     std::vector<lg::Rect> slots_;
     lg::Vec2 mouse_{-100, -100}, origin_;
     Hit down_, hover_, menuTrigger_;
+    bool pagePressConsumed_ = false;
     bool active_ = true, editing_ = false, dragging_ = false;
     float lightGlyphs_ = 0;
     void drawWindowLights(const lg::ElementContext&, lg::DrawList&) const;

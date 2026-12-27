@@ -6349,6 +6349,7 @@ body{background:#fff;min-height:3600px;}
     }
     std::cout << "[ZoomScroll] Summary: blankFlashes=" << blankFlashes << " darkFlips=" << darkFlips << '\n';
     if (blankFlashes > 0) return fail("Toolbar flashed blank white while scrolling zoomed");
+    if (darkFlips) return fail("Zoomed scrolling switched toolbar appearance");
     return 0;
 }
 
@@ -7511,6 +7512,105 @@ static int exerciseNativeGestures(SafariumApp& app, Renderer& renderer, const fs
             app.executeActiveTabJs("for (const el of document.querySelectorAll('html,body,header')) el.style.background='#191919'");
             if (!headingMatches(false)) return fail("Paint observation did not resume after pinch");
         }
+
+        // Trackpad magnification moves the underlying pixels within that theme.
+        {
+            auto sampleTopMean = [&](const char* tag, int& outMean) {
+                const DrawList frame = drawFrame();
+                if (frame.underlayPunchoutRect.w != 1200) return false;
+                const auto shot = dir / tag;
+                if (!renderer.captureNextFrameToPNG(shot.string()) || !renderer.renderImmediate(frame, true))
+                    return false;
+                const auto img = loadImageFile(shot);
+                if (!img || img.width() < 200 || img.height() < 20) return false;
+                const auto px = img.pixels();
+                long long sum = 0;
+                for (int x = 0; x < img.width(); ++x) sum += px[(size_t(img.width()) * 8 + size_t(x)) * 4];
+                outMean = int(sum / img.width());
+                return true;
+            };
+            auto waitToolbarPolarity = [&](bool expectDark, const char* tag) {
+                for (int i = 0; i < 150; ++i) {
+                    drawFrame();
+                    if (app.activeWebSlotForTesting().darkPage != expectDark) continue;
+                    int mean = 0;
+                    if (sampleTopMean(tag, mean) && (expectDark ? (mean < 110) : (mean > 170))) {
+                        return true;
+                    }
+                }
+                int mean = -1;
+                sampleTopMean(tag, mean);
+                std::cerr << "native polarity mismatch tag=" << tag
+                          << " expectDark=" << expectDark
+                          << " actualDark=" << app.activeWebSlotForTesting().darkPage
+                          << " mean=" << mean << '\n';
+                return false;
+            };
+
+            // A moving two-color band distinguishes real page rows from a single sampled tint.
+            const auto bandPage = dir / "pinch_bands.html";
+            std::ofstream(bandPage) << R"HTML(<!doctype html><title>PinchBands</title>
+<style>*{margin:0;padding:0}html,body{background:#111;height:3000px}
+body{background:linear-gradient(to right,#ad1010 50%,#1010ad 50%)}.top{height:96px;background:white}
+.dark{background:linear-gradient(to right,#ffbaba 50%,#babaff 50%)}.dark .top{background:#111}</style>
+<div class="top"></div>)HTML";
+            app.navigateActiveTab("file://" + bandPage.string());
+            if (!until("PinchBands")) return fail("pinch bands page did not load");
+
+            auto pinchAt = [&](ScrollPhase ph, float delta) {
+                auto ev = InputEvent::signal(InputEvent::Magnify);
+                ev.x = 600.f; ev.y = 500.f; ev.precise = true; ev.phase = ph; ev.magnification = delta;
+                app.onInput(ev);
+            };
+            for (bool glass : {false, true}) {
+                app.settingsStore().data().refractiveGlassToolbar = glass;
+                const auto& slot = app.activeWebSlotForTesting();
+                const bool dark = glass;
+                app.executeActiveTabJs(dark ? "document.body.className='dark'" : "document.body.className=''");
+                if (!waitToolbarPolarity(dark, "pinch_rest.png"))
+                    return fail("Pinch bands did not start with the expected toolbar");
+                for (int k = 0; k < 15; ++k) drawFrame();
+                int moves = 0;
+                float lastSource = -1;
+                bool stable = true, split = false;
+                auto checkPinch = [&] {
+                    const auto frame = drawFrame();
+                    if (slot.darkPage != dark || (!frame.toolbarReflections.empty() &&
+                        bool(frame.toolbarReflections.front().darkMode) != dark)) stable = false;
+                    for (const auto& image : frame.images) {
+                        if (image.style.layer != ImageLayer::Backdrop || image.frame.y > .5f ||
+                            image.frame.h > 53 || image.style.source.y <= 0 || image.image.height() < 500) continue;
+                        if (std::abs(lastSource - image.style.source.y) > 1) ++moves;
+                        lastSource = image.style.source.y;
+                    }
+                    if (split || slot.viewportScale < 1.6f || slot.viewport.y < 145.f) return;
+                    const auto shot = dir / "pinch_in.png";
+                    if (!renderer.captureNextFrameToPNG(shot.string()) || !renderer.renderImmediate(frame, true)) return;
+                    const auto img = loadImageFile(shot);
+                    if (!img || img.height() < 10) return;
+                    const auto px = img.pixels();
+                    const size_t left = (size_t(img.width()) * 8 + img.width() / 4) * 4;
+                    const size_t right = left + img.width() * 2;
+                    split = px[left] > px[left + 2] + 4 && px[right + 2] > px[right] + 4;
+                };
+                pinchAt(ScrollPhase::Began, 0.f);
+                for (int k = 0; k < 12; ++k) {
+                    pinchAt(ScrollPhase::Changed, 0.05f);
+                    checkPinch();
+                }
+                for (int i = 0; i < 50 && !split; ++i) checkPinch();
+                for (int k = 0; k < 14; ++k) {
+                    pinchAt(ScrollPhase::Changed, -0.05f);
+                    checkPinch();
+                }
+                pinchAt(ScrollPhase::Ended, 0.f);
+                std::cout << "Pinch glass=" << glass << " source changes=" << moves
+                          << " split=" << split << " stable=" << stable << std::endl;
+                if (!stable || !split || moves < 2) return fail("Pinch lost page detail or changed control appearance");
+                if (!waitToolbarPolarity(dark, "pinch_out.png") || slot.viewportScale > 1.05f)
+                    return fail("Pinch did not restore the original toolbar");
+            }
+        }
         return 0;
     }
     if (const auto* mode = std::getenv("SAFARIUM_TEST_NATIVE_GESTURES"); mode && std::string_view(mode) == "keyboard") {
@@ -7637,6 +7737,14 @@ static int exerciseNativeGestures(SafariumApp& app, Renderer& renderer, const fs
                       << " between paints=" << advanced << "/" << between << " aligned=" << aligned << std::endl;
             if (title() != "Done" || moves < 20 || changes * 10 < moves * 9 || advanced * 10 < between * 9 ||
                 aligned * 4 < moves * 3) return fail("Toolbar pixels stalled or lost their document position");
+            const bool dark = slot.darkPage;
+            gesture(InputEvent::Magnify, ScrollPhase::Began, 0);
+            const auto pickup = drawFrame();
+            gesture(InputEvent::Magnify, ScrollPhase::Cancelled, 0);
+            if (slot.darkPage != dark || std::none_of(pickup.images.begin(), pickup.images.end(), [&](const auto& call) {
+                return call.image.width() == 2400 && call.image.height() == depth &&
+                    call.style.layer == ImageLayer::Backdrop && call.style.clipRect.w >= depth * .5f - 1;
+            })) return fail("Pinch pickup dropped the scrolled toolbar rows or changed appearance");
         }
         app.executeActiveTabJs("clearInterval(paint);v.srcObject.getTracks().forEach(t=>t.stop());v.srcObject=null");
         for (int i = 0; i < 12; ++i) draw();
@@ -10165,7 +10273,7 @@ int main(int argc, char** argv) {
             if (std::getenv("SAFARIUM_TEST_PROGRESS_ONLY")) return exerciseProgressBarStability(app, renderer);
             if (std::getenv("SAFARIUM_TEST_NESTED_SCROLL_ONLY")) return exerciseNestedScrolling(app, page, renderer);
             if (const char* url = std::getenv("SAFARIUM_FIXTURE_URL")) {
-                if (std::getenv("SAFARIUM_TEST_READER_ONLY")) return exerciseReader(app, url);
+                if (std::getenv("SAFARIUM_TEST_READER_ONLY")) return exerciseReader(app, renderer, url);
                 if (std::getenv("SAFARIUM_TEST_APP_LINKS")) return exerciseAppLinks(app, renderer, url);
                 if (std::getenv("SAFARIUM_TEST_PROFILE_DATA")) return exerciseProfileWebsiteData(app, renderer, url);
                 if (std::getenv("SAFARIUM_TEST_DOWNLOADS_ONLY")) return exerciseDownloads(app, renderer, dir, url);

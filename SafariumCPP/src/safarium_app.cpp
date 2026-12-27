@@ -1697,6 +1697,11 @@ void SafariumApp::setupToolbar() {
         {"Cancel", 13},
 
     };
+    bar_.onReaderHold = [this] {
+        if (!isReaderModeAvailable()) return false;
+        toggleReaderMode();
+        return true; // Both opening and closing consume the release.
+    };
     bar_.preparePageMenu = [this] {
         auto& items = bar_.pageItems;
         int idx = bar_.selected;
@@ -1704,7 +1709,7 @@ void SafariumApp::setupToolbar() {
         bool picking = live && !webTabs_[idx].pickerHost.empty();
         const bool web = live && bar_.tabs[idx].isWebPage();
         const bool readerActive = web && webTabs_[idx].readerMode;
-        const bool readerAvailable = web && (webTabs_[idx].readerAvailable || readerActive);
+        const bool readerAvailable = isReaderModeAvailable();
         if (web && !webTabs_[idx].isLoading && !webTabs_[idx].readerCheckInFlight &&
             !webTabs_[idx].readerAvailable && webTabs_[idx].readerCheckRequest == 0) {
             refreshReaderAvailability(idx, false);
@@ -1733,42 +1738,16 @@ void SafariumApp::setupToolbar() {
             // SF Symbols have different optical widths at the same point size.
             item.symbolSize = item.id == 1 ? 10.f : item.id == 3 || item.id == 7 ? 13.f : 12.f;
             if (item.id == 14) {
-                item.label = readerActive ? "Hide Reader" : "Show Reader";
-                item.hidden = !web || picking || !readerAvailable;
-                item.enabled = readerAvailable;
-                item.prominent = false;
-                item.picker = true; // Suppress ContextMenu's outer row highlight behind customContent
-                item.height = 42.f;
-                item.customContent = [readerActive](const ContextMenu::RowContext& row) {
-                    const auto& c = row.context;
-                    const Rect btn = row.rect.inset(2.f, 4.f);
-                    const Vec4 fill = c.darkMode ? Vec4::hex(0x0a84ff) : Vec4::hex(0x2278ff);
-                    drawPopoverRect(c, row.drawList, row.transform, btn, 10.f, fill, row.clip);
-                    const Vec4 ink = Vec4::hex(0xffffff);
-                    const float cy = btn.center().y;
-                    const float textW = float(row.item.label.size()) * 7.6f;
-                    const float iconW = 14.f;
-                    const float gap = 7.f;
-                    const float totalW = iconW + gap + textW;
-                    const float startX = btn.center().x - totalW * 0.5f;
-                    const float gx = startX + iconW * 0.5f;
-                    // Filled white document icon (+ diagonal slash for Hide Reader) matching Safari.
-                    drawPopoverRect(c, row.drawList, row.transform, {gx - 5.2f, cy - 6.4f, 10.4f, 12.8f}, 2.f, ink, row.clip);
-                    drawPopoverRect(c, row.drawList, row.transform, {gx - 3.0f, cy - 3.2f, 6.0f, 1.1f}, 0.5f, fill, row.clip);
-                    drawPopoverRect(c, row.drawList, row.transform, {gx - 3.0f, cy - 0.8f, 6.0f, 1.1f}, 0.5f, fill, row.clip);
-                    drawPopoverRect(c, row.drawList, row.transform, {gx - 3.0f, cy + 1.6f, 3.3f, 1.1f}, 0.5f, fill, row.clip);
-                    if (readerActive) {
-                        for (int k = 0; k <= 8; ++k) {
-                            const float t = float(k) / 8.f;
-                            const float sx = gx - 5.6f + t * 11.2f;
-                            const float sy = cy - 5.8f + t * 11.6f;
-                            drawPopoverRect(c, row.drawList, row.transform, {sx - 1.15f, sy - 1.15f, 2.3f, 2.3f}, 1.15f, fill, row.clip);
-                            drawPopoverRect(c, row.drawList, row.transform, {sx - 0.65f, sy - 0.65f, 1.3f, 1.3f}, 0.65f, ink, row.clip);
-                        }
-                    }
-                    drawPopoverText(c, row.drawList, row.transform, row.item.label,
-                                    startX + iconW + gap, cy, 14.f, FontWeight::Semibold, ink, 0, row.clip);
-                };
+                configureReaderMenuItem(
+                    item,
+                    readerActive,
+                    readerAvailable,
+                    web && !picking && readerAvailable,
+                    std::make_shared<ReaderMenuButtonState>(),
+                    [this] {
+                        bar_.closeMenu();
+                        toggleReaderMode();
+                    });
                 continue;
             }
             if (item.id == 401 || item.id == 403) {
@@ -5479,6 +5458,7 @@ WebTabCallbacks SafariumApp::callbacksForTab(uint64_t sid) {
         slot.hasDomFixedHeader = false;
         slot.domFixedHeaderColor = {};
         slot.domFixedOverlay = false;
+        slot.toolbarDark.reset();
         slot.hasDomEdgeColor = false;
         slot.domEdgeColor = {};
         slot.pinchMetricsPending = false;
@@ -5487,6 +5467,7 @@ WebTabCallbacks SafariumApp::callbacksForTab(uint64_t sid) {
             slot.darkPage = false;
         }
         slot.maxScrollX = -1;
+        slot.readerDocumentLoaded = false;
         resetReaderState(idx);
         resetTranslateState(idx);
         if (idx == bar_.selected) {
@@ -5553,6 +5534,8 @@ WebTabCallbacks SafariumApp::callbacksForTab(uint64_t sid) {
         clearReloadHold(slot);
         slot.frame = {};
         slot.failure.fail(error);
+        slot.readerDocumentLoaded = false;
+        resetReaderState(idx);
         // A previous document can still report its address while a new load fails before commit.
         if (!error.failedUrl.empty() && !bar_.tabs[idx].address.empty() && !bar_.tabs[idx].address.starts_with("safarium://")) {
             slot.url = bar_.tabs[idx].address = error.failedUrl;
@@ -5573,6 +5556,8 @@ WebTabCallbacks SafariumApp::callbacksForTab(uint64_t sid) {
         if (idx < 0) return;
         auto& slot = webTabs_[idx];
         slot.failure.rendererTerminated(reason, slot.url);
+        slot.readerDocumentLoaded = false;
+        resetReaderState(idx);
         if (idx == bar_.selected) pullRefresh_.notifyRefreshTerminated();
         wakeDisplay();
     };
@@ -5585,7 +5570,11 @@ WebTabCallbacks SafariumApp::callbacksForTab(uint64_t sid) {
         int idx = findTabIndexBySlotId(sid);
         if (idx < 0 || idx >= (int)bar_.tabs.size()) return;
         webTabs_[idx].failure.finishRetry();
-        if (status >= 400 || webTabs_[idx].failure.error()) return;
+        webTabs_[idx].readerDocumentLoaded = status < 400 && !webTabs_[idx].failure.error();
+        if (!webTabs_[idx].readerDocumentLoaded) {
+            resetReaderState(idx);
+            return;
+        }
         const auto& tab = bar_.tabs[idx];
         if (!tab.address.starts_with("https://") && !tab.address.starts_with("http://")) return;
         refreshReaderAvailability(idx, true);
@@ -5650,7 +5639,6 @@ WebTabCallbacks SafariumApp::callbacksForTab(uint64_t sid) {
             slot.url = newUrl;
             updateNavigationEntries(slot);
             if (documentChanged && !slot.isLoading && readerEligibleUrl(newUrl)) {
-                refreshReaderAvailability(idx, true);
                 refreshTranslateAvailability(idx);
             }
             auto& address = bar_.tabs[idx].address;
@@ -5667,6 +5655,7 @@ WebTabCallbacks SafariumApp::callbacksForTab(uint64_t sid) {
             }
             if (native) return;
             address = newUrl;
+            if (documentChanged && !slot.isLoading) refreshReaderAvailability(idx, true);
             if (idx == bar_.selected) syncDistractionControls();
             std::string dom = extractDomain(newUrl);
             if (!dom.empty()) {
@@ -6278,6 +6267,10 @@ void SafariumApp::ensureWebTabFor(int index, const std::string& url) {
         // Same-document navigation may skip OnLoadStart, and the address
         // callback will already see the new URL. Save the departing entry now.
         if (slot.url != url) rememberFrame(slot);
+        if (slot.pendingRestoredNavigation || readerDocumentUrlKey(slot.url) != readerDocumentUrlKey(url)) {
+            slot.readerDocumentLoaded = false;
+            resetReaderState(index);
+        }
         ++slot.navigationRevision;
         slot.metricsRequestInFlight = false;
         slot.url = url;
@@ -7490,7 +7483,10 @@ void SafariumApp::resetReaderState(int idx) {
     slot.readerRecheckAt = 0.0;
     ++slot.readerCheckRequest;
     if (idx < int(bar_.tabs.size())) bar_.tabs[idx].readerActive = false;
-    if (idx == bar_.selected) bar_.clearReaderAvailableHint();
+    if (idx == bar_.selected) {
+        bar_.cancelPagePress();
+        bar_.clearReaderAvailableHint();
+    }
 }
 
 std::string SafariumApp::effectiveReaderTheme() const {
@@ -7523,36 +7519,33 @@ void SafariumApp::setReaderFont(const std::string& font) {
     wakeDisplay();
 }
 
+bool SafariumApp::readerDocumentEligible(int idx) const {
+    if (idx < 0 || idx >= int(webTabs_.size()) || idx >= int(bar_.tabs.size())) return false;
+    const auto& slot = webTabs_[idx];
+    const auto& address = bar_.tabs[idx].address;
+    return slot.tab && slot.readerDocumentLoaded && !slot.isLoading && !slot.failure.error() &&
+           readerEligibleUrl(address) && readerDocumentUrlKey(address) == readerDocumentUrlKey(slot.url);
+}
+
 void SafariumApp::refreshReaderAvailability(int idx, bool allowAutoEnter) {
     syncWebTabsSize();
     if (idx < 0 || idx >= int(webTabs_.size()) || idx >= int(bar_.tabs.size())) return;
     auto& slot = webTabs_[idx];
-    const std::string& url = bar_.tabs[idx].address;
-    if (!slot.tab || !readerEligibleUrl(url) || slot.failure.error()) {
-        slot.readerAvailable = slot.readerMode;
-        slot.readerCheckInFlight = false;
-        slot.readerRecheckAt = 0.0;
-        return;
-    }
-    if (slot.readerMode) {
-        slot.readerAvailable = true;
-        slot.readerRecheckAt = 0.0;
-        return;
-    }
-    if (slot.readerCheckInFlight) return;
+    if (!readerDocumentEligible(idx) || slot.reader || slot.readerCheckInFlight) return;
     slot.readerCheckInFlight = true;
     const uint64_t sid = slot.slotId;
     const uint64_t request = ++slot.readerCheckRequest;
-    const uint64_t rev = slot.navigationRevision;
     Json params;
     params["expression"] = readerAvailabilityScript();
     params["returnByValue"] = true;
-    slot.tab->requestPageInfo("Runtime.evaluate", params, [this, sid, request, rev, allowAutoEnter](Json response) {
+    slot.tab->requestPageInfo("Runtime.evaluate", params, [this, sid, request, allowAutoEnter](Json response) {
         const int index = findTabIndexBySlotId(sid);
         if (index < 0 || index >= int(webTabs_.size()) || index >= int(bar_.tabs.size())) return;
         auto& current = webTabs_[index];
-        if (request != current.readerCheckRequest || rev != current.navigationRevision) return;
+        // Document changes invalidate the request. Fragment changes keep the same article.
+        if (request != current.readerCheckRequest) return;
         current.readerCheckInFlight = false;
+        if (!readerDocumentEligible(index) || current.reader) return;
         const bool available = !response.has("exceptionDetails") &&
                                response.get("result").get("value").asBool(false);
         const bool prev = current.readerAvailable;
@@ -7579,35 +7572,37 @@ void SafariumApp::refreshReaderAvailability(int idx, bool allowAutoEnter) {
 
 bool SafariumApp::toggleReaderMode() {
     syncWebTabsSize();
-    if (bar_.selected < 0 || bar_.selected >= (int)webTabs_.size() || !webTabs_[bar_.selected].tab) return false;
+    if (!isReaderModeAvailable()) return false;
     auto& slot = webTabs_[bar_.selected];
-    if (!slot.readerMode && !slot.readerAvailable) return false;
-    slot.readerMode = !slot.readerMode;
-    if (bar_.selected < int(bar_.tabs.size())) bar_.tabs[bar_.selected].readerActive = slot.readerMode;
     bar_.clearReaderAvailableHint();
-    if (slot.readerMode) {
+    const bool entering = !slot.readerMode;
+    if (entering) {
+        // The isolated world rechecks the live DOM before the toolbar can show Reader.
         slot.readerRecheckAt = 0.0;
         slot.reader = std::make_shared<ReaderSession>(*slot.tab,
             std::shared_ptr<AIProviderStore>(profile_, &profile_->aiProviders));
         slot.reader->open(slot.url, readerEnterScript(readerFontScript(), darkMode_, prefersReducedMotion(),
                                                       readerTheme_, readerFont_));
-    } else if (slot.reader) {
+    } else {
+        bar_.tabs[bar_.selected].readerActive = slot.readerMode = false;
         slot.reader->close(prefersReducedMotion());
         slot.reader.reset();
     }
     wakeDisplay();
-    return slot.readerMode;
+    return entering;
 }
 
 bool SafariumApp::isReaderModeActive() const {
-    if (bar_.selected < 0 || bar_.selected >= (int)webTabs_.size()) return false;
-    return webTabs_[bar_.selected].readerMode;
+    const int i = bar_.selected;
+    return i >= 0 && i < int(webTabs_.size()) && i < int(bar_.tabs.size()) &&
+           bar_.tabs[i].isWebPage() && webTabs_[i].readerMode && webTabs_[i].reader;
 }
 
 bool SafariumApp::isReaderModeAvailable() const {
-    if (bar_.selected < 0 || bar_.selected >= (int)webTabs_.size() || bar_.selected >= (int)bar_.tabs.size()) return false;
+    if (isReaderModeActive()) return true;
+    if (!readerDocumentEligible(bar_.selected)) return false;
     const auto& slot = webTabs_[bar_.selected];
-    return bar_.tabs[bar_.selected].isWebPage() && (slot.readerAvailable || slot.readerMode);
+    return slot.readerAvailable && !slot.readerCheckInFlight && !slot.reader && slot.pickerHost.empty();
 }
 
 int SafariumApp::contentBlockerHitsForHost(const std::string& host) const {
@@ -10233,7 +10228,10 @@ void SafariumApp::tick(float dt) {
             if (!slot.tab) continue;
             if (slot.reader && slot.reader->failed()) {
                 resetReaderState(i);
-                if (!slot.isLoading) slot.readerRecheckAt = now + .5;
+                wakeDisplay();
+            } else if (slot.reader && !slot.readerMode && slot.reader->opened() && i < int(bar_.tabs.size())) {
+                if (readerDocumentEligible(i)) bar_.tabs[i].readerActive = slot.readerMode = true;
+                else resetReaderState(i);
                 wakeDisplay();
             }
             if (slot.readerRecheckAt > 0.0 && now >= slot.readerRecheckAt) {
@@ -13512,6 +13510,24 @@ void SafariumApp::drawStartPage(const ElementContext& ctx, DrawList& out, Render
     startScroll_.draw(ctx, out);
 }
 
+// Keep the document's controls stable as pixels move behind the glass.
+// Reader supplies its own appearance. A video frame is never a theme sample.
+std::optional<bool> SafariumApp::fixedToolbarAppearance(const WebTabSlot& slot) const {
+    if (slot.readerMode) return {};
+    if (slot.viewport.y > 1.f || slot.viewport.x > 1.f || slot.viewportScale > 1.005f ||
+        pinch_.active() || slot.pinchMetricsPending || slot.viewport.pinching ||
+        overshoot_.returning || slot.domFixedOverlay || slot.viewport.viewportOverlay || slot.reloadHold)
+        return slot.toolbarDark;
+    if (slot.hasPlayableVideo && slot.pageBackground.w > 0) {
+        ElementContext page{};
+        const auto header = slot.domFixedHeaderColor;
+        page.adaptToBackdrop(slot.hasDomFixedHeader
+            ? lerpVec4(slot.pageBackground, header, header.w) : slot.pageBackground);
+        return page.darkMode;
+    }
+    return {};
+}
+
 void SafariumApp::drawWebView(const ElementContext& ctx, DrawList& out, std::optional<Vec4>& topColor) {
     nativeLiveToolbarActive_ = false;
     nativeLiveToolbarOverlay_ = false;
@@ -13677,7 +13693,6 @@ void SafariumApp::drawWebView(const ElementContext& ctx, DrawList& out, std::opt
             }
             const float pull = std::clamp(shiftY, 0.f, webR.h);
             const bool zooming = pinch_.active() || slot.pinchMetricsPending || slot.viewport.pinching;
-            const bool skipTopReadback = zooming || scale < 0.999f || overshoot_.returning;
             const int slotDirtyMinY = (slot.tab && slot.frame.hasNativeSurface()) ? slot.tab->lastPaintDirtyMinY() : 0;
             Vec4 chromeColor = pageBg;
             bool hasDocumentChromeColor = false;
@@ -13714,8 +13729,6 @@ void SafariumApp::drawWebView(const ElementContext& ctx, DrawList& out, std::opt
                 : webR.y == chromeBottom() - underlap);
             const bool overlayActive = !webFullscreen_ &&
                 (slot.readerMode || slot.viewport.viewportOverlay || slot.domFixedOverlay);
-            const float activeVpScale = slot.viewport.scale > .01f ? slot.viewport.scale : slot.viewportScale;
-            const bool freezeChromeColor = overlayActive || zooming || activeVpScale > 1.005f;
             const bool showArrival = nativeChild && time_ < slot.nativeRevealUntil &&
                 !zooming && !nativeOvershootActive && isMeaningfulThumbnailFrame(slot.frame);
             const bool holdReloadCover = ((slot.reloadHold && slot.reloadHoldFrame) || showArrival) &&
@@ -13734,23 +13747,29 @@ void SafariumApp::drawWebView(const ElementContext& ctx, DrawList& out, std::opt
                 !holdOverviewExitCover && !swipe_.visuals() && !slot.failure.error() &&
                 !tabOverviewOpen_ && !overviewAnimating_ && overviewCardProgress_ <= 0.002f;
 #else
+            const bool holdOverviewExitCover = false;
             const bool useLiveNativeToolbar = false;
 #endif
-            const bool useZoomGlassBacking = settingsStore_.data().refractiveGlassToolbar &&
-                !useLiveNativeToolbar && !overlayActive &&
-                (zooming || activeVpScale > 1.005f);
-            // Preserve the pinch snapshot until a native capture at the new
-            // scale has supplied enough document rows to cover the toolbar.
-            // OSR can keep using the live texture for every zoomed frame.
             const float vpScale = slot.viewport.scale > .01f ? slot.viewport.scale : slot.viewportScale;
-            bool settledNativeGlass = false;
+            bool nativeFrameScaleMismatch = false;
+            bool nativeFrameAtScale = false;
 #ifdef __APPLE__
             CefCaptureViewport capture;
-            if (nativeChild && !zooming) {
+            if (nativeChild) {
                 if (auto surface = slot.frame.nativeSurface()) capture = macCaptureViewport(*surface);
-                settledNativeGlass = useZoomGlassBacking && std::abs(capture.scale - vpScale) < .001f;
+                const float delta = std::abs(capture.scale - vpScale);
+                nativeFrameScaleMismatch = capture.scale > .01f && delta > .01f;
+                nativeFrameAtScale = delta < .001f;
             }
 #endif
+            // Both materials need actual document rows during a pinch. Native
+            // captures resume on release, sometimes after the last scale update.
+            const bool changingScale = zooming || nativeFrameScaleMismatch;
+            const bool magnified = vpScale > 1.005f;
+            const bool useZoomGlassBacking = !useLiveNativeToolbar && !overlayActive &&
+                !holdReloadCover && !holdOverviewExitCover && (changingScale || magnified);
+            const bool settledNativeGlass = useZoomGlassBacking && !changingScale && nativeFrameAtScale;
+            const bool skipTopReadback = scale < .999f || overshoot_.returning || changingScale;
             auto drawZoomGlass = [&] {
                 if (keepEdge || !underToolbar || slot.failure.error()) return;
                 ToolbarGlassBacking::FrameParams bp;
@@ -13762,7 +13781,7 @@ void SafariumApp::drawWebView(const ElementContext& ctx, DrawList& out, std::opt
                 bp.shiftY = shiftY;
                 bp.overshootScale = scale;
                 bp.underToolbar = true;
-                bp.pinching = zooming;
+                bp.pinching = changingScale;
                 bp.viewport = slot.viewport;
                 toolbarGlassBacking_.updateAndDraw(slot.frame, bp, out);
             };
@@ -13773,14 +13792,32 @@ void SafariumApp::drawWebView(const ElementContext& ctx, DrawList& out, std::opt
                     toolbarReflection_.reset();
                 }
             } else if (useZoomGlassBacking && !settledNativeGlass) {
-                if (toolbarHistory_.width) toolbarHistory_ = {};
                 drawZoomGlass();
+                // The snapshot starts at the old viewport. Keep the rows just
+                // above it in document coordinates until they leave the bar.
+                const auto& h = toolbarHistory_;
+                if (underToolbar && !keepEdge && !slot.failure.error() && h.strip &&
+                    h.slot == slot.slotId && h.navigation == slot.navigationRevision &&
+                    h.zoomPercent == zoomPercent_ && h.width == slot.frame.width() &&
+                    h.height == slot.frame.height() && h.scale > 0 && slot.viewport.height > 0) {
+                    const float pointsPerCss = webR.h * vpScale / slot.viewport.height;
+                    const float row = pointsPerCss / h.scale;
+                    const float bottom = webR.y + shiftY + (h.displayedOffset / h.scale - slot.viewport.y) * pointsPerCss;
+                    const float top = std::max(0.f, bottom - std::min(h.available, h.displayedOffset) * row);
+                    const float end = std::min(webR.y, bottom);
+                    if (end > top) {
+                        auto glass = st;
+                        glass.clipRect = {webR.x, top, webR.w, end - top};
+                        const float x = webR.x + (h.x - slot.viewport.x) * pointsPerCss;
+                        const float height = h.strip.height() * row;
+                        out.drawImage(h.strip, {x, bottom - height, h.width * row, height}, glass);
+                    }
+                }
             } else {
             if (!settledNativeGlass) toolbarGlassBacking_.reset();
             bool drewRows = false;
             auto& history = toolbarHistory_;
             const int depth = int(std::round(webR.y * 2));
-            const bool magnified = activeVpScale > 1.001f;
             if (!keepEdge && !nativeOvershootActive && underToolbar && depth > 0 && !zooming &&
                 slot.frame.height() >= depth && scale == 1 && !slot.failure.error()) {
                 const int width = slot.frame.width();
@@ -14090,15 +14127,11 @@ void SafariumApp::drawWebView(const ElementContext& ctx, DrawList& out, std::opt
                     : safarium::OverlayChromeKeeper::Color{0.f, 0.f, 0.f, 0.f};
                 const auto resolved = slot.overlayChrome.resolve(
                     {chromeColor.x, chromeColor.y, chromeColor.z, chromeColor.w},
-                    slot.navigationRevision, slot.viewport.y, freezeChromeColor, notificationTime(), fallbackBg);
+                    slot.navigationRevision, slot.viewport.y, overlayActive || changingScale || magnified,
+                    notificationTime(), fallbackBg);
                 chromeColor = Vec4::rgba(resolved.r, resolved.g, resolved.b, resolved.a);
             }
             if (drawChrome) {
-                // A context menu belongs to the page already on screen, even
-                // while the toolbar is fading out its previous color.
-                ElementContext page = ctx;
-                page.adaptToBackdrop(chromeColor);
-                slot.darkPage = page.darkMode;
                 // Offscreen rendering uses this same fill in the exposed
                 // rubber-band gap. Keep it synchronized with the page paint.
                 // Native pages have a separate gap and async toolbar captures.
@@ -14116,7 +14149,7 @@ void SafariumApp::drawWebView(const ElementContext& ctx, DrawList& out, std::opt
                         history.available >= history.strip.height() &&
                         history.displayedOffset >= history.strip.height() && scale == 1.f && !zooming;
                     reflection.update(time_, chromeColor, full ? history.strip : Image{},
-                                      {webR.x, 0, webR.w, webR.y}, out);
+                                      {webR.x, 0, webR.w, webR.y}, out, fixedToolbarAppearance(slot));
                 }
                 edgeColor.displayed = nativeChild ? chromeColor : pageFill;
                 topColor = chromeColor;
@@ -14204,9 +14237,6 @@ void SafariumApp::drawWebView(const ElementContext& ctx, DrawList& out, std::opt
             const float shiftY = pixelScale > 0.f ? (std::round(rawShiftY * pixelScale) / pixelScale) : rawShiftY;
             const bool overlayActive = !webFullscreen_ &&
                 (slot.readerMode || slot.viewport.viewportOverlay || slot.domFixedOverlay);
-            const bool zooming = pinch_.active() || slot.pinchMetricsPending || slot.viewport.pinching;
-            const float activeVpScale = slot.viewport.scale > .01f ? slot.viewport.scale : slot.viewportScale;
-            const bool freezeChromeColor = overlayActive || zooming || activeVpScale > 1.005f;
             Vec4 initChromeColor = pageBg;
             if (slot.readerMode) {
                 topColor = pageBg;
@@ -14228,7 +14258,9 @@ void SafariumApp::drawWebView(const ElementContext& ctx, DrawList& out, std::opt
                     : safarium::OverlayChromeKeeper::Color{0.f, 0.f, 0.f, 0.f};
                 const auto resolved = slot.overlayChrome.resolve(
                     {initChromeColor.x, initChromeColor.y, initChromeColor.z, initChromeColor.w},
-                    slot.navigationRevision, slot.viewport.y, freezeChromeColor, notificationTime(), fallbackBg);
+                    slot.navigationRevision, slot.viewport.y, overlayActive || pinch_.active() ||
+                    slot.pinchMetricsPending || slot.viewport.pinching || slot.viewportScale > 1.005f,
+                    notificationTime(), fallbackBg);
                 initChromeColor = Vec4::rgba(resolved.r, resolved.g, resolved.b, resolved.a);
                 topColor = initChromeColor;
                 // A warm native tab is visible before its first new capture.
@@ -16205,8 +16237,17 @@ void SafariumApp::buildDrawList(DrawList& out, Renderer& renderer) {
             sampledTop = true;
         } else if (const Image& edgeImg = slot.frame ? slot.frame : slot.thumbnail) {
             const int topDirtyMinY = (slot.tab && edgeImg.hasNativeSurface()) ? slot.tab->lastPaintDirtyMinY() : 0;
+            bool nativeScaleMismatch = false;
+#ifdef __APPLE__
+            if (slot.tab && slot.tab->hasNativeChildView() && edgeImg.hasNativeSurface()) {
+                const auto cap = macCaptureViewport(*edgeImg.nativeSurface());
+                const float vpScale = slot.viewport.scale > .01f ? slot.viewport.scale : slot.viewportScale;
+                if (cap.scale > 0.01f && vpScale > 0.01f && std::abs(cap.scale - vpScale) > 0.01f)
+                    nativeScaleMismatch = true;
+            }
+#endif
             const bool skipTopReadback = pinch_.active() || slot.pinchMetricsPending || slot.viewport.pinching ||
-                                         overshoot_.value < 0.999f || overshoot_.returning;
+                overshoot_.value < 0.999f || overshoot_.returning || nativeScaleMismatch;
             rawPageTop = webTopEdgeColor(edgeImg, rawPageTop, 0.f, topDirtyMinY,
                                          slotTopEdgeKey(this, slot.slotId, slot.navigationRevision),
                                          skipTopReadback);
@@ -16222,7 +16263,12 @@ void SafariumApp::buildDrawList(DrawList& out, Renderer& renderer) {
     if (!webFullscreen_ && sampledTop) {
         pageToolbarCtx.adaptToBackdrop(rawPageTop);
         if (toolbarReflection_.active()) pageToolbarCtx.darkMode = toolbarReflection_.dark();
-        else webTabs_[sampleIdx].darkPage = pageToolbarCtx.darkMode;
+        if (sampleIsWeb && sampleIdx < int(webTabs_.size()) && !swipe_.visuals()) {
+            auto& slot = webTabs_[sampleIdx];
+            if (auto fixed = fixedToolbarAppearance(slot)) pageToolbarCtx.darkMode = *fixed;
+            if (!slot.readerMode) slot.toolbarDark = pageToolbarCtx.darkMode;
+            slot.darkPage = pageToolbarCtx.darkMode;
+        }
     }
     // A different card can be expanding under the cursor. Its toolbar color
     // belongs to the destination, while the grid keeps its existing tint.
@@ -16247,10 +16293,6 @@ void SafariumApp::buildDrawList(DrawList& out, Renderer& renderer) {
         drawTabOverview(overviewCtx, out, renderer, makeThemeColors(overviewDark));
     }
 
-    // Soft scroll-under-toolbar edge blur (macOS 26/27 NSScrollEdgeEffect / ToolbarGlassView parity).
-    // Sample live top-edge page luminance so dark website navbars (e.g. YouTube #0F0F0F in Light mode)
-    // automatically adapt toolbar ink & glass contrast instead of rendering black-on-charcoal,
-    // and keep the vertical rail & Tab Overview gesture transitions matched to the active toolbar tint.
     ElementContext toolbarCtx = ctx;
     const auto& toolbarPrefs = settingsStore_.data();
     const bool refractiveGlass = toolbarPrefs.refractiveGlassToolbar;
@@ -16270,7 +16312,7 @@ void SafariumApp::buildDrawList(DrawList& out, Renderer& renderer) {
     if (!webFullscreen_ && sampledTop) {
         Vec4 effectiveTop = overviewBlend > 0.001f ? lerpVec4(rawPageTop, ovBase, overviewBlend) : rawPageTop;
         toolbarCtx.adaptToBackdrop(effectiveTop);
-        if (toolbarReflection_.active()) toolbarCtx.darkMode = toolbarReflection_.dark();
+        toolbarCtx.darkMode = pageToolbarCtx.darkMode;
         topColor = effectiveTop;
     } else if (!webFullscreen_ && overviewBlend > 0.001f) {
         Vec4 effectiveTop = lerpVec4(rawPageTop, ovBase, overviewBlend);

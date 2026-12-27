@@ -133,6 +133,7 @@ struct WebTabSlot {
     bool hasDomEdgeColor = false;
     lg::Vec4 domEdgeColor{};
     bool darkPage = false;
+    std::optional<bool> toolbarDark;
     float viewportScale = 1, scrollX = 0, maxScrollX = -1;
     int entryId = 0, backEntryId = 0, forwardEntryId = 0;
     std::vector<NavigationEntry> navigationEntries;
@@ -174,6 +175,7 @@ struct WebTabSlot {
     float lastResizeScale = 0.f;
     std::shared_ptr<class ReaderSession> reader;
     bool readerMode = false;
+    bool readerDocumentLoaded = false;
     bool readerAvailable = false;
     bool readerCheckInFlight = false;
     bool readerRechecked = false;
@@ -1458,6 +1460,7 @@ private:
     lg::Rect pageBannerBounds() const;
     float lastBannerHeight_ = 0;
     lg::Vec4 readerSurround() const;
+    bool readerDocumentEligible(int idx) const;
     std::string readerTheme_;
     std::string readerFont_ = "sf";
     float webDeviceScale() const;
@@ -1497,6 +1500,7 @@ private:
     void drawBackdrop(const lg::ElementContext& ctx, lg::DrawList& out, lg::Renderer& renderer);
     void drawStartPage(const lg::ElementContext& ctx, lg::DrawList& out, lg::Renderer& renderer, const lg::ThemeColors& tc, float startReveal);
     void drawHistoryPage(const lg::ElementContext& ctx, lg::DrawList& out, lg::Renderer& renderer, const lg::ThemeColors& tc);
+    std::optional<bool> fixedToolbarAppearance(const WebTabSlot& slot) const;
     void drawWebView(const lg::ElementContext& ctx, lg::DrawList& out, std::optional<lg::Vec4>& topColor);
     void drawSidebar(const lg::ElementContext& ctx, lg::DrawList& out, lg::Renderer& renderer, const lg::ThemeColors& tc);
     void drawTabOverview(const lg::ElementContext& ctx, lg::DrawList& out, lg::Renderer& renderer, const lg::ThemeColors& tc);
