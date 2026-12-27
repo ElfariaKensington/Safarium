@@ -3,6 +3,28 @@
 
 namespace safarium {
 
+// Scale the entire control and its artwork together. Layout and drag targets
+// stay in logical points even while the glass is lifted.
+class GlassDragLift {
+    lg::Animated<float> amount_{0.f};
+    int landing_ = -1;
+public:
+    void reset() { landing_ = -1; amount_.snap(0.f); }
+    void begin(bool reduced) {
+        reset();
+        if (!reduced) amount_.animateTo(1.f, {.14f, lg::Animation::timingCurve(0, 0, .58f, 1)});
+    }
+    void land(int index) {
+        landing_ = index;
+        amount_.animateTo(0.f, {.16f, lg::Animation::timingCurve(.22f, 1, .36f, 1)});
+    }
+    void tick(float dt) { amount_.tick(dt); }
+    float progress() const { return amount_.value(); }
+    float scale() const { return 1.f + .12f * progress(); }
+    float landingScale(int index) const { return landing_ == index && index >= 0 ? scale() : 1.f; }
+    bool settling() const { return landing_ >= 0 && amount_.running(); }
+};
+
 // Uniform SDR white face tint shared by every neutral Liquid Glass button
 // (toolbar pills, popover buttons, downloads close button, settings capsules, and sheets).
 inline lg::Vec4 glassButtonWhiteTint(bool darkMode) {

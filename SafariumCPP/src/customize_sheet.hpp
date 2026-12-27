@@ -23,12 +23,13 @@ public:
     std::function<void()> resetExtensions;
     std::function<void()> onChanged;
     std::function<void(std::optional<ToolbarItem>, std::optional<lg::Vec2>)> dragNative;
-    std::function<void(const std::string&, lg::Vec2)> endExtensionPreview;
-    bool animatingDrag() const { return press_.dragging || removal_.running(); }
+    std::function<void()> endExtensionPreview;
+    void prepareToolbar(BrowserToolbar&, const std::vector<std::string>& extensionIDs);
+    bool animatingDrag() const { return press_.dragging || !releases_.empty(); }
     bool commandActive() const { return !open_ && press_.fromToolbar; }
     bool beginCommandDrag(const lg::InputEvent&, BrowserToolbar&, float width);
     void drawDrag(const lg::ElementContext&, lg::DrawList&, lg::Renderer&) const;
-    std::function<void(const std::string&, std::optional<lg::Vec2>)> previewExtensionDrop;
+    std::function<void(const std::string&, std::optional<lg::Vec2>, bool)> previewExtensionDrop;
 
     void open(bool reduced = false);
     void dismiss(bool immediate = false);
@@ -46,14 +47,22 @@ private:
         lg::Rect frame;
     };
     enum class Target { none, tile, defaultSet, done, backdrop };
+    struct Visual {
+        lg::Vec2 center{};
+        float scale = 1, lift = 0, cue = 0, alpha = 1, caption = 1;
+    };
     struct Press {
         Target target = Target::none;
         Tile tile;
         lg::Vec2 origin;
         bool fromToolbar = false;
         bool dragging = false;
+        ToolbarGroup button;
         lg::Vec2 offset{};
         std::optional<double> outsideSince;
+        Visual pickup;
+        bool dimmed = false;
+        bool matches(const Tile&) const;
     };
 
     bool open_ = false, reduced_ = false;
@@ -64,20 +73,38 @@ private:
     std::vector<Extension> extensions_;
     Press press_;
     lg::TabDrag resistance_;
-    lg::Animated<float> lift_{0.f}, cue_{0.f}, removal_{1.f};
-    Tile removed_;
+    GlassDragLift lift_;
+    lg::Animated<float> cue_{0.f}, caption_{1.f};
+    bool captionHidden_ = false;
+    enum class Landing { palette, toolbar, remove };
+    struct Release {
+        Press drag;
+        Visual start;
+        Landing landing;
+        lg::Vec2 target;
+        lg::Animated<float> progress{0.f};
+        Visual visual() const;
+    };
+    std::vector<Release> releases_;
+    Visual draggingVisual() const;
+    void finishDrag(Landing);
+    void cancelDrag();
     bool marked_ = false;
     lg::Vec2 dragCenter() const;
     float paletteOffset_ = 0, paletteContentHeight_ = 0;
 
     void layout(const lg::ElementContext&, lg::Rect);
     bool overToolbar(lg::Vec2) const;
+    bool removing() const;
+    void drawLifted(const lg::ElementContext&, lg::DrawList&, lg::Renderer&, const Press&, Visual) const;
     bool pressExtension(BrowserToolbar&);
     void clearPress();
     void applyReset(BrowserToolbar&);
+    enum class TileStyle { palette, defaultSet, liftedSet };
     void drawTile(const lg::ElementContext&, lg::DrawList&, lg::Renderer&, const Tile&,
-                  bool visible, lg::Vec4 clip, bool label = true, bool compact = false) const;
-    void drawDefault(const lg::ElementContext&, lg::DrawList&, lg::Renderer&, lg::Rect) const;
+                  bool visible, lg::Vec4 clip, TileStyle = TileStyle::palette,
+                  const Press* drag = nullptr, float lift = 0, float caption = 1) const;
+    void drawDefault(const lg::ElementContext&, lg::DrawList&, lg::Renderer&, lg::Rect, TileStyle, float lift = 0) const;
 };
 
 } // namespace safarium

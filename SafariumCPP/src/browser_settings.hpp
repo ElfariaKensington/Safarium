@@ -3,6 +3,7 @@
 #include <filesystem>
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -58,6 +59,15 @@ struct SiteSettings {
 struct ExtensionToolbarLayout {
     std::vector<std::string> order, hidden;
     std::unordered_map<std::string, std::string> zones;
+
+    // Older profiles could share a capsule with a native control. Keep
+    // their ordering on the same side, in the adjacent extension group.
+    static std::string_view standaloneZone(std::string_view zone) {
+        if (zone == "inSidebarGroup" || zone == "afterSidebar") return "afterSidebar";
+        if (zone == "inRightActionsGroup" || zone == "trailing") return "trailing";
+        if (zone == "rightOfAddressBar") return "rightOfAddressBar";
+        return "leftOfAddressBar";
+    }
 };
 
 struct BrowserSettingsData {

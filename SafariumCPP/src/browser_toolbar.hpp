@@ -3,6 +3,7 @@
 #include "download_popover.hpp"
 #include "elastic_scroll.hpp"
 #include "toolbar_customization.hpp"
+#include <array>
 #include <set>
 
 namespace safarium {
@@ -10,12 +11,16 @@ namespace safarium {
 struct ToolbarButton : lg::ToolbarIcon {
     ToolbarButton() { pressedTint = hoverTint; }
     bool placeholder = false;
+    float landingOpacity = 1;
     // Keep hit testing at the destination while drawing the remaining travel.
     struct Movement {
         lg::Vec2 delta{};
         float remaining = 0;
         lg::Vec2 offset() const { return delta * (remaining * remaining); }
         void start(lg::Vec2 distance) { delta = distance; remaining = 1; }
+        void tick(float dt, bool reduced) {
+            remaining = reduced ? 0.f : std::max(0.f, remaining - dt / .18f);
+        }
     } movement;
     std::string toolTip;
     std::string badge;
@@ -35,12 +40,13 @@ class ToolbarGroup {
     int hit(lg::Vec2 p) const;
     void tick(float dt, int hovered, int pressed, std::optional<lg::Vec2> pointer = {}, bool reducedMotion = false);
     bool isAnimating() const { return press_.lift.value > .001f || dragMotion_.moving(); }
-    void draw(const lg::ElementContext &, lg::DrawList &, float wiggleTime = -1.f,
-              int extensionStart = -1, float extensionTime = -1.f) const;
+    void draw(const lg::ElementContext &, lg::DrawList &, float wiggleTime = -1.f) const;
 
   private:
     friend class BrowserToolbar;
     float leadingWidth_ = 0, surfaceOpacity_ = 1;
+    lg::Vec2 edgeOffsets_{};
+    float fixedButtonOffset_ = 0;
     std::vector<lg::Rect> customCells_;
     lg::ToolbarPress press_;
     lg::GlassInteractionState dragMotion_;
@@ -95,6 +101,8 @@ class BrowserToolbar {
     void moveSpacer(lg::Vec2 source, std::optional<lg::Vec2> destination);
     std::function<void(ToolbarItem)> onCustomAction;
     std::optional<ToolbarItem> customizableItemAt(lg::Vec2 point) const;
+    ToolbarGroup customizationButton(ToolbarItem) const;
+    lg::Rect landCustomizationButton(ToolbarItem, float opacity);
     void placeCustomItem(ToolbarItem, lg::Vec2 point);
     std::function<void(int)> windowAction;
     std::vector<BrowserTab> tabs;
@@ -188,6 +196,7 @@ class BrowserToolbar {
     bool showTabPreviews = true;
     bool nativeToolbarBackdrop = false;
     void setReducedMotion(bool reduced);
+    bool reducedMotion() const { return reducedMotion_; }
     // Paint optional host content inside the detached tab card on the overlay tier.
     std::function<void(const lg::ElementContext &, lg::DrawList &, int, lg::Rect)> drawDragPreview;
     void drawSingleTabDragPreview(const lg::ElementContext&, lg::DrawList&, lg::Renderer&, int index, lg::Vec2 pointer);
@@ -326,9 +335,19 @@ class BrowserToolbar {
     lg::Rect clusterFrame(ToolbarItem) const;
     float buildActions(ToolbarGroup&, const std::vector<ToolbarItem>&);
     void activateToolbarItem(ToolbarItem);
+    // Each native or extension capsule has its own moving edges.
+    enum class Surface { Side, Nav, Profile, Privacy, LeftTools, Tools, AfterSidebar,
+                         BeforeAddress, AfterAddress, Trailing, TabArea, Count };
+    struct SurfaceMotion {
+        lg::Vec2 edges{};
+        ToolbarButton::Movement travel;
+        lg::Vec2 update(lg::Vec2 next, bool animate);
+    };
+    std::array<SurfaceMotion, static_cast<size_t>(Surface::Count)> surfaces_{};
+    void layoutCustomizationMotion(float& left, float& right, bool animate);
     struct ExtensionCluster {
         lg::Rect frame;
-        Part merged;
+        Surface surface;
         std::vector<int> slots;
     };
     std::vector<ExtensionCluster> extensionClusters_;

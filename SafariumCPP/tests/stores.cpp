@@ -358,11 +358,13 @@ int main(int argc, char** argv) {
         settings.data().privacyProtectionLevel = 1;
         settings.data().globalPrivacyControl = true;
         settings.data().extensionToolbar.zones["fixture"] = "inSidebarGroup";
-        settings.data().privateExtensionToolbar.zones["fixture"] = "rightOfAddressBar";
+        settings.data().privateExtensionToolbar.zones["fixture"] = "inRightActionsGroup";
+        settings.data().extensionToolbar.zones["second"] = "inBackForwardGroup";
         settings.save();
         BrowserSettingsStore layouts;
-        check(layouts.data().extensionToolbar.zones["fixture"] == "inSidebarGroup" &&
-              layouts.data().privateExtensionToolbar.zones["fixture"] == "rightOfAddressBar",
+        check(layouts.data().extensionToolbar.zones["fixture"] == "afterSidebar" &&
+              layouts.data().privateExtensionToolbar.zones["fixture"] == "trailing" &&
+              layouts.data().extensionToolbar.zones["second"] == "leftOfAddressBar",
               "Private and regular extension placements persist separately");
         auto restored = BrowserSettingsStore().data();
         check(restored.minFontSize==4 && restored.privacyProtectionLevel==1 && restored.globalPrivacyControl,

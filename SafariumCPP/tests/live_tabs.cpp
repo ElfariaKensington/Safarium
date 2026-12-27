@@ -2957,6 +2957,10 @@ static int exerciseTabs(SafariumApp& app, const fs::path& page, Renderer& render
     auto home = labelPoint("Home");
     if (home.x < 0 || !bar.customizing) return fail("Customize Toolbar sheet did not open");
     hit(home.x, home.y);
+    if (ToolbarCustomizationStore().isVisibleInToolbar(Item::home)) return fail("Palette click added Home");
+    pointer(InputEvent::MouseDown, home.x, home.y);
+    pointer(InputEvent::MouseMove, 1100, 26);
+    pointer(InputEvent::MouseUp, 1100, 26);
     if (!ToolbarCustomizationStore().isVisibleInToolbar(Item::home) || ToolbarCustomizationStore(true).isVisibleInToolbar(Item::home))
         return fail("Regular toolbar edits must persist independently of private toolbars");
     auto origin = bar.actionButtonFrame(Item::home).center();
@@ -2996,7 +3000,9 @@ static int exerciseTabs(SafariumApp& app, const fs::path& page, Renderer& render
     bar.onAction(BrowserToolbar::Action::CustomizeToolbar, -1);
     for (int i = 0; i < 48; ++i) app.tick(1.f / 120);
     auto reset = labelPoint("… or drag the default set into the toolbar.");
-    hit(reset.x + 70, reset.y + 55);
+    pointer(InputEvent::MouseDown, reset.x + 70, reset.y + 55);
+    pointer(InputEvent::MouseMove, 600, 26);
+    pointer(InputEvent::MouseUp, 600, 26);
     special(KeyCode::Escape);
     if (!until([&] { return !bar.customizing; }) || ToolbarCustomizationStore().isVisibleInToolbar(Item::home))
         return fail("Reset or Escape left toolbar customizations applied");
@@ -9420,7 +9426,23 @@ static int exerciseMenuDismissal(const fs::path& shots) {
 
 static bool exerciseDescribedEditorVisual(const fs::path& shotDir) {
     fs::create_directories(shotDir);
-    SafariumApp app(false);
+    // Use a bitmap, not a symbol. An image-only foreground can disappear
+    // on Metal even when the draw list contains a valid image command.
+    const auto fixture = fs::path(std::getenv("SAFARIUM_PROFILE_DIR")) / "palette";
+    fs::create_directory(fixture);
+    std::ofstream(fixture / "manifest.json") << R"({"manifest_version":3,"name":"Example Shield Lite","version":"1","icons":{"16":"icon.png"},"action":{}})";
+    constexpr unsigned char icon[] = {
+        137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0,
+        0, 16, 0, 0, 0, 16, 8, 2, 0, 0, 0, 144, 145, 104, 54, 0, 0, 0,
+        30, 73, 68, 65, 84, 120, 156, 99, 248, 226, 41, 65, 18, 98, 24, 213, 64, 146,
+        134, 255, 120, 1, 53, 52, 12, 66, 79, 15, 93, 13, 0, 208, 115, 118, 48, 207,
+        7, 131, 73, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+    };
+    std::ofstream(fixture / "icon.png", std::ios::binary).write(reinterpret_cast<const char*>(icon), sizeof icon);
+    auto profile = std::make_shared<BrowserProfile>();
+    if (!profile->extensions.registerInstalled("shield", fixture.string())) return false;
+    profile->settings.data().extensionToolbar.hidden = {"shield"};
+    SafariumApp app(false, profile);
     int rc = runHeadlessSession(app, 2, [&](Renderer& renderer) -> int {
         app.setReducedMotion(false);
         app.setViewport(834, 690);
@@ -9508,20 +9530,383 @@ static bool exerciseDescribedEditorVisual(const fs::path& shotDir) {
         if (label("Website Access").x >= 0) return fail("Editor Cancel did not dismiss");
 
         app.setViewport(1468, 540);
+        WebEngine::shared().enableMockFallback();
+        app.setDarkMode(false, true);
+        app.navigateActiveTab("https://gemini.google.com/");
+        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+        settle();
         auto& bar = app.toolbar();
         bar.onAction(BrowserToolbar::Action::CustomizeToolbar, -1);
+        app.tick(.06f);
+        app.buildDrawList(frame, renderer);
+        if (std::none_of(frame.glassOverlay.begin(), frame.glassOverlay.end(), [](const auto& g) {
+            return g.menuSurface && g.shadowBlur > 20 && g.shadowAlpha > 0 && g.clipRect.z == 0;
+        }) || !capture("toolbar_opening.png")) return fail("Opening shadow clipped");
         settle();
+        if (std::none_of(frame.glassOverlay.begin(), frame.glassOverlay.end(), [](const auto& g) {
+            return g.menuSurface && g.shadowBlur > 20 && g.darkMode;
+        })) return fail("Customize Toolbar ignored a dark page in a light window");
         if (!capture("toolbar_dark.png") || label("Home").x < 0 || !bar.customizing)
             return fail("Missing toolbar palette");
-        click(label("Home"));
-        if (!bar.customization->isVisibleInToolbar(safarium::ToolbarItem::home)) return fail("Home was not added");
+        using Item = safarium::ToolbarItem;
+        const auto home = label("Home");
+        const auto done = label("Done");
+        auto glassAt = [&](Vec2 center, float minWidth) {
+            return std::any_of(frame.glassOverlay.begin(), frame.glassOverlay.end(), [&](const auto& g) {
+                const auto& shape = g.shapes[0];
+                return g.shapeCount && std::abs(shape.cx - center.x) < 1 && std::abs(shape.cy - center.y) < shape.hy - 8 &&
+                       shape.hx * 2 >= minWidth && shape.radius >= 12;
+            });
+        };
+        auto darkDragAt = [&](Vec2 center) {
+            return std::any_of(frame.glassOverlay.begin(), frame.glassOverlay.end(), [&](const auto& g) {
+                const auto& shape = g.shapes[0];
+                return g.darkMode && g.shapeCount && std::abs(shape.cx - center.x) < 1 &&
+                       std::abs(shape.cy - center.y) < shape.hy - 8 && g.refractionAmount > 0 &&
+                       g.fillColor.x < .25f && g.maxLuma <= .32f && g.rimHighlightAmount > 0;
+            });
+        };
+        auto idlePaletteIsFlat = [&] {
+            return std::none_of(frame.glassOverlay.begin(), frame.glassOverlay.end(), [&](const auto& g) {
+                return g.shapeCount && !g.menuSurface && g.shapes[0].cy > 60 &&
+                       g.shapes[0].cy < label("Done").y - 26;
+            });
+        };
+        if (!idlePaletteIsFlat()) return fail("Idle palette or default set acquired drag glass");
+        auto redraw = [&](float dt = 0) {
+            if (dt > 0) app.tick(dt);
+            app.buildDrawList(frame, renderer);
+        };
+        const auto shield = label("Example Shield");
+        if (shield.x < 0 || label("Lite").y <= shield.y) return fail("Missing wrapped extension title");
+        const Vec2 freeSpace{shield.x - 112, shield.y + 74};
+        auto shieldCenter = [&]() {
+            for (auto it = frame.images.rbegin(); it != frame.images.rend(); ++it)
+                if (it->style.layer == ImageLayer::Overlay && it->image.width() == 16 &&
+                    std::abs(it->frame.center().x - label("Example Shield").x) < 1) return it->frame.center();
+            return Vec2{-1,-1};
+        };
+        const auto source = shieldCenter();
+        if (source.x < 0) return fail("Missing extension artwork");
+        point(InputEvent::MouseDown, shield);
+        point(InputEvent::MouseMove, freeSpace);
+        redraw();
+        if ((shieldCenter() - source).len() > .1f || (label("Example Shield") - shield).len() > .1f)
+            return fail("Pickup jumped from the pressed label");
+        redraw(.045f);
+        if (shieldCenter().x >= source.x || shieldCenter().x <= freeSpace.x || !capture("extension_pickup.png"))
+            return fail("Missing intermediate pickup");
+        settle();
+        const auto floating = shieldCenter();
+        if (std::abs(floating.x - freeSpace.x) > 1 || std::abs(floating.y - freeSpace.y + 26) > 1 ||
+            !darkDragAt(floating) || !capture("extension_drag.png")) return fail("Extension lost its grip or glass");
+        auto hasShield = [&](const char* file, Vec2 at) {
+            auto img = loadImageFile(shotDir / file);
+            if (!img || at.x < 5 || at.y < 5) return false;
+            auto pixels = img.pixels();
+            const size_t offset = (int(at.y * 2 - 8) * img.width() + int(at.x * 2)) * 4;
+            return pixels.size() > offset + 2 && pixels[offset] > 180 && pixels[offset] > pixels[offset + 1] + 80;
+        };
+        if (!hasShield("extension_drag.png", floating)) return fail("Metal dropped the extension bitmap");
+        auto captionAlpha = [&](std::string_view name) {
+            for (auto it = frame.texts.rbegin(); it != frame.texts.rend(); ++it)
+                if (it->tier == 2 && it->text == name) return it->color.w;
+            return 0.f;
+        };
+        auto roundControl = [&](Vec2 center, std::string_view title) {
+            if (frame.glassOverlay.empty()) return false;
+            const auto& face = frame.glassOverlay.back().shapes[0];
+            const auto caption = label(title);
+            return captionAlpha(title) > .5f && std::abs(face.cx - center.x) < 1 && std::abs(face.cy - center.y) < 1 &&
+                std::abs(face.hx - face.hy) < 1 && std::abs(face.radius - face.hy) < 1 &&
+                face.hx >= 14 && face.hx <= 21 && std::abs(caption.x - face.cx) < 1 &&
+                caption.y > face.cy + face.hy + 5;
+        };
+        if (!roundControl(floating, "Example Shield") || label("Lite").x != floating.x ||
+            label("Lite").y <= label("Example Shield").y)
+            return fail("Expected a round glass icon with both lines of the label below it");
+        point(InputEvent::MouseUp, freeSpace);
+        redraw();
+        if ((floating - shieldCenter()).len() > .1f || !darkDragAt(floating))
+            return fail("Invalid drop jumped home");
+        redraw(.04f);
+        const auto returning = shieldCenter();
+        if (returning.x <= floating.x || returning.x >= source.x || !capture("extension_return.png") ||
+            !hasShield("extension_return.png", returning)) return fail("Missing return artwork");
+        point(InputEvent::MouseDown, shield);
+        point(InputEvent::MouseMove, freeSpace);
+        redraw();
+        if ((returning - shieldCenter()).len() > .1f) return fail("Interrupted return jumped");
+        app.onInput(InputEvent::signal(InputEvent::Cancel));
+        settle();
+        if (!idlePaletteIsFlat() || (source - shieldCenter()).len() > .1f || !bar.extensions.buttons.empty())
+            return fail("Cancel left a duplicate extension");
+        app.setReducedMotion(true);
+        redraw(.016f);
+        point(InputEvent::MouseDown, source);
+        point(InputEvent::MouseMove, freeSpace);
+        redraw();
+        if ((shieldCenter() - freeSpace).len() > .1f || !darkDragAt(freeSpace))
+            return fail("Reduced motion lost the moving extension");
+        point(InputEvent::MouseMove, {370, 26});
+        redraw();
+        if (captionAlpha("Lite") > 0 || !darkDragAt({370, 26}))
+            return fail("Reduced motion did not hide the caption on entry");
+        point(InputEvent::MouseMove, freeSpace);
+        redraw();
+        if (captionAlpha("Lite") < .9f) return fail("Reduced motion left caption hidden on exit");
+        app.onInput(InputEvent::signal(InputEvent::Cancel));
+        redraw();
+        if (!idlePaletteIsFlat() || (shieldCenter() - source).len() > .1f) return fail("Reduced motion left a return");
+        app.setReducedMotion(false);
+        settle();
+        // Cross the toolbar boundary in both directions with the same bitmap.
+        const Vec2 destination{380, 26};
+        point(InputEvent::MouseDown, source);
+        point(InputEvent::MouseMove, destination);
+        redraw(.045f);
+        const float fading = captionAlpha("Lite");
+        if (fading <= 0 || fading >= .95f) return fail("Caption did not fade at toolbar entry");
+        point(InputEvent::MouseMove, freeSpace);
+        redraw();
+        if (std::abs(captionAlpha("Lite") - fading) > .01f) return fail("Reversing the caption fade jumped");
+        settle();
+        if (captionAlpha("Lite") < .9f) return fail("Leaving the toolbar lost the caption");
+        point(InputEvent::MouseMove, destination);
+        settle();
+        if (captionAlpha("Example Shield") > 0 || captionAlpha("Lite") > 0 ||
+            !capture("extension_hover.png") || !hasShield("extension_hover.png", destination))
+            return fail("Toolbar hover must hide both caption lines and retain the bitmap");
+        point(InputEvent::MouseUp, destination);
+        redraw(.045f);
+        if (bar.extensions.buttons.size() != 1 || !capture("extension_landing.png") ||
+            !hasShield("extension_landing.png", shieldCenter()))
+            return fail("Extension disappeared before landing");
+        settle();
+        const auto slot = bar.extensions.cell(0).center();
+        if (slot.x < 1 || bar.extensions.buttons[0].placeholder) return fail("Extension did not land");
+        point(InputEvent::MouseDown, slot);
+        point(InputEvent::MouseMove, freeSpace);
+        redraw();
+        if (!capture("extension_first_frame.png") || !hasShield("extension_first_frame.png", slot) ||
+            captionAlpha("Lite") > 0) return fail("Toolbar pickup lost the bitmap on its first frame");
+        settle();
+        if (!roundControl(freeSpace, "Example Shield") || !darkDragAt(freeSpace) ||
+            !capture("extension_from_toolbar.png") || !hasShield("extension_from_toolbar.png", freeSpace) ||
+            !hasShield("extension_from_toolbar.png", source))
+            return fail("Toolbar extension lost its name or artwork");
+        app.onInput(InputEvent::signal(InputEvent::FocusLost));
+        redraw();
+        if ((shieldCenter() - freeSpace).len() > .1f) return fail("Blur interrupted the return");
+        app.onInput(InputEvent::signal(InputEvent::FocusGained));
+        settle();
+        if (bar.extensions.buttons.size() != 1 || !idlePaletteIsFlat()) return fail("Blur removed extension");
+
+        // Downloads shares a capsule with the neighboring actions in the recording.
+        auto capsuleWidth = [&] {
+            for (auto& glass : frame.glassMain) {
+                auto& shape = glass.shapes[0];
+                if (glass.shapeCount && shape.cx > 1300 && shape.hy > 14 && shape.hx > 36)
+                    return shape.hx * 2;
+            }
+            return 0.f;
+        };
+        // Right-side extensions shift all native actions. Repeated layout at
+        // the same pointer position must never accumulate another slot width.
+        auto drawnShareX = [&] {
+            for (const auto& text : frame.texts)
+                if (text.tier == 1 && text.text == "sf:square.and.arrow.up" && text.y < 50) return text.x;
+            return -1.f;
+        };
+        const auto share = bar.actionButtonFrame(Item::share).center();
+        const auto restingWidth = capsuleWidth();
+        point(InputEvent::MouseDown, slot);
+        point(InputEvent::MouseMove, share);
+        redraw();
+        if (std::abs(capsuleWidth() - restingWidth) > 1 || std::abs(drawnShareX() - share.x) > 4)
+            return fail("Extension insertion jumped at entry");
+        redraw(.06f);
+        const float opening = drawnShareX();
+        const float shifted = bar.actionButtonFrame(Item::share).center().x;
+        if (opening <= shifted + 3 || opening >= share.x - 3 || std::abs(capsuleWidth() - restingWidth) > 1 ||
+            !capture("toolbar_gap_opening.png")) return fail("Native group must slide without expanding");
+        point(InputEvent::MouseMove, freeSpace);
+        redraw();
+        if (std::abs(drawnShareX() - opening) > 1) return fail("Interrupted gap jumped on exit");
+        redraw(.045f);
+        if (drawnShareX() <= opening || drawnShareX() >= share.x + 3)
+            return fail("Interrupted gap did not close smoothly");
+        point(InputEvent::MouseMove, share);
+        settle();
+        if (captionAlpha("Lite") > 0 || bar.extensionZones.empty() || bar.extensionZones.front() != "trailing")
+            return fail("Extension preview merged into native actions or retained its caption");
+        point(InputEvent::MouseUp, share);
+        settle();
+        for (int i = 0; i < 60; ++i) {
+            point(InputEvent::MouseMove, share);
+            redraw(1.f / 120);
+            if (std::abs(drawnShareX() - shifted) > 4 || std::abs(capsuleWidth() - restingWidth) > 1)
+                return fail("Repeated layout pushed native actions into the tabs");
+        }
+        const auto extCell = bar.extensions.cell(0);
+        if (extCell.x <= bar.actionGroup().frame.right() + 5 ||
+            std::none_of(frame.glassMain.begin(), frame.glassMain.end(), [&](const auto& glass) {
+                const auto& shape = glass.shapes[0];
+                return glass.shapeCount && std::abs(shape.cx - extCell.center().x) < 1 &&
+                    shape.hx >= 17 && shape.hx < 20 && shape.cx - shape.hx > bar.actionGroup().frame.right();
+            }) || !capture("toolbar_gap_open.png")) return fail("Missing separate extension capsule");
+        point(InputEvent::MouseDown, extCell.center());
+        point(InputEvent::MouseMove, freeSpace);
+        redraw(.06f);
+        const float closing = drawnShareX();
+        if (closing <= shifted + 3 || closing >= share.x - 3 || std::abs(capsuleWidth() - restingWidth) > 1 ||
+            !capture("toolbar_gap_closing.png")) return fail("Native group did not slide back as a unit");
+        settle();
+        point(InputEvent::MouseUp, freeSpace);
+        settle();
+        if (!bar.extensions.buttons.empty() || std::abs(capsuleWidth() - restingWidth) > 1 ||
+            std::abs(drawnShareX() - share.x) > 4 || !capture("toolbar_gap_closed.png"))
+            return fail("Removing an extension left a gap in the toolbar");
+
+        const auto downloads = bar.actionButtonFrame(Item::downloads).center();
+        const auto originalWidth = capsuleWidth();
+        const Vec2 outside{downloads.x - 55, 190};
+        point(InputEvent::MouseDown, downloads);
+        point(InputEvent::MouseMove, outside);
+        redraw();
+        if (std::none_of(frame.texts.begin(), frame.texts.end(), [&](const auto& text) {
+                return text.tier == 2 && text.text == "sf:arrow.down.circle" && text.color.w > .5f &&
+                    std::abs(text.x - downloads.x) < 4 && std::abs(text.y - downloads.y) < 4;
+            })) return fail("First toolbar pickup frame lost the Downloads icon");
+        if (originalWidth <= 100 || std::abs(capsuleWidth() - originalWidth) > 1)
+            return fail("Shared capsule jumped on pickup");
+        redraw(.06f);
+        const float between = capsuleWidth();
+        settle();
+        if (between >= originalWidth || between <= capsuleWidth() || !darkDragAt(outside) ||
+            !roundControl(outside, "Downloads") || label("×").x < 0 ||
+            !capture("downloads_drag.png")) return fail("Missing Downloads label, removal cue or reflow");
+        point(InputEvent::MouseMove, downloads);
+        redraw(.04f);
+        if (label("×").x < 0) return fail("Removal cue blinked off");
+        point(InputEvent::MouseMove, outside);
+        redraw(.025f);
+        point(InputEvent::MouseUp, outside);
+        redraw(.045f);
+        if (!darkDragAt(outside) || !capture("downloads_remove.png")) return fail("Downloads vanished on release");
+        settle();
+        if (bar.customization->isVisibleInToolbar(Item::downloads) || !idlePaletteIsFlat())
+            return fail("Downloads removal did not finish");
+        if (!glassAt(done, 80)) return fail("Done did not use the shared glass capsule");
+        point(InputEvent::MouseMove, done);
+        point(InputEvent::MouseDown, done);
+        app.tick(1.f / 60);
+        app.buildDrawList(frame, renderer);
+        if (std::none_of(frame.glassOverlay.begin(), frame.glassOverlay.end(), [&](const auto& g) {
+            return g.shapeCount && std::abs(g.shapes[0].cx - done.x) < 1 && g.pressAmount > 0;
+        })) return fail("Done did not light up on press");
+        point(InputEvent::MouseMove, {done.x - 95, done.y});
+        point(InputEvent::MouseUp, {done.x - 95, done.y});
+        settle();
+        if (!bar.customizing) return fail("Dragging off Done dismissed the panel");
+        point(InputEvent::MouseDown, home);
+        point(InputEvent::MouseMove, {1100, 26});
+        app.onInput(InputEvent::signal(InputEvent::Cancel));
+        point(InputEvent::MouseUp, {1100, 26});
+        settle();
+        if (bar.draggedItem || bar.customization->isVisibleInToolbar(Item::home))
+            return fail("A cancelled palette drag committed its preview");
+        click(home);
+        if (bar.customization->isVisibleInToolbar(Item::home)) return fail("Home changed on click");
+        const Vec2 target{1200, 26};
+        const auto withoutHome = capsuleWidth();
+        point(InputEvent::MouseDown, home);
+        point(InputEvent::MouseMove, target);
+        redraw(.06f);
+        if (capsuleWidth() <= withoutHome || capsuleWidth() >= withoutHome + 36)
+            return fail("Native insertion did not open a gap during hover");
+        settle();
+        if (std::abs(capsuleWidth() - withoutHome - 36) > 1)
+            return fail("Native hover did not reserve the destination cell");
+        if (!glassAt(target, 32) || !darkDragAt(target) || captionAlpha("Home") > 0 ||
+            bar.customization->isVisibleInToolbar(Item::home))
+            return fail("Palette did not preview a complete button before drop");
+        point(InputEvent::MouseUp, target);
+        redraw();
+        if (!darkDragAt(target)) return fail("Valid drop discarded the lifted button");
+        redraw(.04f);
+        if (!capture("toolbar_landing.png") || captionAlpha("Home") > 0 ||
+            std::any_of(frame.texts.begin(), frame.texts.end(), [](const auto& text) {
+                return text.tier == 1 && text.text == "sf:house" && text.color.w > .01f;
+            }))
+            return fail("Missing intermediate toolbar landing");
+        settle();
+        if (!bar.customization->isVisibleInToolbar(Item::home)) return fail("Home was not added");
+        const auto nav = bar.navigationGroup().frame;
+        const Vec2 grab{nav.right() - 8, nav.center().y};
+        const Vec2 drop{grab.x + 58, 220};
+        point(InputEvent::MouseDown, grab);
+        point(InputEvent::MouseMove, drop);
+        settle();
+        const Vec2 lifted = nav.center() + (drop - grab);
+        if (!glassAt(lifted, 64) || !darkDragAt(lifted) || !capture("toolbar_drag.png")) return fail("Navigation pill lost grab offset or glass");
+        for (const auto& glyph : {"sf:chevron.left", "sf:chevron.right"})
+            if (std::none_of(frame.texts.begin(), frame.texts.end(), [&](const auto& text) {
+                return text.tier == 2 && text.text == glyph && std::abs(text.y - lifted.y) < 3 &&
+                       std::abs(text.x - lifted.x) < nav.w / 2;
+            })) return fail("Navigation drag lost a chevron");
+        const Vec2 overWhite{drop.x, 485};
+        point(InputEvent::MouseMove, overWhite);
+        settle();
+        if (!darkDragAt(nav.center() + (overWhite - grab)) || !capture("toolbar_drag_white.png"))
+            return fail("Dragged group lost dark glass when it crossed the sheet edge");
+        escape();
+        if (bar.draggedItem || !bar.customization->isVisibleInToolbar(Item::backForward))
+            return fail("Escape did not restore the dragged group");
+        point(InputEvent::MouseDown, grab);
+        point(InputEvent::MouseMove, drop);
+        point(InputEvent::MouseUp, drop);
+        settle();
+        if (bar.customization->isVisibleInToolbar(Item::backForward)) return fail("Dropped group was not removed");
         auto reset = label("… or drag the default set into the toolbar.");
-        click({reset.x + 70, reset.y + 55});
-        if (bar.customization->isVisibleInToolbar(safarium::ToolbarItem::home)) return fail("Toolbar reset failed");
+        const Vec2 strip{reset.x + 70, reset.y + 55};
+        click(strip);
+        if (!bar.customization->isVisibleInToolbar(Item::home)) return fail("Click reset the toolbar");
+        point(InputEvent::MouseDown, strip);
+        point(InputEvent::MouseMove, target);
+        point(InputEvent::MouseUp, target);
+        settle();
+        if (bar.customization->isVisibleInToolbar(Item::home) ||
+            !bar.customization->isVisibleInToolbar(Item::backForward)) return fail("Toolbar reset failed");
         app.setViewport(834, 460);
+        app.navigateActiveTab("");
         app.setDarkMode(false, true);
         settle();
-        if (!capture("toolbar_light.png")) return 1;
+        if (std::none_of(frame.glassOverlay.begin(), frame.glassOverlay.end(), [](const auto& g) {
+            return g.menuSurface && g.shadowBlur > 20 && !g.darkMode;
+        })) return fail("Customize Toolbar did not return to light glass");
+        if (!idlePaletteIsFlat() || !capture("toolbar_light.png")) return fail("Light palette acquired glass");
+        const Vec2 lightTarget{420, 208};
+        point(InputEvent::MouseDown, shieldCenter());
+        point(InputEvent::MouseMove, lightTarget);
+        settle();
+        if (!roundControl(lightTarget, "Example Shield") || darkDragAt(lightTarget) || !capture("extension_light.png") ||
+            !hasShield("extension_light.png", lightTarget)) return fail("Light drag lost extension artwork");
+        escape();
+        point(InputEvent::MouseDown, label("Home"));
+        point(InputEvent::MouseMove, lightTarget);
+        settle();
+        const auto lightIcon = lightTarget - Vec2{0, 26};
+        if (!glassAt(lightIcon, 32) || darkDragAt(lightIcon) || !capture("toolbar_light_drag.png"))
+            return fail("Light palette drag lost its light material");
+        app.setDarkMode(true, true);
+        settle();
+        if (!darkDragAt(lightIcon) || !capture("toolbar_dark_mode_drag.png"))
+            return fail("Lifted palette button stayed light after switching to dark mode");
+        escape();
+        if (!idlePaletteIsFlat()) return fail("Cancelling a drag left glass on the palette");
+        app.setDarkMode(false, true);
+        settle();
         click(label("Done"));
         if (bar.customizing) return fail("Toolbar Done did not dismiss");
         return 0;

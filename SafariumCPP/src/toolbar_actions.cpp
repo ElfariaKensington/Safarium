@@ -128,17 +128,13 @@ void SafariumApp::setupCustomization() {
         if (!inserted) layout.order.push_back(id);
         return layout;
     };
-    customizeSheet_.previewExtensionDrop = [this, placement](const std::string& id, std::optional<Vec2> point) {
+    customizeSheet_.previewExtensionDrop = [this, placement](const std::string& id, std::optional<Vec2> point, bool fromToolbar) {
         auto preview = point ? placement(id, *point) : extensionLayout();
-        if (!point) preview.hidden.push_back(id);
-        layoutExtensionButtons(preview, id);
+        if (!point && fromToolbar) preview.hidden.push_back(id);
+        layoutExtensionButtons(preview, point || fromToolbar ? id : std::string{});
     };
-    customizeSheet_.endExtensionPreview = [this](const std::string& id, Vec2 from) {
+    customizeSheet_.endExtensionPreview = [this] {
         layoutExtensionButtons(extensionLayout());
-        auto it = std::find(toolbarExtIDs_.begin(), toolbarExtIDs_.end(), id);
-        if (it == toolbarExtIDs_.end() || prefersReducedMotion()) return;
-        auto slot = it - toolbarExtIDs_.begin();
-        bar_.extensions.buttons[slot].movement.start(from - bar_.extensions.cell(slot).center());
     };
     customizeSheet_.placeExtension = [this, placement, persist](const std::string& id, Vec2 point) {
         extensionLayout() = placement(id, point);

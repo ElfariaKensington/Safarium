@@ -918,6 +918,9 @@ int main(int argc, char** argv) {
         auto& buttons = toolbar.extensions;
         buttons.buttons.resize(toolbar.extensionZones.size());
         toolbar.layout(1500, 800);
+        check(toolbar.extensionZones == std::vector<std::string>{"afterSidebar", "afterSidebar",
+              "leftOfAddressBar", "leftOfAddressBar", "rightOfAddressBar", "trailing", "trailing"},
+              "Legacy toolbar zones move to separate extension capsules");
         for (int i = 0; i < int(buttons.buttons.size()); ++i) {
             auto cell = buttons.cell(i);
             check(cell.w > 0 && buttons.hit(cell.center()) == i, "Extension slot keeps its hit target");
@@ -925,6 +928,19 @@ int main(int argc, char** argv) {
             check(toolbar.extensionDropZone(cell.center().x, toolbar.extensionZones[i]) == toolbar.extensionZones[i],
                   "Dropping a toolbar extension in place preserves its zone");
         }
+        const auto side = toolbar.sidebarGroup().frame;
+        const auto nav = toolbar.navigationGroup().frame;
+        const auto actions = toolbar.actionGroup().frame;
+        check(buttons.cell(0).x > side.right() && buttons.cell(1).right() < nav.x &&
+              buttons.cell(2).x > nav.right() && buttons.cell(4).right() < actions.x &&
+              buttons.cell(5).x > actions.right(), "Native controls and extensions have distinct bounds");
+        for (auto previous : {"inSidebarGroup", "inBackForwardGroup", "inRightActionsGroup", "trailing"})
+            for (auto group : {side, nav, actions}) {
+                auto zone = toolbar.extensionDropZone(group.center().x, previous);
+                check(zone == "afterSidebar" || zone == "leftOfAddressBar" ||
+                      zone == "rightOfAddressBar" || zone == "trailing",
+                      "Dropping on a native group chooses a separate extension zone");
+            }
         check(buttons.hit(toolbar.tabRect(0).center()) == -1, "Extension groups leave the address field accessible");
         toolbar.layout(440, 800);
         check(buttons.cell(0).w == 0, "Hidden extension groups cannot retain a hit target");
@@ -1028,7 +1044,7 @@ int main(int argc, char** argv) {
             roundBar.privacyShieldTint = [] { return Vec4::hex(0xff9500); };
             roundBar.privacyShieldToolTip = [] { return std::string("Not Secure (HTTP) — Click to view Privacy Report"); };
             roundBar.extensions.buttons.resize(1);
-            roundBar.extensionZones = {"trailingActions"};
+            roundBar.extensionZones = {"trailing"};
             roundBar.layout(1200, 800);
             const Rect actionPriv = roundBar.actionButtonFrame(Item::privacyReport);
             const Rect actionNewTab = roundBar.actionButtonFrame(Item::newTab);

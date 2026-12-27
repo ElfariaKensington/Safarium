@@ -16421,6 +16421,7 @@ void SafariumApp::buildDrawList(DrawList& out, Renderer& renderer) {
     if (stripHeight_) separateStrip_.draw(toolbarCtx,out,renderer,bar_);
     if (bar_.favoritesBarVisible) drawFavoritesBar(toolbarCtx, out, renderer);
     const auto firstControl = out.glassMain.size();
+    customizeSheet_.prepareToolbar(bar_, toolbarExtIDs_);
     bar_.draw(toolbarCtx, out, renderer, &sidebarCtx);
     if (lightGlass > 0)
         for (size_t i = firstControl; i < out.glassMain.size(); ++i)
@@ -16466,10 +16467,14 @@ void SafariumApp::buildDrawList(DrawList& out, Renderer& renderer) {
 #endif
 
     // Secondary Safarium overlays
-    if (customizeSheet_.isOpen()) customizeSheet_.draw(ctx, out, renderer, bar_, contentBounds());
-    customizeSheet_.drawDrag(ctx, out, renderer);
     ElementContext toolbarPopoverCtx = popoverCtx;
     toolbarPopoverCtx.darkMode = toolbarCtx.darkMode;
+    if (customizeSheet_.isOpen() || customizeSheet_.animatingDrag()) {
+        auto customization = toolbarPopoverCtx;
+        customization.darkMode = ctx.darkMode || toolbarCtx.darkMode || bar_.privateMode;
+        if (customizeSheet_.isOpen()) customizeSheet_.draw(customization, out, renderer, bar_, contentBounds());
+        customizeSheet_.drawDrag(customization, out, renderer);
+    }
     const auto toolbarPopoverTheme = themeFor(toolbarPopoverCtx);
     drawFindBar(toolbarPopoverCtx, out, renderer, toolbarPopoverTheme);
     if (!tabOverviewOpen_ && !webFullscreen_ && notifyBanner_.height() > 0) {
@@ -16607,7 +16612,7 @@ void SafariumApp::updateDisplayIdleState() {
            (menuDismissal_ && menuDismissal_->animating()) || bar_.hasActiveAnimation() ||
            separateStrip_.dragging() || separateStrip_.capturesPointer() ||
            verticalRail_.dragging() || verticalRail_.capturesPointer() || verticalRail_.isAnimatingRows() ||
-           (customizeSheet_.isOpen() && (bar_.customizing || customizeSheet_.animatingDrag())) ||
+           (customizeSheet_.isOpen() && bar_.customizing) || customizeSheet_.animatingDrag() ||
            toolbarReflection_.animating();
     busy = busy || pinch_.active() || pullRefresh_.isActive() ||
            elastic_.isAnimatingRubberBand() || elastic_.isAnimatingKeyboardScroll() || elastic_.isOverscrolling() ||

@@ -1,5 +1,6 @@
 #include "swift_bridge.hpp"
 #include "browser_toolbar.hpp"
+#include "browser_settings.hpp"
 #include "toolbar_menu_style.hpp"
 #include "safarium_metrics.hpp"
 #include <cctype>
@@ -125,10 +126,7 @@ int ToolbarGroup::hit(Vec2 p) const {
     return -1;
 }
 void ToolbarGroup::tick(float dt, int hovered, int pressed, std::optional<Vec2> pointer, bool reducedMotion) {
-    for (auto& button : buttons) {
-        auto& motion = button.movement;
-        motion.remaining = reducedMotion ? 0.f : std::max(0.f, motion.remaining - dt / .18f);
-    }
+    for (auto& button : buttons) button.movement.tick(dt, reducedMotion);
     // Retain physical capture across drag-out. Only the local tint disarms.
     bool held = pressed >= 0 && pressed < int(buttons.size());
     press_.tick(dt, held);
@@ -149,9 +147,14 @@ void ToolbarGroup::tick(float dt, int hovered, int pressed, std::optional<Vec2> 
     }
     dragMotion_.step(dt, true, reducedMotion);
 }
-void ToolbarGroup::draw(const ElementContext &c, DrawList &out, float wiggleTime,
-                        int extensionStart, float extensionTime) const {
+void ToolbarGroup::draw(const ElementContext &c, DrawList &out, float wiggleTime) const {
     if (buttons.empty() || frame.w <= 1 || surfaceOpacity_ <= .001f) return;
+    // A returning single button brings its surface with it. Shared capsules
+    // keep their surface while just the returning artwork crossfades.
+    float landing = 0;
+    for (const auto& b : buttons) if (!b.placeholder) landing = std::max(landing, b.landingOpacity);
+    if (landing <= 0) return;
+    const float opacity = surfaceOpacity_ * landing;
     const auto surface = out.glassMain.size();
     const auto rects = out.uiMainRects.size();
     auto material = glassStyle;
@@ -179,7 +182,8 @@ void ToolbarGroup::draw(const ElementContext &c, DrawList &out, float wiggleTime
                              (!c.custom || c.custom->globalGlass.effectIsInteractive.value_or(true));
     const auto motion = dragMotion_.effectiveOffset(c.windowActive, interactive);
     auto surfaceFrame = frame;
-    surfaceFrame.x += motion.x;
+    surfaceFrame.x += motion.x + edgeOffsets_.x;
+    surfaceFrame.w += edgeOffsets_.y - edgeOffsets_.x;
     surfaceFrame.y += motion.y;
     auto transform = drawToolbarSurface(c, out, surfaceFrame, hovered_ >= 0, press_.lift.value, material);
     if (out.glassMain.size() > surface) {
@@ -207,9 +211,9 @@ void ToolbarGroup::draw(const ElementContext &c, DrawList &out, float wiggleTime
         if (!material.cornerRadius && shape.stretchX > 0 && shape.stretchY > 0)
             shape.radius = std::min(shape.hx * shape.stretchX, shape.hy * shape.stretchY) /
                            std::min(shape.stretchX, shape.stretchY);
-        if (surfaceOpacity_ < 1) {
-            glass.transparency = 1 - surfaceOpacity_ * (1 - glass.transparency);
-            glass.shadowAlpha *= surfaceOpacity_;
+        if (opacity < 1) {
+            glass.transparency = 1 - opacity * (1 - glass.transparency);
+            glass.shadowAlpha *= opacity;
         }
     } else if (out.uiMainRects.size() > rects) {
         if (!c.windowActive && !c.custom) {
@@ -218,23 +222,23 @@ void ToolbarGroup::draw(const ElementContext &c, DrawList &out, float wiggleTime
             out.uiMainRects.back().borderColor = c.darkMode ? Vec4::rgba(1.f, 1.f, 1.f, .14f)
                                                             : Vec4::rgba(0.f, 0.f, 0.f, .15f);
         }
-        out.uiMainRects.back().fillColor.w *= surfaceOpacity_;
-        out.uiMainRects.back().borderColor.w *= surfaceOpacity_;
+        out.uiMainRects.back().fillColor.w *= opacity;
+        out.uiMainRects.back().borderColor.w *= opacity;
     }
     for (int i = 0; i < int(buttons.size()); ++i) {
         const auto &b = buttons[i];
-        if (b.placeholder) continue;
+        if (b.placeholder || b.landingOpacity <= 0) continue;
+        std::optional<ScopedPopoverTransform> fade;
+        if (b.landingOpacity < 1) fade.emplace(out, PopoverTransform{{}, 1, b.landingOpacity});
         auto r = cell(i);
         auto travel = b.movement.offset();
-        r.x += travel.x + motion.x;
+        r.x += travel.x + motion.x + fixedButtonOffset_;
         r.y += travel.y + motion.y;
         if (separators && i > 0) {
             drawToolbarDivider(c, out, {r.x - .5f, r.center().y - 10, 1, 20});
             out.uiMainRects.back().fillColor.w *= surfaceOpacity_ * clampf(r.w / 37.f, 0, 1);
         }
-        const bool extension = extensionStart >= 0 && i >= extensionStart;
-        const float base = extension ? extensionTime : wiggleTime;
-        if (base >= 0) r.x += customizeWiggle(base + .14f * (extension ? i - extensionStart : i));
+        if (wiggleTime >= 0) r.x += customizeWiggle(wiggleTime + .14f * i);
         if (!b.symbol.empty() && b.symbol.rfind("text:", 0) == 0) {
             const bool hot = c.windowActive && i == hovered_;
             const bool down = c.windowActive && i == pressed_;
@@ -408,24 +412,15 @@ float BrowserToolbar::buildActions(ToolbarGroup& group, const std::vector<Custom
     return group.buttons.empty() ? 0.f : (group.buttons.size() == 1 ? 36.f : group.buttons.size() * 36.f + 4.f);
 }
 
-// Same placement names and hysteresis as ExtensionsToolbarCoordinator.
+// Native buttons only serve as landmarks. Reserve an independent capsule
+// beside them, with hysteresis when crossing a boundary during a drag.
 std::string BrowserToolbar::extensionDropZone(float x, const std::string& previous) const {
-    auto bounds = [&](Part part, Rect fallback) {
-        for (const auto& cluster : extensionClusters_) if (cluster.merged == part) return cluster.frame;
-        return fallback;
-    };
-    auto actions = bounds(Part::Tools, tools_.frame);
-    auto side = bounds(Part::Side, side_.frame);
-    auto arrows = bounds(Part::Nav, nav_.frame);
-    if (actions.w > 1 && x >= actions.x - (previous == "inRightActionsGroup" ? 8 : 2))
-        return x > actions.right() ? "trailing" : "inRightActionsGroup";
-    if (side.w > 1 && x <= side.right() + (previous == "inSidebarGroup" ? 8 : -2)) return "inSidebarGroup";
-    if (arrows.w > 1) {
-        float pad = previous == "inBackForwardGroup" ? 8 : -2;
-        if (x < arrows.x - pad) return "afterSidebar";
-        if (x <= arrows.right() + pad) return "inBackForwardGroup";
-    }
-    bool fromRight = previous == "rightOfAddressBar" || previous == "inRightActionsGroup" || previous == "trailing";
+    const auto prior = ExtensionToolbarLayout::standaloneZone(previous);
+    if (tools_.frame.w > 1 && x >= tools_.frame.x - (prior == "trailing" ? 8 : 2))
+        return "trailing";
+    if (nav_.frame.w > 1 && nav_.frame.center().x < track_.center().x &&
+        x < nav_.frame.x + (prior == "afterSidebar" ? 8 : -2)) return "afterSidebar";
+    const bool fromRight = prior == "rightOfAddressBar" || prior == "trailing";
     return x < addressPanel().center().x + (fromRight ? -6 : 6) ? "leftOfAddressBar" : "rightOfAddressBar";
 }
 
@@ -442,15 +437,12 @@ void BrowserToolbar::layoutExtensionClusters(float& left, float& right, float de
         std::all_of(extensionZones.begin(), extensionZones.end(), [](const auto& z) { return z == "leftOfAddressBar"; }))
         return single();
 
-    std::vector<int> sidebar, after, arrows, beforeAddress, afterAddress, actions, trailing;
+    std::vector<int> after, beforeAddress, afterAddress, trailing;
     for (int i = 0; i < int(extensionZones.size()); ++i) {
-        const auto& zone = extensionZones[i];
-        if (zone == "inSidebarGroup" && side_.frame.w > 1 && !sidebarHeader_ && side_.frame.right() <= left)
-            sidebar.push_back(i);
-        else if (zone == "afterSidebar" && nav_.frame.w > 1 && nav_.frame.right() <= left) after.push_back(i);
-        else if (zone == "inBackForwardGroup" && nav_.frame.w >= 36 && nav_.frame.right() <= left) arrows.push_back(i);
+        const auto zone = ExtensionToolbarLayout::standaloneZone(extensionZones[i]);
+        if (zone != extensionZones[i]) extensionZones[i] = zone;
+        if (zone == "afterSidebar" && nav_.frame.w > 1 && nav_.frame.right() <= left) after.push_back(i);
         else if (zone == "rightOfAddressBar") afterAddress.push_back(i);
-        else if (zone == "inRightActionsGroup" && tools_.frame.w > 1) actions.push_back(i);
         else if (zone == "trailing") trailing.push_back(i);
         else beforeAddress.push_back(i);
     }
@@ -463,17 +455,9 @@ void BrowserToolbar::layoutExtensionClusters(float& left, float& right, float de
 
     // Preserve logical button indices for menus, hover, badges and popup anchors.
     extensions.customCells_.resize(extensionZones.size());
-    auto add = [&](std::vector<int>& ids, float x, Part merged = Part::Empty) {
-        if (ids.empty()) return;
-        Rect frame{x, 8, width(ids), 36};
-        if (const auto* group = actionGroupFor(merged)) {
-            frame.x = std::min(x, group->frame.x);
-            frame.w += group->frame.w;
-        } else {
-            const float p = pad(ids);
-            frame.w += p;
-            x += p * .5f;
-        }
+    auto add = [&](const std::vector<int>& ids, float x, Surface surface) {
+        Rect frame{x, 8, width(ids) + pad(ids), 36};
+        x += pad(ids) * .5f;
         for (int i : ids) {
             extensions.customCells_[i] = {x, 8, 32, 36};
             x += 32;
@@ -484,64 +468,85 @@ void BrowserToolbar::layoutExtensionClusters(float& left, float& right, float de
             extensions.frame.x = std::min(extensions.frame.x, frame.x);
             extensions.frame.w = end - extensions.frame.x;
         }
-        extensionClusters_.push_back({frame, merged, ids});
+        extensionClusters_.push_back({frame, surface, ids});
     };
-    auto insert = [&](float x, float amount) {
+    if (!after.empty()) {
+        const float x = nav_.frame.x;
+        const float amount = width(after) + pad(after) + 7.5f;
         for (auto* group : {&side_, &nav_, &privacy_, &leftTools_})
             if (group->frame.w > 0 && group->frame.x >= x && group->frame.x < left) group->frame.x += amount;
         left += amount;
-    };
-    if (!sidebar.empty()) {
-        float x = side_.frame.right();
-        insert(x, width(sidebar));
-        add(sidebar, x, Part::Side);
-    }
-    if (!after.empty()) {
-        float x = nav_.frame.x;
-        insert(x, width(after) + pad(after) + 7.5f);
-        add(after, x);
-    }
-    if (!arrows.empty()) {
-        float x = nav_.frame.right();
-        insert(x, width(arrows));
-        add(arrows, x, Part::Nav);
+        add(after, x, Surface::AfterSidebar);
     }
     if (!beforeAddress.empty()) {
-        add(beforeAddress, left);
+        add(beforeAddress, left, Surface::BeforeAddress);
         left += width(beforeAddress) + pad(beforeAddress) + gap;
     }
     if (!trailing.empty()) {
         float amount = width(trailing) + pad(trailing) + 7.5f;
         right -= amount;
         if (tools_.frame.w > 0) tools_.frame.x -= amount;
-        add(trailing, tools_.frame.w > 0 ? tools_.frame.right() + 7.5f : right + 7.5f);
-    }
-    if (!actions.empty()) {
-        right -= width(actions);
-        tools_.frame.x -= width(actions);
-        add(actions, tools_.frame.right(), Part::Tools);
+        add(trailing, tools_.frame.w > 0 ? tools_.frame.right() + 7.5f : right + 7.5f, Surface::Trailing);
     }
     if (!afterAddress.empty()) {
         right -= width(afterAddress) + pad(afterAddress);
-        add(afterAddress, right);
+        add(afterAddress, right, Surface::AfterAddress);
         right -= gap;
     }
 }
 
+Vec2 BrowserToolbar::SurfaceMotion::update(Vec2 next, bool animate) {
+    if (!animate || edges.y <= edges.x || next.y <= next.x) travel = {};
+    else if ((edges - next).lenSq() > .01f) travel.start(edges + travel.offset() - next);
+    edges = next;
+    return travel.offset();
+}
+
+void BrowserToolbar::layoutCustomizationMotion(float& left, float& right, bool animate) {
+    // Logical cells stay at their destinations for hit tests. Move both ends
+    // of each visible capsule with the same easing as the adjacent buttons.
+    std::array<Rect, static_cast<size_t>(Surface::Count)> frames{};
+    auto index = [](Surface key) { return static_cast<size_t>(key); };
+    frames[index(Surface::Side)] = side_.frame;
+    frames[index(Surface::Nav)] = nav_.frame;
+    frames[index(Surface::Profile)] = profile_.frame;
+    frames[index(Surface::Privacy)] = privacy_.frame;
+    frames[index(Surface::LeftTools)] = leftTools_.frame;
+    frames[index(Surface::Tools)] = tools_.frame;
+    frames[index(Surface::TabArea)] = {left, 0, right - left, 0};
+    if (extensionClusters_.empty()) frames[index(Surface::BeforeAddress)] = extensions.frame;
+    for (const auto& cluster : extensionClusters_) frames[index(cluster.surface)] = cluster.frame;
+    for (size_t i = 0; i < frames.size(); ++i)
+        surfaces_[i].update({frames[i].x, frames[i].right()}, animate);
+
+    auto offset = [&](Surface key) { return surfaces_[index(key)].travel.offset(); };
+    auto fixed = [&](ToolbarGroup& group, Surface key) {
+        group.edgeOffsets_ = offset(key);
+        group.fixedButtonOffset_ = group.edgeOffsets_.x;
+    };
+    fixed(side_, Surface::Side);
+    fixed(nav_, Surface::Nav);
+    fixed(profile_, Surface::Profile);
+    fixed(privacy_, Surface::Privacy);
+    leftTools_.edgeOffsets_ = offset(Surface::LeftTools);
+    tools_.edgeOffsets_ = offset(Surface::Tools);
+    extensions.edgeOffsets_ = offset(Surface::BeforeAddress);
+    const auto area = offset(Surface::TabArea);
+    left += area.x;
+    right += area.y;
+}
+
 void BrowserToolbar::drawExtensionClusters(const ElementContext& c, const ElementContext& side, DrawList& out) const {
-    auto phase = [&](Part part) { return wiggleTime(part == Part::Side ? 0.f : part == Part::Nav ? .14f : .30f); };
-    for (auto part : {Part::Side, Part::Profile, Part::Nav, Part::Tools}) {
-        if (std::none_of(extensionClusters_.begin(), extensionClusters_.end(),
-            [part](const auto& cluster) { return cluster.merged == part; }))
-            actionGroupFor(part)->draw(part == Part::Side ? side : c, out, phase(part));
-    }
+    side_.draw(side, out, wiggleTime(0));
+    profile_.draw(c, out, wiggleTime(.30f));
+    nav_.draw(c, out, wiggleTime(.14f));
+    tools_.draw(c, out, wiggleTime(.30f));
     if (extensionClusters_.empty()) return extensions.draw(c, out, wiggleTime(.08f));
     float extensionPhase = .08f;
     for (const auto& cluster : extensionClusters_) {
-        auto host = actionGroupFor(cluster.merged);
-        ToolbarGroup group = host ? *host : ToolbarGroup{};
-        if (host) for (int i = 0; i < int(host->buttons.size()); ++i) group.customCells_.push_back(host->cell(i));
+        ToolbarGroup group;
         group.frame = cluster.frame;
+        group.edgeOffsets_ = surfaces_[static_cast<size_t>(cluster.surface)].travel.offset();
         for (int i : cluster.slots) {
             if (extensions.hovered_ == i) group.hovered_ = int(group.buttons.size());
             if (extensions.pressed_ == i) group.pressed_ = int(group.buttons.size());
@@ -553,8 +558,7 @@ void BrowserToolbar::drawExtensionClusters(const ElementContext& c, const Elemen
             group.customCells_.push_back(extensions.cell(i));
             group.buttons.push_back(extensions.buttons[i]);
         }
-        group.draw(cluster.merged == Part::Side ? side : c, out, phase(cluster.merged),
-                   host ? int(host->buttons.size()) : 0, wiggleTime(extensionPhase));
+        group.draw(c, out, wiggleTime(extensionPhase));
         extensionPhase += .14f;
     }
 }
@@ -909,14 +913,6 @@ void BrowserToolbar::layout(float w, float h) {
         tools_.frame = {w - 8.5f - tw, 8, tw, 36};
         right = tools_.frame.x;
     }
-    visitActions([&](auto item, Vec2 center, auto& motion) {
-        for (auto& old : previousActions) if (old.item == item) {
-            motion = old.motion;
-            if ((old.center - center).lenSq() > .01f)
-                motion.start(old.center + motion.offset() - center);
-            break;
-        }
-    });
     if (actionHit(CustomToolbarItem::downloads).part == Part::Empty) downloads.close();
     float ew = extensions.buttons.empty() ? 0.f : (extensions.buttons.size() == 1 ? 36.f : extensions.buttons.size() * 32.f + (extensions.buttons.size() == 2 ? 9.f : 8.f));
     if (nav_.frame.w > 0) {
@@ -930,6 +926,17 @@ void BrowserToolbar::layout(float w, float h) {
     for (auto& b : nav_.buttons) b.placeholder = draggedItem == CustomToolbarItem::backForward;
     for (auto& b : privacy_.buttons) b.placeholder = draggedItem == CustomToolbarItem::privacyReport;
     layoutExtensionClusters(left, right, ew, gap);
+    // Compare final cells on both sides. Comparing an already shifted cell
+    // with its pre-extension position accumulates the entire extension width
+    // on every layout, even when the pointer is stationary.
+    visitActions([&](auto item, Vec2 center, auto& motion) {
+        for (auto& old : previousActions) if (old.item == item) {
+            motion = old.motion;
+            if ((old.center - center).lenSq() > .01f)
+                motion.start(old.center + motion.offset() - center);
+            break;
+        }
+    });
     if (customization) {
         // Custom spaces reserve fixed points beside the address capsule.
         const float extraLeft = customization->leftSpacerExtraWidth();
@@ -954,6 +961,8 @@ void BrowserToolbar::layout(float w, float h) {
             dismissTabPreview();
         }
     }
+    layoutCustomizationMotion(left, right, customizing && !reducedMotion_ && !resized && !tabLayoutChanged);
+
     // CompactTabAddressBar.computeFillWidth and computeTrackCenterOffset.
     using namespace safarium::Metrics;
     const float available = std::max(1.f, std::floor(right - left - gap));
@@ -1387,6 +1396,40 @@ std::optional<CustomToolbarItem> BrowserToolbar::customizableItemAt(Vec2 point) 
     return {};
 }
 
+ToolbarGroup BrowserToolbar::customizationButton(CustomToolbarItem item) const {
+    ToolbarGroup lifted;
+    if (item == CustomToolbarItem::sidebar || item == CustomToolbarItem::backForward) {
+        const auto& group = item == CustomToolbarItem::sidebar ? side_ : nav_;
+        lifted.frame = group.frame;
+        lifted.buttons = group.buttons;
+        lifted.separators = group.separators;
+        lifted.leadingWidth_ = group.leadingWidth_;
+        lifted.glassStyle = group.glassStyle;
+    } else if (auto hit = actionHit(item); auto group = actionGroupFor(hit.part)) {
+        lifted.frame = group->cell(hit.i);
+        lifted.buttons = {group->buttons[hit.i]};
+        lifted.glassStyle = group->glassStyle;
+    }
+    return lifted;
+}
+
+Rect BrowserToolbar::landCustomizationButton(CustomToolbarItem item, float opacity) {
+    if (item == CustomToolbarItem::addressBar) return track_;
+    if (item == CustomToolbarItem::sidebar || item == CustomToolbarItem::backForward) {
+        auto& group = item == CustomToolbarItem::sidebar ? side_ : nav_;
+        for (auto& button : group.buttons) button.landingOpacity = opacity;
+        return group.frame;
+    }
+    const auto hit = actionHit(item);
+    if (hit.i < 0) return {};
+    auto& group = hit.part == Part::LeftTools ? leftTools_ : hit.part == Part::Privacy ? privacy_ : tools_;
+    if (hit.i >= int(group.buttons.size())) return {};
+    auto& button = group.buttons[hit.i];
+    button.landingOpacity = opacity;
+    button.movement = {};
+    return group.cell(hit.i);
+}
+
 void BrowserToolbar::moveSpacer(Vec2 source, std::optional<Vec2> destination) {
     if (!customization) return;
     for (size_t i = 0; i < spacerFrames_.size(); ++i) {
@@ -1446,13 +1489,6 @@ void BrowserToolbar::placeCustomItem(CustomToolbarItem item, Vec2 point) {
     cancel();
     menu_.close();
     layout(width_, height_);
-    if (!reducedMotion_ && customizing && safarium::isMovableAction(item)) {
-        auto hit = actionHit(item);
-        if (hit.part == Part::LeftTools || hit.part == Part::Tools) {
-            auto& group = hit.part == Part::LeftTools ? leftTools_ : tools_;
-            group.buttons[hit.i].movement.start(point - group.cell(hit.i).center());
-        }
-    }
 }
 
 bool BrowserToolbar::isEmptyTitlebar(float x, float y) const {
@@ -2895,6 +2931,13 @@ double BrowserToolbar::nextIdleWakeSeconds(float currentTime) const {
 }
 
 void BrowserToolbar::tick(float dt) {
+    bool reflow = false;
+    for (auto& surface : surfaces_) {
+        if (surface.travel.remaining <= 0) continue;
+        surface.travel.tick(dt, reducedMotion_);
+        reflow = true;
+    }
+    if (reflow) layout(width_, height_);
     customizeTime_ = customizing && !reducedMotion_ ? std::fmod(customizeTime_ + dt, .72f) : 0.f;
     time_ += dt;
     // History callbacks can arrive between paints. Start the glide on the
@@ -3202,7 +3245,7 @@ void BrowserToolbar::triggerDownloadBounce() {
 }
 
 void BrowserToolbar::drawDownloadsProgressRing(const ElementContext &c, DrawList &out) const {
-    if (downloadRingOpacity_ <= .005f) return;
+    if (downloadRingOpacity_ <= .005f || draggedItem == CustomToolbarItem::downloads) return;
     const auto hit = actionHit(CustomToolbarItem::downloads);
     const auto *group = actionGroupFor(hit.part);
     if (!group || hit.i < 0 || hit.i >= int(group->buttons.size())) return;
@@ -4305,6 +4348,9 @@ void BrowserToolbar::draw(ElementContext c, DrawList &out, Renderer &renderer, c
     drawExtensionClusters(c, sideContext, out);
     leftTools_.draw(c, out, wiggleTime(.22f));
     privacy_.draw(c, out);
+    // CustomizeSheet supplies a per-frame handoff, even if layout did not run.
+    for (auto* group : {&side_, &nav_, &leftTools_, &tools_, &privacy_, &extensions})
+        for (auto& button : group->buttons) button.landingOpacity = 1;
     if (addressVisible()) {
         const ScopedPopoverTransform fade(out, {{}, 1.f, draggedItem == CustomToolbarItem::addressBar ? .25f : 1.f});
         drawTabs(c, out, renderer);
