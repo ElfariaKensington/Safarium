@@ -77,6 +77,20 @@ int main(int argc, char** argv) {
 
     testTouchArtwork(check);
     {
+        const std::string source = "https://www.reddit.com/comments/example/?query=private#comment";
+        for (const auto* host : {"preview.redd.it", "cf.preview.redd.it", "i.redd.it"}) {
+            const auto image = std::string("https://") + host + "/example.png?width=900";
+            check(mediaLinkReferrer(source, image) == "https://www.reddit.com/",
+                  "Reddit image opens send only the source origin");
+            check(mediaLinkReferrer("https://reddit.com.example.org/", image).empty(),
+                  "Unrelated openers cannot claim a Reddit referrer");
+        }
+        check(mediaLinkReferrer(source, "http://preview.redd.it/example.png").empty() &&
+              mediaLinkReferrer(source, "https://preview.redd.it.example.org/example.png").empty() &&
+              mediaLinkReferrer(source, "https://other.example.org/").empty(),
+              "Image referrers do not cross insecure or unrelated destinations");
+    }
+    {
         namespace site = safarium::site_storage;
         check(site::domain("..NEWS.Example.COM") == "news.example.com" &&
               site::matches("news.example.com","example.com") && !site::matches("notexample.com","example.com") &&
@@ -332,7 +346,27 @@ int main(int argc, char** argv) {
     check(Store::buildSearchUrl(Engine::Kagi, "cats") == "https://kagi.com/search?q=cats" &&
           Store::buildSearchUrl(Engine::Perplexity, "cats") == "https://www.perplexity.ai/search?q=cats",
           "SafariShell search providers");
-    std::ofstream(dir / "settings-cpp.json") << R"({"searchEngine":6})";
+    {
+        std::ofstream(dir / "settings-cpp.json") << R"({"startPageOrder":["readingList","unknown","readingList",5,"favorites"]})";
+        const auto restored = Store().data().startPageOrder;
+        check(restored.front() == start_page::ReadingList && restored[1] == start_page::Favorites &&
+              std::is_permutation(restored.begin(), restored.end(), start_page::defaultOrder.begin()),
+              "Ignore duplicate and invalid Start Page keys, then append missing sections");
+        HistoryStore sites((dir / "frequent").string());
+        sites.recordVisit("https://once.example/", "Once");
+        sites.recordVisit("https://www.repeat.example/first", "Start");
+        sites.recordVisit("https://other.example/", "Other");
+        sites.recordVisit("https://other.example/", "Other");
+        sites.recordVisit("https://repeat.example/latest", "Last");
+        sites.recordVisit("https://repeat.example/latest", "Last");
+        auto top = sites.frequentSites();
+        check(top.size() == 2 && top[0].host == "repeat.example" && top[0].visits == 3 &&
+              top[0].url == "https://repeat.example/latest" && sites.frequentSites(1).size() == 1,
+              "Group repeated web visits by host and open the latest URL");
+        sites.clearSince(0);
+        check(sites.frequentSites().empty(), "Clearing history clears frequent sites");
+    }
+    std::ofstream(dir / "settings-cpp.json") << R"({"searchEngine":6,"refractiveGlassToolbar":true})";
     BrowserSettingsStore settings;
     check(!Store::isNewInstallation() && !settings.data().welcomePending, "Skip setup on existing installations");
     check(settings.data().searchEngine == Engine::Brave, "Preserve provider in pre-migration profiles");
@@ -345,6 +379,12 @@ int main(int argc, char** argv) {
     check(settings.data().effectiveSearchEngine(true) == Engine::Kagi, "Shared search default");
     settings.data().samePrivateSearch = false;
     check(!settings.data().showFavoritesBar, "Favorites Bar is hidden in profiles without a preference");
+    {
+        std::ifstream file(dir / "settings-cpp.json");
+        const std::string saved((std::istreambuf_iterator<char>(file)), {});
+        check(saved.find("refractiveGlassToolbar") == std::string::npos && saved.find("searchEngine") != std::string::npos,
+              "Saving a legacy profile retires the old toolbar option");
+    }
     check(settings.data().tabLayout == "compact" && settings.data().cmdNumberSwitch &&
           !settings.data().autoCloseSeconds() && !settings.data().activateNewTabs, "Swift tab defaults");
     {
@@ -375,6 +415,11 @@ int main(int argc, char** argv) {
     settings.data().autoCloseTabs = 2;
     settings.data().openPagesInTabs = 2;
     settings.data().showFavoritesBar = true;
+    check(settings.data().startPageOrder == start_page::defaultOrder && !settings.data().showFrequentlyVisited,
+          "Frequently Visited is opt-in on existing profiles");
+    std::swap(settings.data().startPageOrder.front(), settings.data().startPageOrder.back());
+    settings.data().showFrequentlyVisited = true;
+    settings.data().showSuggestionsInStartPage = false;
     settings.data().showFullWebsiteAddress = true;
     SiteSettings site;
     site.contentBlockers = false;
@@ -403,6 +448,8 @@ int main(int argc, char** argv) {
           reopened.data().autoCloseSeconds() == 604800 && reopened.data().openPagesInTabs == 2,
           "Layout, short cuts, opening policy and inactivity preferences survive relaunch");
     check(reopened.data().showFavoritesBar, "Favorites Bar visibility persists");
+    check(reopened.data().startPageOrder == settings.data().startPageOrder && reopened.data().showFrequentlyVisited &&
+          !reopened.data().showSuggestionsInStartPage, "Persist order and independently preserve Suggestions sources");
     check(reopened.data().showFullWebsiteAddress, "Full address preference persists");
     check(!reopened.data().showRecentlyViewed && reopened.data().showBackgroundImage, "Start Page preferences");
 

@@ -259,6 +259,7 @@ void WebsiteDataSheet::syncTable() {
 bool WebsiteDataSheet::input(const InputEvent& e) {
     using E = InputEvent;
     if (!isOpen()) return false;
+    continueSheetDrag(sheet_, e);
     syncTable();
     removeBtn_.setEnabled(canRemoveSelected());
     removeAllBtn_.setEnabled(canRemoveAll());
@@ -324,7 +325,11 @@ bool WebsiteDataSheet::input(const InputEvent& e) {
     }
     searchFocused_ = false;
     if (contains(listRect_,pointer)) table_.input(e);
-    else table_.setFocused(false);
+    else {
+        table_.setFocused(false);
+        if (!removeBtn_.frame.contains(pointer) && !removeAllBtn_.frame.contains(pointer))
+            sheet_.input(e);
+    }
     return true;
 }
 

@@ -1,5 +1,6 @@
 #include "../resources/fonts/ui_fonts.hpp"
 #include "site_permission.hpp"
+#include "dialog_motion_cases.hpp"
 #include "welcome_cases.hpp"
 #include "sf_icons.hpp"
 #include "trackpad_replay_cases.hpp"
@@ -47,6 +48,7 @@ int main(int argc, char** argv) {
     runPipOverlayTests();
     runPageTranslateTests();
     runWebsiteDataTests();
+    runDialogMotionTests();
     runSwipeNavigationTests();
     using namespace lg;
     using safarium::BrowserTab;
@@ -1494,7 +1496,7 @@ int main(int argc, char** argv) {
                 for (auto& button : group->buttons)
                     check(button.pressedTint == button.hoverTint, "Toolbar presses match hover");
             const auto tab = tb.tabRect(0);
-            float x = tb.tabLayout == "compact" ? tabControls(tab).reload : tab.right() - 20;
+            float x = tab.right() - (tb.tabLayout == "compact" ? 42.f : 20.f);
             auto hoverAddress = [&](float px) {
                 auto e = InputEvent::signal(InputEvent::MouseMove);
                 e.x = px; e.y = tab.center().y;
@@ -1504,6 +1506,15 @@ int main(int argc, char** argv) {
             };
             check(hoverAddress(tab.center().x), "Address hover works in every tab layout");
             check(!hoverAddress(x), "Reload keeps its own tooltip");
+            {
+                ElementContext c{}; c.vpW = 1200; c.vpH = 800; c.windowActive = true;
+                Renderer r;
+                DrawList frame;
+                tb.draw(c, frame, r);
+                check(std::any_of(frame.texts.begin(), frame.texts.end(), [&](const auto& glyph) {
+                    return glyph.text == "sf:arrow.clockwise" && std::abs(glyph.x - x) < .5f;
+                }), "Reload uses the compact pitch and keeps the standalone trailing inset");
+            }
             check(!hoverAddress(tb.tabLayout == "compact" ? tabControls(tab).page : tab.x + 20),
                   "Page Menu keeps its own tooltip");
             ElementContext ctx{}; ctx.vpW = 1200; ctx.vpH = 800; ctx.windowActive = true;
@@ -1565,7 +1576,18 @@ int main(int argc, char** argv) {
                 pressed(InputEvent::MouseUp, x);
                 check(holds == before + 1 && !prepared, "Leaving the button or cancelling disarms the hold");
                 tb.tabs[tb.selected].readerActive = true;
-                const float activeX = tab.right() - 18.f;
+                const bool compact = tb.tabLayout == "compact";
+                const float activeX = compact ? tab.right() - 18.f : tab.x + 20.f;
+                DrawList activeFrame;
+                tb.draw(ctx, activeFrame, renderer);
+                check(std::any_of(activeFrame.uiMainRects.begin(), activeFrame.uiMainRects.end(), [&](const auto& rect) {
+                    return rect.w == 10.5f && rect.h == 13.f && std::abs(rect.x + rect.w / 2 - activeX) < 1.f;
+                }), "Reader glyph stays in the Page button slot in every layout");
+                check(std::any_of(activeFrame.uiMainRects.begin(), activeFrame.uiMainRects.end(), [&](const auto& rect) {
+                    if (rect.clipRect.w < 28 || rect.clipRect.w > 34 || rect.fillColor.w < .8f) return false;
+                    return compact ? std::abs(rect.clipRect.x + rect.clipRect.w - tab.right()) < 4.f
+                                   : std::abs(rect.clipRect.x - tab.x) < 2.f;
+                }), "Reader cap follows the correct rounded end of the address field");
                 pressed(InputEvent::MouseDown, activeX);
                 tb.tick(.36f);
                 check(holds == before + 2 && tb.capturesPointer(), "Holding the active Reader icon requests exit");
@@ -1573,7 +1595,7 @@ int main(int argc, char** argv) {
                 tb.tick(.5f);
                 pressed(InputEvent::MouseUp, activeX);
                 check(holds == before + 2 && !tb.capturesPointer() && !prepared && !tb.menuOpen(),
-                      "Closing Reader consumes release even when the icon moves");
+                      "Closing Reader consumes release in every layout");
             }
             tb.setReducedMotion(false);
             check(!pressed(InputEvent::MouseDown, x) && !tb.menuOpen() && !prepared &&
@@ -1971,7 +1993,24 @@ int main(int argc, char** argv) {
                     shine |= (g.pressAmount > 0 && g.hdrPressShine > 0) ||
                              (g.hoverAmount > 0 && g.hdrHoverShine > 0);
             check(!shine, "Reordering tab strips never emits HDR pointer shine");
+            check(!frame.glassOverlay.empty() &&
+                  frame.glassOverlay.back().fillColor.w == safarium::glassButtonWhiteTint(false).w &&
+                  frame.glassOverlay.back().refractionAmount >= 24.f && frame.glassOverlay.back().blurMix < .2f,
+                  "Reordering lifts the entire strip control in toolbar glass");
+            strip.tick(.15f);
+            DrawList raised;
+            c.darkMode = true;
+            strip.draw(c, raised, renderer, toolbar);
+            check(!raised.glassOverlay.empty() && !frame.glassOverlay.empty() &&
+                  raised.glassOverlay.back().fillColor.w == safarium::glassButtonWhiteTint(true).w &&
+                  raised.glassOverlay.back().shapes[0].hy > frame.glassOverlay.back().shapes[0].hy,
+                  "The lifted glass grows smoothly and follows the dark toolbar");
             strip.input(InputEvent::signal(InputEvent::Cancel), toolbar);
+            strip.tick(.45f);
+            DrawList settled;
+            strip.draw(c, settled, renderer, toolbar);
+            check(!strip.dragging() && settled.glassOverlay.empty() && toolbar.tabs[1].title == "Two",
+                  "Cancellation removes the lifted layer and keeps the original order");
         };
         BrowserToolbar stripBar;
         stripBar.tabs = {{"One", "https://one.example"}, {"Two", "https://two.example"},
@@ -1991,16 +2030,12 @@ int main(int argc, char** argv) {
         auto wheel = InputEvent::signal(InputEvent::Scroll);
         wheel.x = 20;
         wheel.y = 300;
-#ifdef __linux__
-        wheel.dy = -42;
-        const float step = 42;
-#else
-        wheel.dy = -1;
-        const float step = safarium::VerticalRail::rowSize + safarium::VerticalRail::rowSpacing;
-#endif
+        // SafariumApp delivers the desktop distance in points to the rail.
+        const float step = 23.5f;
+        wheel.dy = -step;
         const auto firstY = rail.tabRect(3).y;
         check(rail.input(wheel, stripBar) && rail.tabRect(3).y == firstY - step,
-              "One discrete wheel must move the tab rail one step");
+              "The tab rail must preserve the system wheel distance");
         wheel.dy = -wheel.dy;
         check(rail.input(wheel, stripBar) && rail.tabRect(3).y == firstY,
               "Reversing the wheel returns the tab rail to its first row");
@@ -2496,7 +2531,10 @@ int main(int argc, char** argv) {
                         if (r.w > 80.f && r.h >= 28.f && std::abs(r.fillColor.w - 1.0f) < .001f)
                             foundOpaqueDragCard = true;
                     }
-                    check(!foundOpaqueDragCard && !df.glassOverlay.empty(),
+                    check(!foundOpaqueDragCard && !df.glassOverlay.empty() &&
+                          df.glassOverlay.back().fillColor.w == safarium::glassButtonWhiteTint(darkTheme).w &&
+                          df.glassOverlay.back().refractionAmount >= 24.f &&
+                          df.glassOverlay.back().refractionHeight >= 14.f && df.glassOverlay.back().blurMix < .2f,
                           "Dragged compact tab uses translucent lifted glass without an opaque overlay card");
                 }
                 auto mu = InputEvent::signal(InputEvent::MouseUp); mu.x = mv.x; mu.y = mv.y;
@@ -2779,8 +2817,8 @@ int main(int argc, char** argv) {
                         // Settled (0.25s total): reaches full active pill width.
                         crowd.tick(0.20f);
                         const float wEnd = liftedCardWidth();
-                        check(std::abs(wEnd - (crowd.tabRect(6).w - 5.f)) < 1.5f,
-                              "Background tab drag morph settles cleanly to full active pill width");
+                        check(std::abs(wEnd - (crowd.tabRect(6).w - 5.f) * 1.12f) < 1.5f,
+                              "Background tab drag settles at active width with the same lift as toolbar buttons");
 
                         // Drag right across narrow tabs all the way to the rightmost slot (index 13).
                         const float rightEnd = crowd.tabRect(13).right() - 6.f;

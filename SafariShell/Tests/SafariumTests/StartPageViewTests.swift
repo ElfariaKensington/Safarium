@@ -13,6 +13,11 @@ final class StartPageViewTests: HermeticTestCase {
         "Safarium.StartPage.showFavorites",
         "Safarium.StartPage.showRecent",
         "Safarium.StartPage.showPrivacy",
+        "Safarium.StartPage.showReadingList",
+        "Safarium.StartPage.showRecentlyClosed",
+        "Safarium.StartPage.showSuggestions",
+        "Safarium.StartPage.showFrequentlyVisited",
+        "Safarium.StartPage.sectionOrder",
     ]
     private var savedFavorites: [AssetLoader.BookmarkEntry] = []
     private var window: NSWindow?
@@ -364,6 +369,90 @@ final class StartPageViewTests: HermeticTestCase {
     }
 
     // MARK: - Section visibility preferences
+
+    func testStartSectionOrderAndCancellation() throws {
+        UserDefaults.standard.set(["readingList", "missing", "readingList"], forKey: "Safarium.StartPage.sectionOrder")
+        let view = makeView()
+        let observer = makeView()
+        let original = view.sectionOrder
+        XCTAssertEqual(original.first, .readingList)
+        XCTAssertEqual(Set(original), Set(StartPageSection.allCases))
+        XCTAssertEqual(original.count, StartPageSection.allCases.count)
+        let w = host(view)
+        let content = view.makeEditContent()
+        view.addSubview(content)
+        let group = try XCTUnwrap(descendants(StartPageSectionRows.self, in: content).first)
+        func pointer(_ type: NSEvent.EventType, _ y: CGFloat) throws -> NSEvent {
+            try XCTUnwrap(NSEvent.mouseEvent(with: type, location: group.convert(NSPoint(x: 90, y: y), to: nil),
+                                             modifierFlags: [], timestamp: 1, windowNumber: w.windowNumber,
+                                             context: nil, eventNumber: 1, clickCount: 1, pressure: 1))
+        }
+        MotionPreference.overrideForTesting = true
+        defer { MotionPreference.overrideForTesting = false }
+        for cancel in 0..<3 {
+            group.mouseDown(with: try pointer(.leftMouseDown, 10))
+            group.mouseDragged(with: try pointer(.leftMouseDragged, 62))
+            XCTAssertEqual(view.sectionOrder, original)
+            if cancel == 0 { group.cancelOperation(nil) }
+            if cancel == 1 { NotificationCenter.default.post(name: NSWindow.didResignKeyNotification, object: w) }
+            group.mouseUp(with: try pointer(.leftMouseUp, cancel == 2 ? 200 : 62))
+            XCTAssertEqual(view.sectionOrder, original)
+        }
+        group.mouseDown(with: try pointer(.leftMouseDown, 10))
+        group.mouseDragged(with: try pointer(.leftMouseDragged, 62))
+        group.mouseUp(with: try pointer(.leftMouseUp, 62))
+        XCTAssertEqual(view.sectionOrder[2], .readingList)
+        XCTAssertEqual(makeView().sectionOrder, view.sectionOrder)
+        XCTAssertEqual(observer.sectionOrder, view.sectionOrder)
+        view.layoutSubtreeIfNeeded()
+        let document = try XCTUnwrap(scrollView(in: view)?.documentView)
+        XCTAssertTrue(document.isFlipped)
+        let recent = document.convert(view.recentRowStack.bounds, from: view.recentRowStack)
+        let reading = document.convert(view.readingGrid.bounds, from: view.readingGrid)
+        XCTAssertLessThan(recent.maxY, reading.minY)
+    }
+
+    func testReadingAndSuggestionControls() throws {
+        seedHistory([("Newest", "https://repeat.example/latest"), ("Earlier", "https://www.repeat.example/first"),
+                     ("Once", "https://one.example/")])
+        let view = makeView()
+        let w = host(view)
+        let edit = view.makeEditContent()
+        XCTAssertTrue(view.suggestionsGrid.isHidden)
+        let frequent = try XCTUnwrap(edit.viewWithTag(110) as? NSButton)
+        frequent.performClick(nil)
+        XCTAssertFalse(view.suggestionsGrid.isHidden)
+        XCTAssertEqual(descendants(NSTextField.self, in: view.suggestionsGrid).map(\.stringValue), ["repeat.example"])
+        let item = try XCTUnwrap(view.suggestionsGrid.arrangedSubviews.first as? NSStackView)
+        let pill = try XCTUnwrap(item.arrangedSubviews.first)
+        var selected: URL?
+        view.onSelectURL = { selected = $0 }
+        view.layoutSubtreeIfNeeded()
+        func pointer(_ type: NSEvent.EventType, x: CGFloat) throws -> NSEvent {
+            try XCTUnwrap(NSEvent.mouseEvent(with: type, location: pill.convert(NSPoint(x: x, y: 10), to: nil),
+                                             modifierFlags: [], timestamp: 1, windowNumber: w.windowNumber,
+                                             context: nil, eventNumber: 1, clickCount: 1, pressure: 1))
+        }
+        pill.mouseDown(with: try pointer(.leftMouseDown, x: 10))
+        pill.mouseUp(with: try pointer(.leftMouseUp, x: -4))
+        XCTAssertNil(selected)
+        pill.mouseDown(with: try pointer(.leftMouseDown, x: 10))
+        pill.mouseUp(with: try pointer(.leftMouseUp, x: 10))
+        XCTAssertEqual(selected?.absoluteString, "https://repeat.example/latest")
+        XCTAssertFalse(makeView().suggestionsGrid.isHidden)
+        XCTAssertFalse(view.readingGrid.isHidden)
+        let reading = try XCTUnwrap(descendants(NSButton.self, in: edit).first { $0.accessibilityLabel() == "Reading List" })
+        reading.performClick(nil)
+        XCTAssertTrue(makeView().readingGrid.isHidden)
+        reading.performClick(nil)
+        AssetLoader.shared.clearHistory()
+        XCTAssertTrue(view.suggestionsGrid.isHidden)
+        view.configurePrivateMode(true)
+        XCTAssertTrue(view.readingGrid.arrangedSubviews.isEmpty)
+        XCTAssertTrue(view.suggestionsGrid.arrangedSubviews.isEmpty)
+        let labels = descendants(NSTextField.self, in: view.makeEditContent()).map(\.stringValue)
+        XCTAssertFalse(labels.contains("Reading List") || labels.contains("Suggestions") || labels.contains("Frequently Visited"))
+    }
 
     func testDefaultSectionVisibility() {
         let view = makeView()

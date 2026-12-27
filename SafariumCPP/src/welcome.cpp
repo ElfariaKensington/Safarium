@@ -110,6 +110,7 @@ void WelcomeScreen::skipIntro() {
 void WelcomeScreen::close(bool reducedMotion) {
     focus(Focus::None);
     error_ = false;
+    surface_.cancel();
     closing_ = true;
     exit_ = reducedMotion ? exitDuration : 0;
 }
@@ -128,7 +129,7 @@ float WelcomeScreen::pageOpacity() const {
 }
 
 bool WelcomeScreen::animating() const {
-    return !ready() || start_.needsAnimation() || skip_.needsAnimation();
+    return !ready() || surface_.animating() || start_.needsAnimation() || skip_.needsAnimation();
 }
 
 int WelcomeScreen::hit(Vec2 p) const {
@@ -142,6 +143,7 @@ int WelcomeScreen::hit(Vec2 p) const {
 WelcomeScreen::Action WelcomeScreen::input(const InputEvent& ev, const ElementContext& c) {
     using E = InputEvent;
     if (closing_) return Action::None;
+    if (ev.type != E::MouseDown) surface_.input(ev);
     const bool plainKey = ev.type == E::KeyDown && !ev.cmd && !ev.alt && !ev.ctrl;
     const bool enter = plainKey && (ev.keyCode == KeyCode::Return || ev.keyCode == KeyCode::KeypadEnter);
     const bool escape = plainKey && ev.keyCode == KeyCode::Escape;
@@ -164,6 +166,7 @@ WelcomeScreen::Action WelcomeScreen::input(const InputEvent& ev, const ElementCo
     }
     if (escape) {
         if (pressed_ >= 0 || c.pointerDown) {
+            surface_.cancel();
             pressed_ = -1;
             focus(Focus::None);
             return Action::None;
@@ -213,6 +216,7 @@ WelcomeScreen::Action WelcomeScreen::input(const InputEvent& ev, const ElementCo
     }
     if (engine_.input(ev,c) || import_.input(ev,c)) return action_;
     if (start_.input(ev) || skip_.input(ev)) return action_;
+    if (ev.type == E::MouseDown && pressed_ < 0) surface_.input(ev);
     if (enter && pressed_ < 0 && !c.pointerDown) return Action::Start;
     return Action::None;
 }
@@ -288,53 +292,55 @@ void WelcomeScreen::draw(const ElementContext& ctx, DrawList& dl, Renderer* rend
         dl.uiOverlayRects.push_back(makeRectCmd(c, window, 0,
             c.darkMode ? Vec4::hex(0x071124,.28f*blend) : Vec4::hex(0xc9daed,.16f*blend)));
     }
-    if (glass > 0) {
-        dl.beginOverlayGroup();
-        drawSettingsGlassPanel(c, dl, card_, (43-11*open)*s);
-        auto& surface = dl.glassOverlay.back();
-        surface.fillColor = c.darkMode ? Vec4::hex(0x252932,.75f) : Vec4::hex(0xf9fcff,.79f);
-        surface.shadowAlpha = c.darkMode ? .34f : .20f;
-        surface.shadowOffsetY = 9*s;
-        surface.shadowBlur = 30*s;
-        surface.transparency = 1-glass;
-        dl.beginOverlayGroup();
-    }
+    surface_.draw(c, dl, card_, [&] {
+        if (glass > 0) {
+            dl.beginOverlayGroup();
+            drawSettingsGlassPanel(c, dl, card_, (43-11*open)*s);
+            auto& surface = dl.glassOverlay.back();
+            surface.fillColor = c.darkMode ? Vec4::hex(0x252932,.75f) : Vec4::hex(0xf9fcff,.79f);
+            surface.shadowAlpha = c.darkMode ? .34f : .20f;
+            surface.shadowOffsetY = 9*s;
+            surface.shadowBlur = 30*s;
+            surface.transparency = 1-glass;
+            dl.beginOverlayGroup();
+        }
 
-    const float pt = 30*s;
-    const float prefixW = renderer ? renderer->measureTextWidth("Welcome to ",pt,FontWeight::Semibold) : 158*s;
-    const float nameW = 113*s;
-    const float nameX = cx + .5f*prefixW*prefix;
-    const float titleY = cy-214*s*open + 1.93f*bell((t-4.465f)/.161f);
-    const Vec4 titleInk = c.darkMode ? Vec4::hex(0xf7fbff) : Vec4::hex(0x101c36);
-    const float pre = smooth(4.798f, 5.136f, t);
-    if (wordmark_) {
-        // Four prefiltered sizes keep the same silhouette all the way into
-        // the heading, including on renderers without mipmap sampling.
-        const float w = filmBounds(c).h*(800.f/720)*(1-fit) + (nameW/.84f)*fit;
-        const Rect source = w > 600 ? Rect{0,0,2400,600} : w > 300 ? Rect{0,600,1200,300} :
-                            w > 150 ? Rect{1200,600,600,150} : Rect{1800,600,300,75};
-        const auto ink = lerp4(Vec4::hex(0x121c37), titleInk, glass);
-        float wordmarkY = titleY;
-#ifdef __APPLE__
-        // Align the settled wordmark with the Core Text baseline.
-        wordmarkY += 1.25f*s*fit;
-#endif
-        dl.drawImage(wordmark_, {nameX-w*.5f, wordmarkY-w*.125f, w, w*.25f},
-                     {.layer=ImageLayer::Overlay, .scale=ImageScale::Stretch, .tint=ink, .source=source});
-        if (lastFrame_ && t < 4.16f) {
-            const float fade = 1-smooth(filmEnd,4.16f,t);
-            const ScopedPopoverTransform settle(dl, {{cx,cy},w/(filmBounds(c).h*(800.f/720)),fade});
-            drawArt(c,dl,lastFrame_,1);
-        } else lastFrame_ = {};
-    } else {
-        putTextCmd(c,dl,"Safarium",nameX,titleY,pt,FontWeight::Semibold,titleInk,1,2);
-    }
-    if (pre > 0) putTextCmd(c, dl, "Welcome to", nameX - nameW*.5f - 7*s - (1-pre)*8,
-                            titleY + 4*(1-pre), pt, FontWeight::Semibold, opacity(titleInk,pre), 2, 2);
-    if (t > 4.97f) {
-        const ScopedPopoverTransform clip(dl, {{},1,1}, t < 5.54f ? card_.inset(8*s) : Rect{});
-        drawChoices(c, dl, renderer);
-    }
+        const float pt = 30*s;
+        const float prefixW = renderer ? renderer->measureTextWidth("Welcome to ",pt,FontWeight::Semibold) : 158*s;
+        const float nameW = 113*s;
+        const float nameX = cx + .5f*prefixW*prefix;
+        const float titleY = cy-214*s*open + 1.93f*bell((t-4.465f)/.161f);
+        const Vec4 titleInk = c.darkMode ? Vec4::hex(0xf7fbff) : Vec4::hex(0x101c36);
+        const float pre = smooth(4.798f, 5.136f, t);
+        if (wordmark_) {
+            // Four prefiltered sizes keep the same silhouette all the way into
+            // the heading, including on renderers without mipmap sampling.
+            const float w = filmBounds(c).h*(800.f/720)*(1-fit) + (nameW/.84f)*fit;
+            const Rect source = w > 600 ? Rect{0,0,2400,600} : w > 300 ? Rect{0,600,1200,300} :
+                                w > 150 ? Rect{1200,600,600,150} : Rect{1800,600,300,75};
+            const auto ink = lerp4(Vec4::hex(0x121c37), titleInk, glass);
+            float wordmarkY = titleY;
+    #ifdef __APPLE__
+            // Align the settled wordmark with the Core Text baseline.
+            wordmarkY += 1.25f*s*fit;
+    #endif
+            dl.drawImage(wordmark_, {nameX-w*.5f, wordmarkY-w*.125f, w, w*.25f},
+                         {.layer=ImageLayer::Overlay, .scale=ImageScale::Stretch, .tint=ink, .source=source});
+            if (lastFrame_ && t < 4.16f) {
+                const float fade = 1-smooth(filmEnd,4.16f,t);
+                const ScopedPopoverTransform settle(dl, {{cx,cy},w/(filmBounds(c).h*(800.f/720)),fade});
+                drawArt(c,dl,lastFrame_,1);
+            } else lastFrame_ = {};
+        } else {
+            putTextCmd(c,dl,"Safarium",nameX,titleY,pt,FontWeight::Semibold,titleInk,1,2);
+        }
+        if (pre > 0) putTextCmd(c, dl, "Welcome to", nameX - nameW*.5f - 7*s - (1-pre)*8,
+                                titleY + 4*(1-pre), pt, FontWeight::Semibold, opacity(titleInk,pre), 2, 2);
+        if (t > 4.97f) {
+            const ScopedPopoverTransform clip(dl, {{},1,1}, t < 5.54f ? card_.inset(8*s) : Rect{});
+            drawChoices(c, dl, renderer);
+        }
+    });
     if (ready() || (showSkip_ && !closing_)) drawSkip(c, dl);
 }
 

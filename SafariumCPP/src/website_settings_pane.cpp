@@ -306,20 +306,8 @@ void SafariumApp::drawWebsiteSettingsPane(const ElementContext& ctx, DrawList& o
             bool selected=settingsWebsiteSelection_==host;
             if(selected) rect(r,8,tc.accentBlue);
             Rect iconRect{r.x+10,r.y+10,16,16};
-            Image icon;
-            auto findIcon = [&](const SafariumApp& app) {
-                if (auto it=app.images_.find("ico:"+host); it!=app.images_.end() && it->second) icon=it->second;
-            };
-            findIcon(*this);
-            if (!icon) for (auto* browser : profile_->browserWindows) {
-                if (!browser->privateMode_) findIcon(*browser);
-                if (icon) break;
-            }
-            if (icon) {
-                ImageStyle style;
-                style.layer=ImageLayer::Overlay;
-                style.scale=ImageScale::Fit;
-                out.drawImage(icon,iconRect,style);
+            if (auto icon = domainFavicon(host)) {
+                icon.draw(out, iconRect, ctx.darkMode || selected, 2);
             } else {
                 text("sf:globe",iconRect.center().x,iconRect.center().y,14,FontWeight::Regular,
                      selected?Vec4::hex(0xffffff):tc.textSecondary,1);

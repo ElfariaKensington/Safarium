@@ -5,6 +5,8 @@ from tempfile import TemporaryDirectory
 from threading import Thread
 import os
 import json
+import struct
+import zlib
 import subprocess
 import sys
 import time
@@ -56,11 +58,39 @@ beach just as the first waves reached the edge of the trail.</p>
 </article></html>"""
 
 
+def favicon_png(color):
+    def chunk(tag, data):
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data))
+
+    rows = bytearray()
+    for y in range(32):
+        rows.append(0)
+        for x in range(32):
+            rows.extend(bytes((*color, 255)) if 6 <= x < 26 and 6 <= y < 26 else bytes(4))
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", 32, 32, 8, 6, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b""))
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *_args):
         pass
 
     def do_GET(self):
+        if self.path.startswith("/icon-"):
+            colors = {"red": (244, 26, 28), "blue": (19, 40, 246), "ink": (25, 26, 27)}
+            key = self.path[6:].split(".")[0]
+            if key not in colors:
+                self.send_error(404)
+                return
+            png = self.path.endswith(".png")
+            body = favicon_png(colors[key]) if png else (
+                f'<title>{key}</title><link rel="apple-touch-icon" href="/icon-ink.png">'
+                f'<link rel="icon" sizes="32x32" href="/icon-{key}.png"><p>Local test</p>').encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "image/png" if png else "text/html")
+            self.end_headers()
+            self.wfile.write(body)
+            return
         if self.path in ("/reader", "/reader-error"):
             self.send_response(200 if self.path == "/reader" else 404)
             self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -81,7 +111,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         if self.path == "/preflight":
             self.server.unapproved_request = True
-        if self.path in ("/attachment", "/second", "/preflight", "/named"):
+        if self.path in ("/attachment", "/second", "/preflight", "/named", "/blank", "/direct"):
             self.send_response(200)
             if self.path == "/named":
                 self.server.named_requests += 1
@@ -100,6 +130,8 @@ class Handler(BaseHTTPRequestHandler):
                     # The consent check can decline the attachment at its headers.
                     if self.path == "/attachment":
                         self.server.canceled_bytes.append(i * 16384)
+                    elif self.path == "/blank":
+                        self.server.blank_bytes.append(i * 16384)
                     return
                 # Exercise a paused and resumed transfer with a quiet server.
                 time.sleep(4 if i == 15 and self.path == "/second" else 0.035)
@@ -184,10 +216,14 @@ def main(command):
     if not command:
         raise SystemExit("Usage: notify_loopback.py <live-test-command> [args...]")
     with TemporaryDirectory(prefix="SafariumNotify-") as profile:
+        # CEF canonicalizes its cache root. Use the same spelling for child
+        # profiles when the system temporary directory is a symlink.
+        profile = os.path.realpath(profile)
         with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
             server.unapproved_request = False
             server.named_requests = 0
             server.canceled_bytes = []
+            server.blank_bytes = []
             server.reader_requests = 0
             server.reader_failed = False
             thread = Thread(target=server.serve_forever, daemon=True)
@@ -215,7 +251,11 @@ def main(command):
                         raise SystemExit("Unexpected network request count for renderer downloads")
                 elif not result and env.get("SAFARIUM_TEST_DOWNLOADS_ONLY"):
                     print("Bytes sent before attachment rejection:", server.canceled_bytes)
-                    if server.unapproved_request or not server.canceled_bytes or server.canceled_bytes[0] >= 32 * 16384:
+                    if server.unapproved_request:
+                        raise SystemExit("Renderer download reached the server without permission")
+                    if not server.blank_bytes or max(server.blank_bytes) >= 32 * 16384:
+                        raise SystemExit("Blank-page attachment was not rejected at its headers")
+                    if len(server.canceled_bytes) < 2 or max(server.canceled_bytes) >= 32 * 16384:
                         raise SystemExit("Pending permission allowed a transfer")
                 return result
             finally:

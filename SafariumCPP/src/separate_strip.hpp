@@ -27,6 +27,7 @@ public:
     int draggedTab() const { return dragging_ ? pressed_ : -1; }
     lg::Vec2 dragPointer() const { return pointer_; }
     bool capturesPointer() const { return captured_; }
+    bool isSettling() const { return visible() && (reorderLift_.settling() || !dropOrigins_.empty()); }
     bool visible() const { return bounds_.w > 0 && bounds_.h > 0; }
     void setExternalDrop(int insertionIndex);
     void clearExternalDrop();
@@ -37,6 +38,8 @@ public:
     void beginDropReflow(std::vector<lg::Rect> fromSlots, int insertedIndex = -1, lg::Rect incomingStart = {});
 
 private:
+    GlassDragLift reorderLift_;
+    bool reduced_ = false;
     lg::Rect bounds_, track_;
     std::vector<lg::Rect> slots_, targets_, dropOrigins_;
     float dropElapsed_ = 0;
@@ -53,7 +56,7 @@ private:
 
     lg::Rect closeRect(int index) const;
     void updateHover(int index);
-    void cancelDrag();
+    void cancelDrag(int landing = -1);
     void retarget();
     void updateDrag(BrowserToolbar&);
     void drawSlot(const lg::ElementContext&, lg::DrawList&, lg::Renderer&, BrowserToolbar&, int index, bool raised);

@@ -777,6 +777,11 @@ if(BUILD_TESTING)
             set(desktop_test_command "$<TARGET_FILE:SafariumLiveTabTests>" --test-type)
         endif()
         if(desktop_test_command)
+            add_test(NAME SafariumFaviconTests COMMAND "${Python3_EXECUTABLE}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/notify_loopback.py" ${desktop_test_command})
+            set_tests_properties(SafariumFaviconTests PROPERTIES TIMEOUT 65 RUN_SERIAL TRUE
+                ENVIRONMENT "SAFARIUM_TEST_FAVICONS=1"
+                FAIL_REGULAR_EXPRESSION "Skipping CefShutdown;Safarium renderer terminated;FATAL:")
             add_test(NAME SafariumReaderTests COMMAND "${Python3_EXECUTABLE}"
                 "${CMAKE_CURRENT_SOURCE_DIR}/tests/notify_loopback.py" ${desktop_test_command})
             set_tests_properties(SafariumReaderTests PROPERTIES TIMEOUT 65 RUN_SERIAL TRUE

@@ -1,6 +1,9 @@
 #pragma once
 
 #include "elastic_scroll.hpp"
+#include "wheel_glide.hpp"
+#include "scroll_units.hpp"
+#include "system_wheel.hpp"
 #include <cmath>
 #include <stdexcept>
 
@@ -9,6 +12,65 @@ inline void runElasticScrollTests() {
     using namespace lg;
     auto check = [](bool good, const char* message) { if (!good) throw std::runtime_error(message); };
     auto near = [](float a, float b, float tolerance = .01f) { return std::abs(a - b) < tolerance; };
+    {
+        auto event = InputEvent::signal(InputEvent::Scroll);
+        event.precise = event.inferredWheelPhase = true;
+        event.phase = ScrollPhase::Began;
+        check(continuesDiscreteWheel(event), "Inferred begin broke an active wheel burst");
+        event.phase = ScrollPhase::Changed;
+        event.dy = -40;
+        check(continuesDiscreteWheel(event), "Rapid Win32 detents lost momentum");
+        event.dy = -6;
+        check(!continuesDiscreteWheel(event), "Fractional wheel delta was smoothed twice");
+        event.dy = -40;
+        event.inferredWheelPhase = false;
+        check(!continuesDiscreteWheel(event), "Real touchpad gesture retained wheel velocity");
+    }
+    check(wheelLineDistance(0, 40, 700) == 0 && wheelLineDistance(1, 40, 700) == 40 &&
+          wheelLineDistance(5, 40, 700) == 200 && wheelLineDistance(100, 40, 700) == 700,
+          "Disabled, custom and page-sized wheel settings must keep their distances");
+    // Deliver the same timestamped flick on different displays, including
+    // a second notch between presentation times.
+    float reference = 0;
+    for (int hz : {60, 120, 144}) {
+        WheelGlide glide;
+        Vec2 travel{};
+        glide.push(5, -40, 0);
+        bool second = false;
+        float previousSpeed = 1e6f;
+        for (int frame = 1; frame <= 2 * hz; ++frame) {
+            const double now = double(frame) / hz;
+            if (!second && now >= .043) {
+                glide.push(5, -40, .043);
+                second = true;
+            }
+            const auto delta = glide.step(now);
+            check(delta.y <= 0 && delta.y > -14, "Wheel velocity jumped or reversed");
+            travel = travel + delta;
+            if (now > .20 && now < .6) {
+                check(glide.coasting(now) && delta.y < 0 && -delta.y < previousSpeed,
+                      "Flick must coast and gradually slow down");
+                previousSpeed = -delta.y;
+            }
+        }
+        if (!reference) reference = travel.y;
+        check(!glide.active() && near(travel.y, -80) && near(travel.y, reference) &&
+              near(travel.x * 8, -travel.y), "Wheel momentum changed with display cadence or axis");
+    }
+    {
+        WheelGlide glide;
+        glide.push(0, -40, 0);
+        const float early = glide.step(.025).y;
+        check(early < 0 && early > -40 && near(early + glide.step(.5).y, -40),
+              "One slow notch must land precisely");
+        glide.push(0, -40, 1);
+        glide.push(0, -40, 1.001);
+        check(glide.step(1.2).y < 0 && glide.coasting(1.2), "Missing wheel momentum");
+        glide.push(0, 40, 1.21);
+        const float reversed = glide.step(1.23).y;
+        check(reversed > 0 && !glide.coasting(1.23) && near(reversed + glide.step(2).y, 40) &&
+              !glide.active(), "Reversal kept old momentum or lost travel after a stalled frame");
+    }
     auto wheel = [](ElasticScrollEngine& engine, ScrollPhase phase, float dy, double now, float dx = 0) {
         auto event = InputEvent::signal(InputEvent::Scroll);
         event.dx = dx; event.dy = dy; event.phase = phase; event.precise = true;
@@ -99,6 +161,16 @@ inline void runElasticScrollTests() {
               "A discrete wheel impulse springs at the synchronous bottom edge");
         check(!impulse(40, 2.02).consumed, "Reversing a discrete wheel still scrolls the page");
         discrete.resetImmediately();
+        for (float distance : {40.f, 42.f}) {
+            discrete.updateMetrics(metrics(1600), true, 2.1);
+            auto tick = InputEvent::signal(InputEvent::Scroll);
+            tick.phase = ScrollPhase::Changed;
+            tick.dy = -distance;
+            check(discrete.handle(tick, 2.11).consumed && discrete.overscrollY() < -10,
+                  "A mouse wheel without a begin phase stretches the page");
+            discrete.stepAnimation(2.95);
+            check(!discrete.isElasticInteractionActive(), "A missing mouse wheel end cannot leave a held gap");
+        }
         discrete.updateMetrics(metrics(400), true, 3);
         check(!impulse(40, 3.01).consumed && near(discrete.estimatedScrollY(), 360),
               "Discrete wheel movement inside a page stays ordinary bounded scroll");
@@ -408,6 +480,23 @@ inline void runElasticScrollTests() {
     engine.triggerSpaceScroll(-1, false, false, false, 10);
     for (int frame = 1; frame < 360 && engine.isAnimatingKeyboardScroll(); ++frame) engine.stepAnimation(10 + frame / 120.);
     check(near(total, -760, .1f) && began == 1 && ended == 1 && !engine.isAnimatingKeyboardScroll(), "Space glide reaches one WebKit page step with balanced gesture phases");
+    for (bool line : {false, true}) {
+        engine.resetImmediately();
+        engine.updateMetrics(metrics(300), true, 10.5);
+        engine.triggerSpaceScroll(-1, false, false, line, 10.5);
+        const double at = line ? 10.56 : 10.62;
+        engine.stepAnimation(at - .001);
+        const auto before = engine.estimatedScrollY();
+        engine.triggerSpaceScroll(-1, true, false, line, at);
+        const auto middle = engine.estimatedScrollY();
+        engine.stepAnimation(at + .001);
+        const auto after = engine.estimatedScrollY();
+        check(middle > before && near((after - middle) / (middle - before), 1, .06f),
+              "Key repeat must keep the in-flight velocity");
+        engine.interruptKeyboardScroll();
+        engine.stepAnimation(10.98);
+        check(near(engine.estimatedScrollY(), after), "Interrupted keyboard motion must stay stopped");
+    }
     for (int sign : {-1, 1}) {
         const float edge = sign > 0 ? 0.f : 1600.f;
         for (bool line : {false, true}) {

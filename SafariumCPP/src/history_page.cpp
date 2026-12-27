@@ -128,7 +128,7 @@ void SafariumApp::openHistorySelection(const std::vector<std::string>& ids,bool 
         if(newTab||i>0) {
             syncWebTabsSize();
             if(bar_.selected>=0&&bar_.selected<int(webTabs_.size()))
-                openLinkInTab(webTabs_[bar_.selected].slotId,urls[i],true);
+                openLinkInTab(webTabs_[bar_.selected].slotId,urls[i],true,false);
         } else navigateActiveTab(urls[i]);
     }
 }
@@ -163,7 +163,7 @@ bool SafariumApp::historyPageInput(const InputEvent& ev) {
     if(historyMenu_.isOpen()) {
         int action=historyMenu_.input(ev);
         if(action==1) openHistorySelection({historyContextId_},false);
-        else if(action==2) openBackgroundTab(urlFromId(historyContextId_));
+        else if(action==2) openBackgroundTab(urlFromId(historyContextId_), false);
         else if(action==3) setClipboardText(urlFromId(historyContextId_));
         else if(action==4) removeHistorySelection(historyOutline_.selectedRowIds());
         return true;
@@ -288,16 +288,9 @@ void SafariumApp::drawHistoryPage(const ElementContext& ctx,DrawList& out,Render
         float size=cell.columnIndex==0?13.f:12.5f;
         if(cell.columnIndex==0) {
             Rect icon{textRect.x+2,textRect.center().y-8,16,16};
-            Image image;
-            if(!cell.isGroup) {
-                auto host=BrowserSettingsStore::normalizeHost(urlFromId(cell.rowId));
-                auto found=images_.find("ico:"+host);
-                if(found!=images_.end()) image=found->second;
-            }
-            if(image) {
-                ImageStyle style;style.layer=ImageLayer::Main;style.scale=ImageScale::Fit;style.radius=3;
-                dl.drawImage(image,icon,style);
-            } else putTextCmd(c,dl,cell.isGroup?"sf:clock":"sf:globe",icon.center().x,icon.center().y,13,
+            auto favicon = cell.isGroup ? SiteFavicon{} : domainFavicon(extractDomain(urlFromId(cell.rowId)));
+            if (favicon) favicon.draw(dl, icon, c.darkMode || cell.selected);
+            else putTextCmd(c,dl,cell.isGroup?"sf:clock":"sf:globe",icon.center().x,icon.center().y,13,
                  FontWeight::Regular,cell.selected?Vec4::hex(0xffffff):tc.textSecondary,1,1);
             textRect.x+=25;textRect.w-=25;
         } else { textRect.x+=4;textRect.w-=10; }

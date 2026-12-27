@@ -80,6 +80,7 @@ private:
         double start, duration;
         float from, to, applied;
         bool inner;
+        float initialSlope = 0, velocity = 0;
     };
     std::optional<Glide> keyboard_;
 

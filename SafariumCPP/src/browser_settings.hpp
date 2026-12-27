@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <filesystem>
 #include <cstdint>
 #include <string>
@@ -69,6 +70,12 @@ struct ExtensionToolbarLayout {
         return "leftOfAddressBar";
     }
 };
+
+namespace start_page {
+enum Section { Favorites, RecentlyViewed, Suggestions, PrivacyReport, ReadingList, RecentlyClosed, Count };
+using Order = std::array<Section, Count>;
+inline constexpr Order defaultOrder{Favorites, RecentlyViewed, Suggestions, PrivacyReport, ReadingList, RecentlyClosed};
+}
 
 struct BrowserSettingsData {
     bool welcomePending = false;
@@ -155,6 +162,8 @@ struct BrowserSettingsData {
     bool showPrivacyReportInStartPage = true;
     bool showReadingListInStartPage = true;
     bool showSuggestionsInStartPage = true;
+    bool showFrequentlyVisited = false;
+    start_page::Order startPageOrder = start_page::defaultOrder;
     int startPageWallpaperIndex = 0;
 
     bool showDevelopMenu = false;

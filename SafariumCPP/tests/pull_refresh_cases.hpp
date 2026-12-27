@@ -106,8 +106,8 @@ inline void runPullRefreshTests() {
     pull.step(2.09);
     check(drawsSpinner() && !reloads, "A notch delivered mostly as momentum still reveals the spinner");
     reset();
-    // Plain macOS wheels have no touch phases. A burst starting at the top
-    // reveals the spinner, but scrolling into the edge stays ordinary bounce.
+    // Arrival and inertia alone cannot refresh. A subsequent physical
+    // notch at the root edge is a deliberate pull, even in the same burst.
     for (bool precise : {false, true}) {
         const float tick = precise ? 96.f : 12.f;
         auto wheel = [&](float dy, double time, const PullRefreshMetrics& metrics) {
@@ -117,10 +117,39 @@ inline void runPullRefreshTests() {
         below.atTop = false;
         below.scrollY = 30;
         wheel(tick, 1, below);
-        for (int i = 1; i <= 6; ++i)
-            check(wheel(tick, 1 + i * .03, top).kind == Kind::passThrough && !pull.isActive(),
-                  "Wheel overshoot cannot turn into a pull");
-        check(wheel(tick, 1.4, top).kind == Kind::consume && pull.overscrollOffset() > 20 &&
+        pull.notifyScrollY(0);
+        pull.step(1.02);
+        check(!pull.isActive() && !reloads, "Arrival at the top cannot refresh");
+        if (precise) {
+            for (int i = 1; i <= 6; ++i)
+                check(wheel(tick, 1 + i * .03, top).kind == Kind::passThrough && !pull.isActive(),
+                      "Smooth wheel inertia cannot turn into a pull");
+        } else {
+            check(wheel(1, 1.03, top).kind == Kind::consume && pull.isWheelPull() &&
+                  pull.overscrollOffset() == 0, "A detent starts the pull without a position jump");
+            for (int frame = 1; frame <= 3; ++frame) {
+                const float previous = pull.overscrollOffset();
+                pull.step(1.03 + frame * .01);
+                const float gap = pull.overscrollOffset();
+                check(gap > previous && gap - previous < 16 &&
+                      near(gap, pull.displayState().progress * PullRefreshController::triggerOffsetY),
+                      "The spinner and gap must advance together between detents");
+            }
+            check(drawsSpinner(), "First physical detent past the top must show the spinner");
+            const float before = pull.overscrollOffset();
+            wheel(1, 1.06, top);
+            check(near(before, pull.overscrollOffset()), "Retargeting a pull must preserve its position");
+            pull.step(1.07);
+            check(pull.overscrollOffset() > before + 5, "Repeated detents must carry forward velocity");
+            wheel(1, 1.09, top);
+            check(!reloads, "Wheel must wait for release");
+            pull.step(1.25);
+            check(reloads == 1, "Normalized mouse detents must refresh once");
+            reset();
+        }
+        check(wheel(tick, 1.4, top).kind == Kind::consume, "Fresh wheel pull must consume the tick");
+        pull.step(1.43);
+        check(pull.overscrollOffset() > 20 &&
               pull.displayState().kind == Display::pulling && !reloads,
               "Fresh mouse wheel at the top must reveal the pull spinner");
         check(drawsSpinner(), "Mouse pull draws a spinner before release");
@@ -142,8 +171,16 @@ inline void runPullRefreshTests() {
         check(!pull.isActive(), "A wheel exiting a nested scroller stays with the document");
         wheel(tick, 6, top);
         auto reverse = wheel(-tick, 6.02, top);
-        check(!pull.isActive() && !reloads && reverse.kind == Kind::forwardResidual &&
+        check(!pull.isOwningGesture() && !reloads && reverse.kind == Kind::forwardResidual &&
               reverse.deltaY < 0 && reverse.deltaY > -tick, "Wheel reversal returns remaining travel in wheel units");
+        if (!precise) {
+            const float released = pull.overscrollOffset();
+            pull.step(6.06);
+            check(pull.overscrollOffset() > 0 && pull.overscrollOffset() < released,
+                  "Handing off a reversed wheel must ease the remaining gap closed");
+        }
+        pull.step(6.9);
+        check(!pull.isActive() && !reloads, "A reversed pull fully settles without a reload");
         reset();
         for (int i = 0; i < 5; ++i) wheel(tick, 7 + i * .03, top);
         pull.notifyScrollY(50);
@@ -157,6 +194,23 @@ inline void runPullRefreshTests() {
         check(reloads == 1, "Trackpad still triggers immediately at the threshold");
         reset();
     }
+    auto sampleWheel = [&](int hz) {
+        reset();
+        send(1, Phase::Unspecified, 9, top, 0, false);
+        for (int i = 1; i <= hz / 10; ++i) pull.step(9 + double(i) / hz);
+        return pull.overscrollOffset();
+    };
+    const float at60 = sampleWheel(60);
+    check(near(at60, sampleWheel(120)), "Wheel smoothing must be independent of frame cadence");
+    pull.cancelInteraction(9.11);
+    pull.step(9.25);
+    check(!pull.isActive() && !reloads, "Cancelled wheel animation cannot resume");
+    auto reduced = top;
+    reduced.reducedMotion = true;
+    send(1, Phase::Unspecified, 10, reduced, 0, false);
+    check(near(pull.overscrollOffset(), PullRefreshController::applyPullDelta(0, 128, 848).offset),
+          "Reduced motion keeps direct wheel feedback");
+    reset();
     send(22, Phase::Began, .21, top);
     auto handoff = send(18, Phase::Changed, .22, inner);
     check(handoff.kind == Kind::forwardResidual && near(handoff.deltaY, 18) && !pull.isActive(),
@@ -382,6 +436,24 @@ inline void runPullRefreshTests() {
     reset();
 
     PullRefreshMetrics scrolled{false, 50, false, true, 800};
+    {
+        auto nativePage = scrolled, nativeTop = top;
+        nativePage.nativeElasticity = nativeTop.nativeElasticity = true;
+        send(20, Phase::Began, 0, nativePage);
+        check(send(80, Phase::Changed, .01, nativeTop).kind == Kind::passThrough &&
+              send(0, Phase::Ended, .02, nativeTop).kind == Kind::passThrough &&
+              send(60, Phase::MomentumBegan, .03, nativeTop).kind == Kind::passThrough &&
+              send(40, Phase::MomentumChanged, .04, nativeTop).kind == Kind::passThrough &&
+              send(0, Phase::MomentumEnded, .05, nativeTop).kind == Kind::passThrough &&
+              !pull.isActive() && !drawsSpinner(), "Native rebound keeps one owner through momentum");
+        send(0, Phase::MayBegin, .06, nativeTop);
+        send(32, Phase::Began, .07, nativeTop);
+        check(pull.isOwningGesture() && drawsSpinner(), "A fresh pull at the native top still previews refresh");
+        send(0, Phase::Cancelled, .08, nativeTop);
+        pull.step(1);
+        check(!pull.isActive() && !reloads, "Cancelling the next pull restores the native edge");
+        reset();
+    }
     check(send(30, Phase::Began, 0, scrolled).kind == Kind::passThrough, "Mid-page pull begins in engine");
     scrolled.scrollY = 20;
     check(send(50, Phase::Changed, .02, scrolled).kind == Kind::passThrough,

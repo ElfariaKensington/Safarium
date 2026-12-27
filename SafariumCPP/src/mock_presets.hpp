@@ -7,7 +7,7 @@ inline constexpr const char* mockPresets = R"MOCK_PAGES([
     "urlString": "https://gemini.google.com",
     "title": "Gemini",
     "heroTitle": "Deep Midnight Navy Surface",
-    "heroSubtitle": "Scroll down to watch the Liquid Glass toolbar adapt live as the top 3pt surface transitions from deep navy (#0B1026) into softer slate.",
+    "heroSubtitle": "Scroll down to watch the toolbar adapt live as the top 3pt surface transitions from deep navy (#0B1026) into softer slate.",
     "heroHeight": 400.0,
     "gradient": "vertical",
     "heroColors": [
@@ -173,7 +173,7 @@ inline constexpr const char* mockPresets = R"MOCK_PAGES([
     "urlString": "https://youtube.com",
     "title": "YouTube",
     "heroTitle": "Vibrant Crimson Red Hero",
-    "heroSubtitle": "Saturated crimson (#CC1116) tints the Liquid Glass toolbar red with crisp white icons. Scroll down into the dark theater feed (#0F0F12) to see smooth tint interpolation!",
+    "heroSubtitle": "Saturated crimson (#CC1116) tints the toolbar red with crisp white icons. Scroll down into the dark theater feed (#0F0F12) to see smooth tint interpolation!",
     "heroHeight": 380.0,
     "gradient": "vertical",
     "heroColors": [

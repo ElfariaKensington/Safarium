@@ -3,6 +3,8 @@
 #include "math_types.hpp"
 #include <algorithm>
 #include <cstdint>
+#include <functional>
+#include <memory>
 #include <optional>
 #include <string>
 #include <vector>
@@ -24,6 +26,14 @@ inline lg::Rect tabDropWindowFrame(lg::Vec2 pointer, lg::Vec2 size, lg::Rect wor
 }
 
 using TabWindowHandle = uintptr_t;
+#ifdef __APPLE__
+struct MacWindowPlacement;
+std::shared_ptr<MacWindowPlacement> trackMacWindowPlacement(TabWindowHandle window,
+    const std::string& frame, std::function<void(std::string)> changed);
+#endif
+#if defined(_WIN32) || defined(__linux__)
+std::optional<bool> desktopAltHeld();
+#endif
 TabWindowHandle focusedTabWindow();
 TabWindowHandle findTabWindowByTitle(const std::string& title);
 // Return zero if the display is temporarily unavailable during a mode switch.

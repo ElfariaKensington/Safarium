@@ -59,6 +59,7 @@ void styleFloatingGlass(const ElementContext& c, DrawList& out, size_t first) {
 } // namespace
 
 void CustomizeSheet::open(bool reduced) {
+    surface_ = {};
     clearPress();
     paletteOffset_ = 0;
     open_ = true;
@@ -67,6 +68,7 @@ void CustomizeSheet::open(bool reduced) {
 }
 
 void CustomizeSheet::dismiss(bool immediate) {
+    surface_.cancel();
     if (immediate) { clearPress(); releases_.clear(); }
     else cancelDrag();
     open_ = false;
@@ -290,6 +292,7 @@ bool CustomizeSheet::input(const InputEvent& event, BrowserToolbar& toolbar) {
     glassPress_.input(event);
     if (!open_ && !commandActive()) return false;
     using E = InputEvent;
+    if (event.type != E::MouseDown) surface_.input(event);
     if (event.type == E::FocusLost || event.type == E::Cancel) {
         cancelDrag();
         return false;
@@ -343,6 +346,7 @@ bool CustomizeSheet::input(const InputEvent& event, BrowserToolbar& toolbar) {
         } else if (!card_.contains(pointer_)) {
             press_.target = Target::backdrop;
         }
+        if (press_.target == Target::none && open_) surface_.input(event);
         return true;
     }
 
@@ -599,75 +603,77 @@ void CustomizeSheet::draw(const ElementContext& c, DrawList& out, Renderer& rend
     // The card and its shadow share one transform. Only the scrolling palette clips.
     const ScopedPopoverTransform transition(out, xf);
 
-    const DrawList::ScopedOverlayGroup panel(out, DrawList::OverlayLayer::Panel);
-    auto glass = makeGlassCmd(c, card_, 22, GlassVariant::Menu);
-    glass.menuSurface = 1u;
-    glass.blurMix = 1.f;
-    glass.refractionAmount = 0.f;
-    glass.rimHighlightAmount = .08f;
-    glass.faceBlack = c.darkMode ? .08f : .56f;
-    glass.faceWhite = c.darkMode ? .70f : 1.f;
-    glass.saturation = 1.1f;
-    glass.fillColor = c.darkMode ? Vec4::hex(0x232325, .34f) : Vec4::hex(0xf6f6f8, .45f);
-    glass.shadowAlpha = .24f;
-    glass.shadowBlur = 28;
-    glass.shadowOffsetY = 10;
-    out.glassOverlay.push_back(glass);
-    out.uiOverlayRects.push_back(makeRectCmd(c, card_, 22, {}, ink(c.darkMode, .10f), .75f));
-    putTextCmd(c, out, "Drag your favorite items into the toolbar…", palette_.x, card_.y + 22,
-        12, FontWeight::Regular, ink(c.darkMode, .92f), 0, 2, clipOf(card_));
+    surface_.draw(c, out, card_, [&] {
+        const DrawList::ScopedOverlayGroup panel(out, DrawList::OverlayLayer::Panel);
+        auto glass = makeGlassCmd(c, card_, 22, GlassVariant::Menu);
+        glass.menuSurface = 1u;
+        glass.blurMix = 1.f;
+        glass.refractionAmount = 0.f;
+        glass.rimHighlightAmount = .08f;
+        glass.faceBlack = c.darkMode ? .08f : .56f;
+        glass.faceWhite = c.darkMode ? .70f : 1.f;
+        glass.saturation = 1.1f;
+        glass.fillColor = c.darkMode ? Vec4::hex(0x232325, .34f) : Vec4::hex(0xf6f6f8, .45f);
+        glass.shadowAlpha = .24f;
+        glass.shadowBlur = 28;
+        glass.shadowOffsetY = 10;
+        out.glassOverlay.push_back(glass);
+        out.uiOverlayRects.push_back(makeRectCmd(c, card_, 22, {}, ink(c.darkMode, .10f), .75f));
+        putTextCmd(c, out, "Drag your favorite items into the toolbar…", palette_.x, card_.y + 22,
+            12, FontWeight::Regular, ink(c.darkMode, .92f), 0, 2, clipOf(card_));
 
-    // Only Done and lifted controls refract the finished sheet.
-    const DrawList::ScopedOverlayGroup controls(out, DrawList::OverlayLayer::Panel);
-    for (const auto& tile : tiles_) {
-        if (tile.frame.bottom() <= palette_.y || tile.frame.y >= palette_.bottom()) continue;
-        bool visible = tile.native
-            ? toolbar.customization && toolbar.customization->isVisibleInToolbar(*tile.native)
-            : tile.extension->visible;
-        // Lifting a toolbar item makes its palette copy available immediately.
-        // Carry that brightness into either removal or a return to the toolbar.
-        float opacity = 1;
-        if (press_.dragging && press_.matches(tile)) {
-            if (!press_.fromToolbar) continue;
-            if (visible && !(tile.native && isSpacer(*tile.native))) {
-                opacity = lerpf(.41f, 1.f, draggingVisual().lift);
-                visible = false;
+        // Only Done and lifted controls refract the finished sheet.
+        const DrawList::ScopedOverlayGroup controls(out, DrawList::OverlayLayer::Panel);
+        for (const auto& tile : tiles_) {
+            if (tile.frame.bottom() <= palette_.y || tile.frame.y >= palette_.bottom()) continue;
+            bool visible = tile.native
+                ? toolbar.customization && toolbar.customization->isVisibleInToolbar(*tile.native)
+                : tile.extension->visible;
+            // Lifting a toolbar item makes its palette copy available immediately.
+            // Carry that brightness into either removal or a return to the toolbar.
+            float opacity = 1;
+            if (press_.dragging && press_.matches(tile)) {
+                if (!press_.fromToolbar) continue;
+                if (visible && !(tile.native && isSpacer(*tile.native))) {
+                    opacity = lerpf(.41f, 1.f, draggingVisual().lift);
+                    visible = false;
+                }
             }
-        }
-        for (auto& release : releases_) {
-            if (!release.drag.matches(tile)) continue;
-            if (release.landing == Landing::palette) {
-                release.target = {tile.frame.center().x, tile.frame.y + 18};
-                opacity = 0;
-            } else if (!release.drag.fromToolbar) opacity = release.progress.value();
-            else if (!(tile.native && isSpacer(*tile.native))) {
-                const float start = lerpf(.41f, 1.f, release.start.lift);
-                opacity = lerpf(start, visible ? .41f : 1.f, release.progress.value());
-                visible = false;
+            for (auto& release : releases_) {
+                if (!release.drag.matches(tile)) continue;
+                if (release.landing == Landing::palette) {
+                    release.target = {tile.frame.center().x, tile.frame.y + 18};
+                    opacity = 0;
+                } else if (!release.drag.fromToolbar) opacity = release.progress.value();
+                else if (!(tile.native && isSpacer(*tile.native))) {
+                    const float start = lerpf(.41f, 1.f, release.start.lift);
+                    opacity = lerpf(start, visible ? .41f : 1.f, release.progress.value());
+                    visible = false;
+                }
             }
+            if (opacity <= 0) continue;
+            std::optional<ScopedPopoverTransform> fade;
+            if (opacity < 1) fade.emplace(out, PopoverTransform{{}, 1, opacity});
+            drawTile(c, out, renderer, tile, visible, clipOf(palette_));
         }
-        if (opacity <= 0) continue;
-        std::optional<ScopedPopoverTransform> fade;
-        if (opacity < 1) fade.emplace(out, PopoverTransform{{}, 1, opacity});
-        drawTile(c, out, renderer, tile, visible, clipOf(palette_));
-    }
-    if (paletteContentHeight_ > palette_.h && palette_.h > 1) {
-        float thumbHeight = std::max(20.0f, palette_.h * palette_.h / paletteContentHeight_);
-        float thumbY = palette_.y + (palette_.h - thumbHeight) * paletteOffset_ / (paletteContentHeight_ - palette_.h);
-        out.uiOverlayRects.push_back(makeRectCmd(c, {palette_.right() - 3, thumbY, 3, thumbHeight}, 1.5f, ink(c.darkMode, .25f)));
-    }
-    putTextCmd(c, out, "… or drag the default set into the toolbar.", palette_.x, defaultStrip_.y - 20,
-        12, FontWeight::Regular, ink(c.darkMode, .92f), 0, 2, clipOf(card_));
-    float stripOpacity = press_.dragging && press_.target == Target::defaultSet ? 0.f : 1.f;
-    for (const auto& release : releases_) if (release.drag.target == Target::defaultSet)
-        stripOpacity = release.landing == Landing::palette ? 0.f : release.progress.value();
-    if (stripOpacity > 0) {
-        const ScopedPopoverTransform fade(out, {{}, 1, stripOpacity});
-        drawDefault(c, out, renderer, defaultStrip_, TileStyle::defaultSet);
-    }
-    const float divider = std::round((defaultStrip_.bottom() + done_.y) / 2);
-    out.uiOverlayRects.push_back(makeRectCmd(c, {palette_.x, divider, palette_.w, 1}, 0, ink(c.darkMode, .08f)));
-    drawGlassCapsuleButton(c, out, done_, "Done", glassPress_.button(c, done_, press_.target == Target::done), true);
+        if (paletteContentHeight_ > palette_.h && palette_.h > 1) {
+            float thumbHeight = std::max(20.0f, palette_.h * palette_.h / paletteContentHeight_);
+            float thumbY = palette_.y + (palette_.h - thumbHeight) * paletteOffset_ / (paletteContentHeight_ - palette_.h);
+            out.uiOverlayRects.push_back(makeRectCmd(c, {palette_.right() - 3, thumbY, 3, thumbHeight}, 1.5f, ink(c.darkMode, .25f)));
+        }
+        putTextCmd(c, out, "… or drag the default set into the toolbar.", palette_.x, defaultStrip_.y - 20,
+            12, FontWeight::Regular, ink(c.darkMode, .92f), 0, 2, clipOf(card_));
+        float stripOpacity = press_.dragging && press_.target == Target::defaultSet ? 0.f : 1.f;
+        for (const auto& release : releases_) if (release.drag.target == Target::defaultSet)
+            stripOpacity = release.landing == Landing::palette ? 0.f : release.progress.value();
+        if (stripOpacity > 0) {
+            const ScopedPopoverTransform fade(out, {{}, 1, stripOpacity});
+            drawDefault(c, out, renderer, defaultStrip_, TileStyle::defaultSet);
+        }
+        const float divider = std::round((defaultStrip_.bottom() + done_.y) / 2);
+        out.uiOverlayRects.push_back(makeRectCmd(c, {palette_.x, divider, palette_.w, 1}, 0, ink(c.darkMode, .08f)));
+        drawGlassCapsuleButton(c, out, done_, "Done", glassPress_.button(c, done_, press_.target == Target::done), true);
+    });
 }
 
 void CustomizeSheet::drawLifted(const ElementContext& c, DrawList& out, Renderer& renderer,

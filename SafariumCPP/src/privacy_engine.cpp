@@ -12,6 +12,23 @@
 
 namespace safarium {
 
+// A shell-created tab would otherwise look like a direct hotlink. Reddit
+// sends those visitors back to the discussion instead of serving the image.
+// Only disclose the origin to Reddit's separate preview hosts.
+std::string mediaLinkReferrer(const std::string& source, const std::string& destination) {
+    const auto origin = sx::privacy::ExtractOriginFromURL(source);
+    if (origin.empty() || !source.starts_with(origin)) return {};
+    if ((origin == "https://www.reddit.com/" || origin == "https://reddit.com/" ||
+         origin == "https://old.reddit.com/") &&
+        (destination.starts_with("https://preview.redd.it/") ||
+         destination.starts_with("https://cf.preview.redd.it/") ||
+         destination.starts_with("https://i.redd.it/"))) return origin;
+    if ((origin.starts_with("https://") || origin.starts_with("http://")) &&
+        destination.starts_with(origin + "media?url=")) return origin;
+    return {};
+}
+
+
 static double nowUnixSec() {
     using namespace std::chrono;
     return duration<double>(system_clock::now().time_since_epoch()).count();

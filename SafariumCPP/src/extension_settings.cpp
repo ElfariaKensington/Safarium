@@ -965,6 +965,7 @@ void SafariumApp::openDescribedDraft(DescribedExtensionDraft draft, std::string 
 
 bool SafariumApp::describedEditorInput(const InputEvent& ev) {
     if (!describedEditorSheet_.isOpen() || !describedEditorDraft_) return false;
+    continueSheetDrag(describedEditorSheet_, ev);
     auto trimStr = [](const std::string& s) -> std::string {
         auto first = s.find_first_not_of(" \r\n\t");
         if (first == std::string::npos) return {};
@@ -993,8 +994,9 @@ bool SafariumApp::describedEditorInput(const InputEvent& ev) {
                 settingsUI_.describedCancelBtn.config.onClick();
                 return true;
             }
-            settingsUI_.describedCancelBtn.input(ev);
+            if (settingsUI_.describedCancelBtn.input(ev)) return true;
         }
+        if (ev.type == InputEvent::MouseDown) describedEditorSheet_.input(ev);
         return true;
     }
 
@@ -1131,7 +1133,8 @@ bool SafariumApp::describedEditorInput(const InputEvent& ev) {
         }
         describedNameFocused_ = false;
     }
-    return describedEditorSheet_.input(ev);
+    if (ev.type == InputEvent::MouseDown) describedEditorSheet_.input(ev);
+    return true;
 }
 
 void SafariumApp::drawDescribedEditor(const ElementContext& ctx, DrawList& out, Renderer& renderer, const ThemeColors& tc) {

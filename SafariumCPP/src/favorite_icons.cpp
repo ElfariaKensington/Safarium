@@ -57,41 +57,63 @@ bool saveIcon(const fs::path& dir, const std::string& domain, const std::vector<
 }
 } // namespace
 
-void SafariumApp::requestDomainFavicon(const std::string& url, const std::string& domain) {
-    if (domain.empty() || domain.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789.-_") != std::string::npos ||
-        images_.contains("ico:" + domain) || !requestedFavicons_.insert(domain).second) return;
+SiteFavicon SafariumApp::cacheFavicon(const std::string& domain, const std::vector<uint8_t>& png, bool persist) {
+    bool darkMark = false;
+    auto image = WebEngine::shared().decodeFavicon(png, darkMark);
+    if (!image || !isFaviconArtworkSize(image.width(), image.height())) return {};
+    auto icon = SiteFavicon::fromImage(image, darkMark);
+    if (privateMode_) {
+        privateFavicons_[domain] = icon;
+    } else {
+        profile_->favicons[domain] = icon;
+        profile_->sharedMissingImages.erase("ico:" + domain);
+        if (persist) saveIcon(iconDir("Favicons"), domain, png);
+    }
+    return icon;
+}
+
+SiteFavicon SafariumApp::domainFavicon(const std::string& domain) {
+    if (domain.empty() || domain.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789.-_") != std::string::npos)
+        return {};
+    if (privateMode_) {
+        if (auto it = privateFavicons_.find(domain); it != privateFavicons_.end()) return it->second;
+    }
+    if (auto it = profile_->favicons.find(domain); it != profile_->favicons.end()) return it->second;
     const std::string key = "ico:" + domain;
-    if (auto it = profile_->sharedImages.find(key); it != profile_->sharedImages.end()) {
-        images_[key] = it->second;
-        if (profile_->sharedLightBackedIcons.contains(domain)) lightBackedIcons_.insert(domain);
-        return;
-    }
-    if (!profile_->sharedMissingImages.contains(key)) {
-        for (const auto& path : {iconDir("Favicons") / (domain + ".png"),
-                                iconDir("TouchIcons") / (domain + ".png"),
-                                fs::path(BrowserSettingsStore::appSupportDir()) / "Cache" / "Favicons" / (domain + ".png")}) {
-            std::ifstream input(path, std::ios::binary | std::ios::ate);
-            const auto length = input.tellg();
-            if (length <= 0 || length > 8 * 1024 * 1024) continue;
-            std::vector<uint8_t> bytes(static_cast<size_t>(length));
-            if (input.seekg(0).read(reinterpret_cast<char*>(bytes.data()), length) && cacheFavicon(domain, bytes)) {
-                profile_->sharedImages[key] = images_[key];
-                if (lightBackedIcons_.contains(domain)) profile_->sharedLightBackedIcons.insert(domain);
-                return;
-            }
+    if (profile_->sharedMissingImages.contains(key)) return {};
+    for (const auto& path : {iconDir("Favicons") / (domain + ".png"),
+                            fs::path(BrowserSettingsStore::appSupportDir()) / "Cache" / "Favicons" / (domain + ".png")}) {
+        std::ifstream input(path, std::ios::binary | std::ios::ate);
+        const auto length = input.tellg();
+        if (length <= 0 || length > 8 * 1024 * 1024) continue;
+        std::vector<uint8_t> bytes(static_cast<size_t>(length));
+        if (input.seekg(0).read(reinterpret_cast<char*>(bytes.data()), length)) {
+            if (auto icon = cacheFavicon(domain, bytes, false)) return icon;
         }
-        profile_->sharedMissingImages.insert(key);
     }
+    if (privateMode_) privateFavicons_.try_emplace(domain);
+    else profile_->sharedMissingImages.insert(key);
+    return {};
+}
+
+SiteFavicon SafariumApp::tabFavicon(int index) {
+    const auto domain = extractDomain(bar_.tabs[index].address);
+    if (index < int(webTabs_.size())) {
+        const auto& slot = webTabs_[index];
+        if (slot.pageIcon && extractDomain(slot.url) == domain) return slot.pageIcon;
+    }
+    return domainFavicon(domain);
+}
+
+void SafariumApp::requestDomainFavicon(const std::string& url, const std::string& domain) {
     if (privateMode_ || !WebEngine::shared().isAvailable() ||
-        (!url.starts_with("http://") && !url.starts_with("https://"))) return;
+        (!url.starts_with("http://") && !url.starts_with("https://")) ||
+        domain.empty() || domain.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789.-_") != std::string::npos ||
+        domainFavicon(domain) || !requestedFavicons_.insert(domain).second) return;
     touchFetcher_.request(url, [this, domain](std::vector<uint8_t> png, std::string) {
-        if (!png.empty() && !images_.contains("ico:" + domain) && cacheFavicon(domain, png)) {
-            profile_->sharedMissingImages.erase("ico:" + domain);
-            profile_->sharedImages["ico:" + domain] = images_["ico:" + domain];
-            if (lightBackedIcons_.contains(domain)) profile_->sharedLightBackedIcons.insert(domain);
-            saveIcon(iconDir("Favicons"), domain, png);
+        // A live page can deliver its actual icon while discovery is in flight.
+        if (!png.empty() && !profile_->favicons.contains(domain) && cacheFavicon(domain, png, true))
             wakeDisplay();
-        }
     }, true);
 }
 
@@ -223,16 +245,6 @@ void SafariumApp::acceptFavoriteIcon(const std::string& domain, const std::vecto
     touchArtwork_[domain] = art;
     profile_->sharedTouchArtwork[domain] = art;
     profile_->sharedMissingTouchArtwork.erase(domain);
-    if (icon && !images_.contains("ico:" + domain)) {
-        images_["ico:" + domain] = icon;
-        profile_->sharedImages["ico:" + domain] = icon;
-        profile_->sharedMissingImages.erase("ico:" + domain);
-        if (needsLightBacking) {
-            lightBackedIcons_.insert(domain);
-            profile_->sharedLightBackedIcons.insert(domain);
-        }
-        if (!privateMode_) saveIcon(iconDir("Favicons"), domain, png);
-    }
     if (privateMode_) return;
     auto dir = iconDir("TouchIcons");
     std::error_code ec;

@@ -1372,11 +1372,20 @@ public:
     }
 
     CefRefPtr<DownloadPermissionTask> downloadPermission;
+    std::string initialLinkReferrer;
 
     ReturnValue OnBeforeResourceLoad(CefRefPtr<CefBrowser>,
                                      CefRefPtr<CefFrame>,
                                      CefRefPtr<CefRequest> request,
                                      CefRefPtr<CefCallback> callback) override {
+        if (request && !initialLinkReferrer.empty()) {
+            auto ref = std::exchange(initialLinkReferrer, {});
+            if (request->GetReferrerURL().empty() && request->GetReferrerPolicy() != REFERRER_POLICY_NO_REFERRER) {
+                const bool sameOrigin = sx::privacy::IsSameOriginURL(ref, request->GetURL().ToString());
+                request->SetReferrer(ref, sameOrigin ? REFERRER_POLICY_CLEAR_REFERRER_ON_TRANSITION_CROSS_ORIGIN
+                                                     : REFERRER_POLICY_ORIGIN_CLEAR_ON_TRANSITION_FROM_SECURE_TO_INSECURE);
+            }
+        }
         const auto result = filterRequest(request);
         if (result != RV_CONTINUE || !downloadPermission) return result;
         downloadPermission->continuation = callback;
@@ -1677,8 +1686,10 @@ public:
         : browser_(browser), urls_(std::move(urls)), handler_(std::move(handler)) {}
 
     void next() {
-        if (index_ < urls_.size() && browser_->IsValid())
+        if (!browser_->IsValid()) return;
+        if (index_ < urls_.size())
             browser_->GetHost()->DownloadImage(urls_[index_++], true, 64, false, this);
+        else if (!small_.empty()) handler_(small_);
     }
 
     void OnDownloadImageFinished(const CefString&, int, CefRefPtr<CefImage> image) override {
@@ -1686,12 +1697,21 @@ public:
         int w = 0, h = 0;
         auto png = image->GetAsPNG(2.0f, true, w, h);
         if (!png || !png->GetSize()) png = image->GetAsPNG(1.0f, true, w, h);
-        if (!png || !png->GetSize()) return next();
+        if (!png || !png->GetSize() || !isFaviconArtworkSize(w, h)) return next();
         std::vector<uint8_t> bytes(png->GetSize());
-        png->GetData(bytes.data(), bytes.size(), 0);
-        handler_(bytes);
+        if (png->GetData(bytes.data(), bytes.size(), 0) != bytes.size()) return next();
+        if (std::min(w,h) < 32 && index_ < urls_.size()) {
+            if (w * h > smallArea_) {
+                smallArea_ = w * h;
+                small_ = std::move(bytes);
+            }
+            return next();
+        }
+        handler_(w * h < smallArea_ ? small_ : bytes);
     }
 private:
+    std::vector<uint8_t> small_;
+    int smallArea_ = 0;
     CefRefPtr<CefBrowser> browser_;
     std::vector<CefString> urls_;
     Handler handler_;
@@ -1765,13 +1785,18 @@ class SafariumCefClient : public CefClient,
                           public CefInputHandler,
                           public CefKeyboardHandler {
 public:
-    SafariumCefClient(int widthPt, int heightPt, float scaleFactor, WebTabCallbacks cbs)
+    SafariumCefClient(int widthPt, int heightPt, float scaleFactor, WebTabCallbacks cbs,
+                      std::string initialUrl = {})
         : widthPt_(std::max(1, widthPt)),
           heightPt_(std::max(1, heightPt)),
           scaleFactor_(std::max(1.0f, scaleFactor)),
           darkMode_(cbs.initialDarkMode),
           tabActive_(cbs.startActive),
           hasEverBeenActivated_(cbs.startActive),
+          pendingMainFrameBrowserInitiated_(cbs.initialNavigationBrowserInitiated),
+          initialLinkTarget_(cbs.initialLinkReferrer.empty() ? std::string{} : initialUrl),
+          pendingMainFrameUrl_(initialUrl),
+          browserNavigationUrl_(cbs.initialNavigationBrowserInitiated ? std::move(initialUrl) : std::string{}),
           nativeTopInset_(std::max(0, cbs.initialTopInset)),
           refractiveGlass_(cbs.initialRefractiveGlass),
           private_(cbs.privateMode), callbacks_(std::move(cbs)) {
@@ -2181,6 +2206,29 @@ public:
             self->requestNativeBackdropSnapshot();
             if (attempt + 1 < std::size(delaysMs)) self->scheduleNativePageSnapshot(attempt + 1);
         });
+    }
+
+    void scheduleNativeZoomSnapshot() {
+        if (!nativeContainer_) return;
+        const auto gen = ++zoomSnapshotGen_;
+        const auto revision = nativePageRevision_;
+        requestBackgroundSnapshot();
+        static constexpr int delaysMs[] = {60, 180};
+        CefRefPtr<SafariumCefClient> self(this);
+        for (int delayMs : delaysMs) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, int64_t(delayMs) * NSEC_PER_MSEC),
+                           dispatch_get_main_queue(), ^{
+                if (self->detached_.load() || !self->nativeContainer_ ||
+                    self->nativePageRevision_ != revision ||
+                    self->zoomSnapshotGen_ != gen) return;
+                {
+                    std::lock_guard<std::mutex> lk(self->mu_);
+                    if (!self->tabActive_) return;
+                }
+                if (self->isNavigationBusy()) return;
+                self->requestBackgroundSnapshot();
+            });
+        }
     }
 
     void requestNativeBackdropSnapshot(WebTab::LiveFrameCallback done = nullptr, bool highQuality = false) {
@@ -2803,10 +2851,25 @@ public:
         return false;
     }
 
-    void armPendingMainFrameNavigation(std::string url = {}) {
+    // CEF canonicalizes typed URLs (for example, adding the root slash).
+    // Compare the canonical navigation, including its query, without the fragment.
+    static bool sameNavigation(const std::string& requested, const std::string& actual) {
+        if (requested.empty() || actual.empty()) return false;
+        if (requested == actual) return true;
+        CefURLParts lhs{}, rhs{};
+        if (!CefParseURL(requested, lhs) || !CefParseURL(actual, rhs)) return false;
+        auto withoutFragment = [](const cef_string_t& spec) {
+            auto value = CefString(&spec).ToString();
+            return value.substr(0, value.find('#'));
+        };
+        return withoutFragment(lhs.spec) == withoutFragment(rhs.spec);
+    }
+
+    void armPendingMainFrameNavigation(std::string url = {}, bool browserInitiated = false) {
         std::lock_guard<std::mutex> lk(mu_);
         pendingMainFrameNavigation_ = true;
         pendingMainFrameUrl_ = std::move(url);
+        pendingMainFrameBrowserInitiated_ = browserInitiated;
     }
 
     void cancelPendingMainFrameNavigation(bool clearActiveMainLoad = false) {
@@ -2816,7 +2879,11 @@ public:
             std::lock_guard<std::mutex> lk(mu_);
             pendingMainFrameNavigation_ = false;
             pendingMainFrameUrl_.clear();
-            if (clearActiveMainLoad) mainFrameLoading_ = false;
+            pendingMainFrameBrowserInitiated_ = false;
+            if (clearActiveMainLoad) {
+                mainFrameLoading_ = false;
+                browserNavigationUrl_.clear();
+            }
             if (!mainFrameLoading_ && (clearActiveMainLoad || !cefIsLoading_) && reportedMainLoading_) {
                 reportedMainLoading_ = false;
                 emitStopped = true;
@@ -2900,20 +2967,21 @@ public:
         }
     }
 
-    void queueOrNavigate(const std::string& url) {
+    void queueOrNavigate(const std::string& url, bool browserInitiated = true) {
         if (!isSafeNavigableUrl(url)) return;
         CefRefPtr<CefBrowser> b;
         {
             std::lock_guard<std::mutex> lk(mu_);
             b = browser_;
             if (!b) pendingUrl_ = url;
+            browserNavigationUrl_ = browserInitiated ? url : std::string{};
         }
         std::string currentMainUrl;
         if (b) {
             if (auto f = b->GetMainFrame()) currentMainUrl = f->GetURL().ToString();
         }
         if (!isNonLoadingMainFrameBrowse(currentMainUrl, url, nullptr)) {
-            armPendingMainFrameNavigation(url);
+            armPendingMainFrameNavigation(url, browserInitiated);
             armNavigationPaintHold();
         }
         if (b) {
@@ -3478,7 +3546,7 @@ public:
                     if (v.pinching || (covered && hasPlayableVideo()))
                         deferCaptureUntil_ = std::chrono::steady_clock::now() + std::chrono::milliseconds(150);
                 }
-                lastViewport_ = {v.x, v.y, v.scale};
+                lastViewport_ = {v.x, v.y, v.scale, v.fixedHeaderHeight};
 #endif
                 callbacks_.onViewport(v);
             }
@@ -3756,6 +3824,7 @@ public:
     }
 
     void OnFaviconURLChange(CefRefPtr<CefBrowser> browser, const std::vector<CefString>& icon_urls) override {
+        const auto generation = ++faviconGeneration_;
         if (!callbacks_.onFavicon || icon_urls.empty() || currentHost_.empty()) return;
         // Prefer crisp transparent tab icons (`.svg`, standard `icon`/`favicon` PNG/ICO)
         // ahead of opaque `apple-touch-icon` / `mask-icon` blobs.
@@ -3765,6 +3834,8 @@ public:
           for (char& ch : u) {
             if (ch >= 'A' && ch <= 'Z') ch = (char)(ch - 'A' + 'a');
           }
+          // Ignore cache busters and unrelated numbers in a CDN token.
+          u.resize(std::min(u.size(), u.find_first_of("?#")));
           int score = 50;
           if (u.find("apple-touch-icon") != std::string::npos ||
               u.find("touch-icon") != std::string::npos) {
@@ -3781,7 +3852,7 @@ public:
             score += 12;
           }
           if (u.find("32x32") != std::string::npos || u.find("48x48") != std::string::npos ||
-              u.find("64x64") != std::string::npos || u.find("32") != std::string::npos) {
+              u.find("64x64") != std::string::npos) {
             score += 10;
           }
           if (u.find("favicon") != std::string::npos) {
@@ -3794,7 +3865,6 @@ public:
                            return scoreIconURL(a) > scoreIconURL(b);
                          });
 
-        const auto generation = ++faviconGeneration_;
         CefRefPtr<SafariumCefClient> self(this);
         CefRefPtr<FaviconDownload> download = new FaviconDownload(browser, std::move(ranked),
             [self, generation](const std::vector<uint8_t>& bytes) {
@@ -3826,6 +3896,7 @@ public:
             if (urlChanged && !mainFrameLoading_ && (!browser || !browser->IsLoading())) {
                 pendingMainFrameNavigation_ = false;
                 pendingMainFrameUrl_.clear();
+                pendingMainFrameBrowserInitiated_ = false;
             }
             ++faviconGeneration_;
             currentHost_ = sx::privacy::ExtractHostFromURL(u);
@@ -4491,6 +4562,7 @@ public:
             std::lock_guard<std::mutex> lk(mu_);
             pendingMainFrameNavigation_ = false;
             pendingMainFrameUrl_.clear();
+            pendingMainFrameBrowserInitiated_ = false;
             mainFrameLoading_ = true;
             if (!reportedMainLoading_) {
                 reportedMainLoading_ = true;
@@ -4535,6 +4607,7 @@ public:
             std::lock_guard<std::mutex> lk(mu_);
             pendingMainFrameNavigation_ = false;
             pendingMainFrameUrl_.clear();
+            pendingMainFrameBrowserInitiated_ = false;
             mainFrameLoading_ = false;
         }
         const auto url = frame->GetURL().ToString();
@@ -4655,6 +4728,7 @@ public:
                 if (matchesPending) {
                     pendingMainFrameNavigation_ = false;
                     pendingMainFrameUrl_.clear();
+                    pendingMainFrameBrowserInitiated_ = false;
                     if (!mainFrameLoading_ && !browserLoading && reportedMainLoading_) {
                         reportedMainLoading_ = false;
                         emitStopped = true;
@@ -4674,6 +4748,7 @@ public:
             std::lock_guard<std::mutex> lk(mu_);
             pendingMainFrameNavigation_ = false;
             pendingMainFrameUrl_.clear();
+            pendingMainFrameBrowserInitiated_ = false;
             mainFrameLoading_ = false;
             reportedMainLoading_ = false;
             frameDirty_ = false;
@@ -4712,6 +4787,7 @@ public:
             if (!isLoading) {
                 pendingMainFrameNavigation_ = false;
                 pendingMainFrameUrl_.clear();
+                pendingMainFrameBrowserInitiated_ = false;
                 mainFrameLoading_ = false;
                 reportedMainLoading_ = false;
                 effectiveLoading = false;
@@ -4776,6 +4852,7 @@ public:
             std::lock_guard<std::mutex> lk(mu_);
             pendingMainFrameNavigation_ = false;
             pendingMainFrameUrl_.clear();
+            pendingMainFrameBrowserInitiated_ = false;
             mainFrameLoading_ = false;
             cefIsLoading_ = false;
             reportedMainLoading_ = false;
@@ -4812,15 +4889,49 @@ public:
     }
 
     // CefDownloadHandler
+    // StartDownload skips CanDownload, while a main-frame attachment goes
+    // straight from CanDownload to OnBeforeDownload. Keep a one-shot decision
+    // across those callbacks, never a standing permission for a URL.
+    struct DownloadIntent {
+        std::string url;
+        bool awaitingRequest;
+        bool allow;
+        std::chrono::steady_clock::time_point expires;
+    };
+
+    void rememberDownloadIntent(const std::string& url, bool awaitingRequest, bool allow) {
+        std::lock_guard lock(mu_);
+        if (downloadIntents_.size() >= 32) downloadIntents_.pop_front();
+        downloadIntents_.push_back({url, awaitingRequest, allow,
+                                    std::chrono::steady_clock::now() + std::chrono::seconds(30)});
+    }
+
+    std::optional<bool> takeDownloadIntent(const std::string& url, const std::string& originalUrl = {}) {
+        std::lock_guard lock(mu_);
+        const auto now = std::chrono::steady_clock::now();
+        std::erase_if(downloadIntents_, [&](const auto& intent) { return now >= intent.expires; });
+        for (auto it = downloadIntents_.begin(); it != downloadIntents_.end(); ++it) {
+            if (it->awaitingRequest || (it->url != url && it->url != originalUrl)) continue;
+            const bool allow = it->allow;
+            downloadIntents_.erase(it);
+            return allow;
+        }
+        return std::nullopt;
+    }
+
+    static bool downloadDenied(const std::string& url) {
+        return permissionSettings(BrowserSettingsStore::normalizeHost(url)).downloads == "Deny";
+    }
+
     void checkDownloadPermission(CefRefPtr<CefBrowser> browser, const std::string& url,
                                  std::function<void(bool)> respond) {
         if (detached_.load() || callbacks_.backgroundCheck || !browser || !browser->IsValid()) {
             respond(false);
             return;
         }
+        // A new target may still have an empty or about:blank main frame.
         auto frame = browser->GetMainFrame();
         const auto page = frame ? frame->GetURL().ToString() : std::string{};
-        // A new target may still have an empty or about:blank main frame.
         const auto host = BrowserSettingsStore::normalizeHost(
             page.starts_with("https://") || page.starts_with("http://") ? page : url);
         const auto policy = permissionSettings(host).downloads;
@@ -4831,11 +4942,11 @@ public:
     }
 
     void startDownload(const std::string& url) {
-        // StartDownload bypasses CanDownload. Ask before issuing the request.
         auto target = browser();
-        checkDownloadPermission(target, url, [target, url](bool allow) {
-            if (allow && target->IsValid()) target->GetHost()->StartDownload(url);
-        });
+        if (detached_.load() || callbacks_.backgroundCheck || !target || !target->IsValid() ||
+            downloadDenied(url)) return;
+        rememberDownloadIntent(url, true, true);
+        target->GetHost()->StartDownload(url);
     }
 
     bool CanDownload(CefRefPtr<CefBrowser> browser, const CefString& url,
@@ -4846,24 +4957,35 @@ public:
         // and renderer-owned streams on their original OnBeforeDownload path.
         if (method != "GET" || !(target.starts_with("https://") || target.starts_with("http://")))
             return true;
+        bool pendingNav = false;
+        bool browserInitiated = false;
         {
             std::lock_guard lock(mu_);
             // A download link has no pending navigation. Its original
             // request carries the suggested filename and referrer. Let
             // OnBeforeResourceLoad defer it instead of recreating it.
-            if (!pendingMainFrameNavigation_ ||
-                (!pendingMainFrameUrl_.empty() && pendingMainFrameUrl_ != target)) return true;
+            pendingNav = pendingMainFrameNavigation_ &&
+                (pendingMainFrameUrl_.empty() || pendingMainFrameUrl_ == target);
+            browserInitiated = pendingNav && pendingMainFrameBrowserInitiated_;
+        }
+        if (!pendingNav) return true;
+        if (browserInitiated) {
+            cancelPendingMainFrameNavigation(false);
+            if (downloadDenied(target)) return false;
+            rememberDownloadIntent(target, false, true);
+            return true;
         }
         // CanDownload is synchronous. While consent is outstanding reject
         // this response before Chromium starts writing a temporary file.
         // A remembered decision keeps the original response without a retry.
         struct Decision { bool deferred = false, allowed = false; };
         auto decision = std::make_shared<Decision>();
-        checkDownloadPermission(browser, target, [decision, browser, target](bool allow) {
-            decision->allowed = allow;
-            if (decision->deferred && allow && browser->IsValid())
-                browser->GetHost()->StartDownload(target);
-        });
+        checkDownloadPermission(browser, target,
+            [decision, browser, target](bool allow) {
+                decision->allowed = allow;
+                if (decision->deferred && allow && browser->IsValid())
+                    browser->GetHost()->StartDownload(target);
+            });
         decision->deferred = true;
         if (!decision->allowed) cancelPendingMainFrameNavigation(false);
         return decision->allowed;
@@ -4873,8 +4995,11 @@ public:
                           CefRefPtr<CefDownloadItem> download_item,
                           const CefString& suggested_name,
                           CefRefPtr<CefBeforeDownloadCallback> callback) override {
-        cancelPendingMainFrameNavigation(false);
         if (detached_.load() || callbacks_.backgroundCheck || !download_item || !callback) return true;
+        const auto itemUrl = download_item->GetURL().ToString();
+        const auto decision = takeDownloadIntent(itemUrl, download_item->GetOriginalUrl().ToString());
+        cancelPendingMainFrameNavigation(false);
+        if (!download_item->IsInProgress() || (decision && !*decision)) return true;
         std::string dir;
         {
             auto& cfg = engineConfig();
@@ -4893,14 +5018,19 @@ public:
         std::string name = suggested_name.ToString();
         if (name.empty()) name = "download";
         const auto id = download_item->GetId();
-        checkDownloadPermission(browser, download_item->GetURL().ToString(),
+        auto authorizeAndContinue =
             [self = CefRefPtr<SafariumCefClient>(this), callback, dir, name, ask, id](bool allow) {
                 if (!allow || self->detached_.load()) return;
                 std::error_code ec;
                 std::filesystem::create_directories(dir, ec);
                 self->authorizedDownloads_.insert(id);
                 callback->Continue(dir + "/" + name, ask);
-            });
+            };
+        if (decision) {
+            authorizeAndContinue(!downloadDenied(itemUrl));
+            return true;
+        }
+        checkDownloadPermission(browser, itemUrl, std::move(authorizeAndContinue));
         return true;
     }
 
@@ -4956,7 +5086,7 @@ public:
     // The hidden extension administrator has its own client. User-facing
     // tabs must never present browser management pages, even on redirects.
     bool OnBeforeBrowse(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame, CefRefPtr<CefRequest> request,
-                        bool, bool) override {
+                        bool, bool is_redirect) override {
         if (!frame || !frame->IsMain() || !request) return false;
         const auto url = request->GetURL().ToString();
         if (url.starts_with("chrome:") || url.starts_with("chrome-untrusted:")) return true;
@@ -4980,6 +5110,10 @@ public:
                 std::lock_guard<std::mutex> lk(mu_);
                 pendingMainFrameNavigation_ = true;
                 pendingMainFrameUrl_ = url;
+                if (!is_redirect) {
+                    pendingMainFrameBrowserInitiated_ = sameNavigation(browserNavigationUrl_, url);
+                    browserNavigationUrl_.clear();
+                }
                 if (cefIsLoading_ && !reportedMainLoading_) {
                     reportedMainLoading_ = true;
                     promoteLoading = true;
@@ -5048,14 +5182,42 @@ public:
             snapshot_ = std::make_shared<RequestPrivacy>();
         CefRefPtr<SafariumResourceRequestHandler> handler =
             new SafariumResourceRequestHandler(currentHost_, private_, snapshot_, pendingHttpsUpgrade_);
+        // Bind the referrer to this browser's first request only. A redirect,
+        // retry or a different tab opening the same URL must not inherit it.
+        if (request && request->GetResourceType() == RT_MAIN_FRAME && !initialLinkTarget_.empty()) {
+            if (sameNavigation(initialLinkTarget_, request->GetURL().ToString()))
+                handler->initialLinkReferrer = std::move(callbacks_.initialLinkReferrer);
+            initialLinkTarget_.clear();
+            callbacks_.initialLinkReferrer.clear();
+        }
         if (is_download && request) {
+            const auto url = request->GetURL().ToString();
+            bool explicitDownload = false;
+            for (auto& intent : downloadIntents_) {
+                if (!intent.awaitingRequest || intent.expires <= std::chrono::steady_clock::now() ||
+                    !sameNavigation(intent.url, url)) continue;
+                intent.url = url;
+                intent.awaitingRequest = false;
+                explicitDownload = true;
+                break;
+            }
             handler->downloadPermission = new DownloadPermissionTask();
             handler->downloadPermission->check =
-                [self = CefRefPtr<SafariumCefClient>(this), browser, url = request->GetURL().ToString()]
+                [self = CefRefPtr<SafariumCefClient>(this), browser, url, explicitDownload]
                 (CefRefPtr<CefCallback> continuation) {
-                    self->checkDownloadPermission(browser, url, [continuation](bool allowed) {
-                        if (allowed) continuation->Continue();
+                    if (explicitDownload) {
+                        if (!self->detached_.load() && !downloadDenied(url)) continuation->Continue();
                         else continuation->Cancel();
+                        return;
+                    }
+                    self->checkDownloadPermission(browser, url, [self, url, continuation](bool allowed) {
+                        if (allowed) continuation->Continue();
+                        else {
+                            // Chromium can still issue OnBeforeDownload for
+                            // a canceled resource. Never ask a second time.
+                            self->rememberDownloadIntent(url, false, false);
+                            continuation->Cancel();
+                        }
                     });
                 };
         }
@@ -5463,11 +5625,15 @@ private:
     bool mainLoadFailed_ = false;
     bool mainFrameLoading_ = false;
     bool pendingMainFrameNavigation_ = true;
+    bool pendingMainFrameBrowserInitiated_ = false;
     bool cefIsLoading_ = false;
     bool reportedMainLoading_ = false;
     bool lastCanGoBack_ = false;
     bool lastCanGoForward_ = false;
+    std::string initialLinkTarget_;
     std::string pendingMainFrameUrl_;
+    std::string browserNavigationUrl_;
+    std::deque<DownloadIntent> downloadIntents_;
     std::string lastMainAddress_;
     std::set<std::string> audibleFrames_;
     std::set<std::string> pipVideoFrames_;
@@ -5532,7 +5698,14 @@ private:
     bool nativeTempUnhidden_ = false;
     std::vector<WebTab::LiveFrameCallback> activeSnapshotWaiters_;
     std::vector<WebTab::LiveFrameCallback> queuedSnapshotWaiters_;
+    std::atomic<uint64_t> zoomSnapshotGen_{0};
 #endif
+    bool isNavigationBusy() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return navigationPendingCommit_ || holdDepartingFrame_ || mainFrameLoading_ ||
+               pendingMainFrameNavigation_;
+    }
+
     std::atomic<bool> pinchInteractionActive_{false};
     float lastFrameStdDev_ = 0.0f;
     float headingBandMeanLum_ = 0.0f;
@@ -5836,8 +6009,8 @@ public:
         client_->setCallbacks(std::move(callbacks));
     }
 
-    void navigate(const std::string& url) override {
-        client_->queueOrNavigate(url);
+    void navigate(const std::string& url, bool browserInitiated = true) override {
+        client_->queueOrNavigate(url, browserInitiated);
     }
 
     void goBack() override {
@@ -6103,13 +6276,15 @@ public:
         }
     }
 
-#if defined(__APPLE__) || defined(_WIN32)
     void sendTrackpadScroll(int x, int y, float dx, float dy, lg::ScrollPhase phase) override {
         using Phase = lg::ScrollPhase;
         auto browser = client_->browser();
         if (!browser) return;
         auto host = browser->GetHost();
         if (!host) return;
+#ifdef __linux__
+        if (phase == Phase::Began) finishWheel(host, x, y, CEF_GESTURE_SCROLL_PIXEL);
+#endif
         const int wy = y + (hasNativeChildView() ? client_->nativeTopInset() : 0);
         CefWheelInputEvent wheel;
         wheel.x = float(x);
@@ -6169,7 +6344,6 @@ public:
         }
         host->SendWheelEvent(wheel);
     }
-#endif
 
     void probeScrollState(int x, int y) override {
         if (auto b = client_->browser()) {
@@ -6498,8 +6672,19 @@ public:
     void setZoomFactor(float zoomFactor) override {
         if (auto b = client_->browser()) {
             float z = std::clamp(zoomFactor, 0.25f, 5.0f);
-            double cefZoom = std::log(static_cast<double>(z)) / std::log(1.2);
-            b->GetHost()->SetZoomLevel(cefZoom);
+            const double cefZoom = std::log(static_cast<double>(z)) / std::log(1.2);
+            auto host = b->GetHost();
+            if (!host || (CefCurrentlyOn(TID_UI) && std::abs(host->GetZoomLevel() - cefZoom) < .0001)) return;
+            host->SetZoomLevel(cefZoom);
+#if defined(__APPLE__)
+            if (hasNativeChildView()) {
+                client_->pushNativeTopContentInset(b);
+                if (!client_->isNavigationBusy())
+                    client_->scheduleNativeZoomSnapshot();
+                return;
+            }
+#endif
+            host->Invalidate(PET_VIEW);
         }
     }
 
@@ -6868,10 +7053,8 @@ private:
     CefKeyboardInputEvent lastMacKeyDown_{};
     bool hasLastMacKeyDown_ = false;
 #endif
-#if defined(__APPLE__) || defined(_WIN32)
     bool directScroll_ = false;
     bool momentumScroll_ = false;
-#endif
     CefRefPtr<SafariumCefClient> client_;
     CefRefPtr<NativeDevToolsClient> devTools_;
     CefRefPtr<PageReplies> replies_;
@@ -6938,10 +7121,10 @@ lg::Image WebEngine::decodeFavicon(const std::vector<uint8_t>& png, bool& needsL
     if (bitmap->GetData(pixels.data(), pixels.size(), 0) != pixels.size()) return {};
 
     if (artwork) *artwork = analyzeTouchArtwork(pixels, w, h);
-    // FavoritesBarItemButton.iconNeedsLightBacking samples up to 16 x 16 pixels.
+    // Only dark neutral silhouettes are eligible for a light variant.
     const int cols = std::min(16, w), rows = std::min(16, h);
     if (cols >= 4 && rows >= 4) {
-        int transparent = 0, opaque = 0, dark = 0;
+        int transparent = 0, opaque = 0, dark = 0, colored = 0;
         for (int y = 0; y < rows; ++y) {
             const int sy = (2 * y + 1) * h / (2 * rows);
             for (int x = 0; x < cols; ++x) {
@@ -6951,10 +7134,11 @@ lg::Image WebEngine::decodeFavicon(const std::vector<uint8_t>& png, bool& needsL
                 if (p[3] <= 120) continue;
                 ++opaque;
                 const int luma = (p[0] + p[1] + p[2]) / 3;
-                if (luma < 75 && std::max({p[0],p[1],p[2]}) - std::min({p[0],p[1],p[2]}) < 28) ++dark;
+                if (std::max({p[0],p[1],p[2]}) - std::min({p[0],p[1],p[2]}) >= 28) ++colored;
+                else if (luma < 75) ++dark;
             }
         }
-        needsLightBacking = transparent > rows * cols / 4 && opaque && dark > .65 * opaque;
+        needsLightBacking = transparent > rows * cols / 4 && opaque && !colored && dark > .65 * opaque;
     }
     return lg::Image::fromPixels(w, h, pixels, lg::PixelFormat::PremultipliedRGBA8);
 }
@@ -7488,7 +7672,7 @@ std::unique_ptr<WebTab> WebEngine::createTab(const std::string& initialUrl,
         populatePrivacyExtraInfo(extraInfo, *snap, callbacks.privateMode);
     }
     CefRefPtr<SafariumCefClient> client =
-        new SafariumCefClient(widthPt, heightPt, scaleFactor, std::move(callbacks));
+        new SafariumCefClient(widthPt, heightPt, scaleFactor, std::move(callbacks), initialUrl);
 
     CefWindowInfo windowInfo;
 #if defined(__APPLE__)

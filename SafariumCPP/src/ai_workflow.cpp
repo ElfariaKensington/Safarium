@@ -368,6 +368,7 @@ void SafariumApp::drawDescribedBanner(const ElementContext& c,DrawList& out,cons
 }
 bool SafariumApp::describePanelInput(const InputEvent& e) {
     if(!describeSheet_.isOpen())return false;
+    continueSheetDrag(describeSheet_, e);
     Vec2 point{e.x,e.y};
     auto blurAll=[&] {
         describePrompt_.blur();
@@ -423,7 +424,7 @@ bool SafariumApp::describePanelInput(const InputEvent& e) {
     if(e.type==InputEvent::MouseDown) {
         describePanelPressKind_ = 0; describePanelPressIndex_ = -1;
         if(describeCancel_.contains(point)){ describeCancelBtn_.input(e); describePanelPressKind_ = 1; return true; }
-        if(describedGeneration_)return true;
+        if(describedGeneration_)return describeSheet_.input(e);
         if(describeSettingsButton_.contains(point)){ describePanelPressKind_ = 2; return true; }
         if(describeBack_.w>0&&describeBack_.contains(point)){ describePanelPressKind_ = 3; return true; }
         if(!describeSubmitted_&&describeCategory_<0)for(size_t i=0;i<categories.size();++i)
@@ -542,7 +543,9 @@ bool SafariumApp::describePanelInput(const InputEvent& e) {
             describePrompt_.input(e,time_);
         }
     }
-    return describeSheet_.input(e);
+    if (e.type == InputEvent::MouseDown && !describePrompt_.frame.inset(-2.5f).contains(point))
+        describeSheet_.input(e);
+    return true;
 }
 
 void SafariumApp::tickDescribePanel(float dt) {

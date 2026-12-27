@@ -78,9 +78,8 @@ void SafariumApp::drawFavoritesBar(const ElementContext& ctx, DrawList& out, Ren
         favoriteButtons_.push_back(frame);
         auto color = buttonInk(frame, FavoriteTarget::Item, site.url);
         Rect icon{x + 7.5f, y + 4, 16, 16};
-        auto it = images_.find("ico:" + site.domain);
-        if (it != images_.end() && it->second) {
-            makeDomainArtwork(site.domain)(ctx, out, icon, 1.f);
+        if (auto favicon = domainFavicon(site.domain)) {
+            favicon.draw(out, icon, ctx.darkMode);
         } else {
             putTextCmd(ctx, out, "sf:globe", icon.center().x, icon.center().y, 13, weight, color, 1, 1);
         }
@@ -137,7 +136,7 @@ bool SafariumApp::handleFavoritesInput(const InputEvent& ev) {
             auto title = site.fullTitle();
             ContextMenu::Item item{title.empty() ? site.url : title, int(i + 1)};
             item.reserveIcon = true;
-            if (images_.contains("ico:" + site.domain)) item.artwork = makeDomainArtwork(site.domain);
+            if (domainFavicon(site.domain)) item.artwork = makeDomainArtwork(site.domain);
             items.push_back(std::move(item));
         }
         if (!items.empty()) {

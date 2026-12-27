@@ -154,7 +154,9 @@ ElasticScrollResult ElasticScrollEngine::handle(const lg::InputEvent& e, double 
     ElasticScrollResult r;
     const auto phase = e.phase;
     const bool inertia = momentum(phase);
-    const bool wheel = e.inferredWheelPhase || phase == Phase::Unspecified;
+    // Some desktop mouse drivers report Changed without a matching Ended.
+    // Only a physical precision gesture can stay held indefinitely.
+    const bool wheel = e.inferredWheelPhase || phase == Phase::Unspecified || (!e.precise && !inertia);
     if (phase == Phase::MayBegin) {
         pending_ = true;
         return r;
@@ -247,7 +249,7 @@ ElasticScrollResult ElasticScrollEngine::handle(const lg::InputEvent& e, double 
                 arrival_ = Arrival{now + .09, excess};
                 forwarded = dy;
             } else {
-                if (e.inferredWheelPhase && wheel_.previous == 0)
+                if (wheel && phase != Phase::Unspecified && wheel_.previous == 0)
                     wheel_.sample(std::abs(excess), now);
                 movePaper(excess, wheel, now);
                 if (inertia) letGo(now, speed_);
@@ -345,9 +347,12 @@ void ElasticScrollEngine::advanceGlide(double now) {
     const float travel = g.to - g.from;
     const float limit = metrics_.maxScrollY();
     const bool hit = !g.inner && (travel > 0 ? g.to >= limit : g.to <= 0);
-    // Keep the normal page/line curve. If an edge cuts the step short,
-    // carry peak speed through the second half instead of easing to a stop.
-    const float progress = hit && t > .5f ? 1.5f * t - .25f : t*t*(3 - 2*t);
+    // A held key retargets the same cubic at its current velocity. At an
+    // edge continue along the midpoint tangent into the rebound.
+    const float u = hit ? std::min(t, .5f) : t;
+    const float slope = (1 - u) * (6 * u + g.initialSlope * (1 - 3 * u));
+    const float progress = u*u*(3 - 2*u) + g.initialSlope*u*(1-u)*(1-u) + (t-u)*slope;
+    keyboard_->velocity = travel * slope / float(g.duration);
     const float raw = g.from + travel * progress;
     const float y = g.inner ? raw : std::clamp(raw, 0.f, limit);
     const float delta = g.applied - y;
@@ -356,7 +361,6 @@ void ElasticScrollEngine::advanceGlide(double now) {
     if (onSyntheticScroll && delta) onSyntheticScroll(delta, Phase::Changed);
     if (hit && (travel > 0 ? y >= limit : y <= 0)) {
         finishGlide();
-        const float slope = t < .5f ? 6.f * t * (1.f - t) : 1.5f;
         const float speed = std::abs(travel) * slope / float(g.duration);
         // Limit the peak stretch to about a tenth of the viewport even
         // when a held key has queued several steps.
@@ -390,7 +394,11 @@ void ElasticScrollEngine::triggerSpaceScroll(int direction, bool repeat, bool st
     const float remaining = extend ? keyboard_->to - keyboard_->applied : 0.f;
     const float target = from + remaining - direction * distance;
     if (!keyboard_ && onSyntheticScroll) onSyntheticScroll(0, Phase::Began);
-    keyboard_ = Glide{now, line ? .12 : .24, from, target, from, inner};
+    const double duration = line ? .12 : .24;
+    // The monotone Hermite bound prevents overshoot on a shorter next step.
+    const float slope = keyboard_ && target != from
+        ? std::clamp(keyboard_->velocity * float(duration) / (target - from), 0.f, 3.f) : 0.f;
+    keyboard_ = Glide{now, duration, from, target, from, inner, slope};
     if (reducedMotion) advanceGlide(now + 1);
 }
 } // namespace safarium

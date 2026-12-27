@@ -55,6 +55,11 @@ set_property(TARGET SafariumCPP APPEND PROPERTY LINK_DEPENDS
     "${bundle_plist}" "${shell}/Resources/AppIcon.icns" "${core}/Safarium.entitlements"
     "$<TARGET_FILE:SafariumCPPHelper>" "$<TARGET_FILE:SafariumAIClient>")
 add_custom_command(TARGET SafariumCPP POST_BUILD
+    # The prior bundle may have been moved into Applications after testing.
+    # Ninja recreates the executable directory but CMake only writes Info.plist
+    # at configure time. Restore the configured metadata before signing.
+    COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${bundle_plist}"
+        "$<TARGET_BUNDLE_DIR:SafariumCPP>/Contents/Info.plist"
     COMMAND /bin/bash "${package_script}" "$<TARGET_BUNDLE_DIR:SafariumCPP>"
         "${SAFARIUM_CEF_ROOT}" "$<TARGET_FILE:SafariumCPPHelper>"
         "$<TARGET_FILE:SafariumAIClient>" "${SAFARIUM_SHADER_FILE}" "${framework}"

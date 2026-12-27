@@ -46,6 +46,15 @@ final class StartPageView: NSView {
     private let recentlyClosedHeaderLabel = NSTextField(labelWithString: "Recently Closed Tabs")
     private let clearAllClosedButton = NSButton()
     private let recentlyClosedGrid = NSStackView()
+    private lazy var readingHeader = makeSectionHeader("Reading List")
+    private lazy var suggestionsHeader = makeSectionHeader("Suggestions")
+    let readingGrid = NSStackView()
+    let suggestionsGrid = NSStackView()
+    private(set) var sectionOrder = StartPageSection.allCases
+    private var showReading = true
+    private var showSuggestions = true
+    private var showFrequent = false
+    private static let sectionsChanged = Notification.Name("Safarium.StartPage.sectionsChanged")
     var privacyHeaderLabel: NSTextField?
     var privacyCardView: NSView?
     private var privacyCardVisualEffect: NSVisualEffectView?
@@ -91,6 +100,10 @@ final class StartPageView: NSView {
         static let showFavorites = "Safarium.StartPage.showFavorites"
         static let showRecent = "Safarium.StartPage.showRecent"
         static let showRecentlyClosed = "Safarium.StartPage.showRecentlyClosed"
+        static let order = "Safarium.StartPage.sectionOrder"
+        static let showReading = "Safarium.StartPage.showReadingList"
+        static let showSuggestions = "Safarium.StartPage.showSuggestions"
+        static let showFrequent = "Safarium.StartPage.showFrequentlyVisited"
         static let showPrivacy = "Safarium.StartPage.showPrivacy"
     }
 
@@ -99,11 +112,17 @@ final class StartPageView: NSView {
         loadPreferences()
         loadInitialRecentFromHistory()
         setupHierarchy()
+        arrangeSections()
+        rebuildLinks()
         rebuildFavorites()
         rebuildRecent()
         refreshPrivacyReport()
         applySectionVisibility()
         applyCurrentWallpaper(notify: false)
+        NotificationCenter.default.addObserver(self, selector: #selector(syncSections(_:)),
+                                                name: Self.sectionsChanged, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(readingChanged),
+                                                name: .safariumReadingListDidChange, object: nil)
         NotificationCenter.default.addObserver(
             self,
             selector: #selector(handleFavoritesOrHistoryImported),
@@ -145,6 +164,21 @@ final class StartPageView: NSView {
         if !isPrivateMode { loadInitialRecentFromHistory() }  // private windows never re-seed from shared history
         rebuildFavorites()
         rebuildRecent()
+        rebuildLinks()
+    }
+
+    @objc private func readingChanged() {
+        guard !isPrivateMode else { return }
+        rebuildLinks()
+    }
+
+    @objc private func syncSections(_ note: Notification) {
+        guard note.object as? StartPageView !== self else { return }
+        activeEditPopover?.close()
+        let previous = sectionOrder
+        loadSectionPreferences()
+        if previous != sectionOrder { arrangeSections() }
+        rebuildLinks()
     }
 
     override func viewDidUnhide() {
@@ -171,7 +205,7 @@ final class StartPageView: NSView {
 
     private func loadInitialRecentFromHistory() {
         let history = AssetLoader.shared.browsingHistory()
-        guard !history.isEmpty else { return }
+        guard !history.isEmpty else { recentEntries.removeAll(); return }
         var seenDomains = Set<String>()
         var importedRecents: [RecentEntry] = []
         for h in history {
@@ -220,6 +254,15 @@ final class StartPageView: NSView {
         isBackgroundEnabled = ud.bool(forKey: PrefKey.bgEnabled)
         selectedWallpaperID = ud.string(forKey: PrefKey.wallpaperID)
         customWallpaperPath = ud.string(forKey: PrefKey.customPath)
+        loadSectionPreferences()
+    }
+
+    private func loadSectionPreferences() {
+        let ud = UserDefaults.standard
+        sectionOrder = StartPageSection.order(from: ud.stringArray(forKey: PrefKey.order) ?? [])
+        showReading = ud.object(forKey: PrefKey.showReading) as? Bool ?? true
+        showSuggestions = ud.object(forKey: PrefKey.showSuggestions) as? Bool ?? true
+        showFrequent = ud.bool(forKey: PrefKey.showFrequent)
         showFavoritesSection = ud.object(forKey: PrefKey.showFavorites) as? Bool ?? true
         showRecentlyViewedSection = ud.object(forKey: PrefKey.showRecent) as? Bool ?? true
         showRecentlyClosedSection = ud.object(forKey: PrefKey.showRecentlyClosed) as? Bool ?? true
@@ -231,14 +274,58 @@ final class StartPageView: NSView {
         ud.set(isBackgroundEnabled, forKey: PrefKey.bgEnabled)
         ud.set(selectedWallpaperID, forKey: PrefKey.wallpaperID)
         ud.set(customWallpaperPath, forKey: PrefKey.customPath)
+    }
+
+    private func saveSections() {
+        let ud = UserDefaults.standard
+        ud.set(sectionOrder.map(\.rawValue), forKey: PrefKey.order)
+        ud.set(showReading, forKey: PrefKey.showReading)
+        ud.set(showSuggestions, forKey: PrefKey.showSuggestions)
+        ud.set(showFrequent, forKey: PrefKey.showFrequent)
         ud.set(showFavoritesSection, forKey: PrefKey.showFavorites)
         ud.set(showRecentlyViewedSection, forKey: PrefKey.showRecent)
         ud.set(showRecentlyClosedSection, forKey: PrefKey.showRecentlyClosed)
         ud.set(showPrivacyReportSection, forKey: PrefKey.showPrivacy)
+        NotificationCenter.default.post(name: Self.sectionsChanged, object: self)
+    }
+
+    private func arrangeSections() {
+        guard let recentHeaderLabel, let privacyHeaderLabel, let privacyCardView else { return }
+        for view in contentStack.arrangedSubviews where view !== privateBannerCard {
+            contentStack.removeArrangedSubview(view)
+            view.removeFromSuperview()
+        }
+        for section in sectionOrder {
+            let views: [NSView]
+            switch section {
+            case .favorites: views = [favoritesHeaderRow, favoritesGrid]
+            case .recentlyViewed: views = [recentHeaderLabel, recentRowStack]
+            case .suggestions: views = [suggestionsHeader, suggestionsGrid]
+            case .privacyReport: views = [privacyHeaderLabel, privacyCardView]
+            case .readingList: views = [readingHeader, readingGrid]
+            case .recentlyClosed: views = [recentlyClosedHeaderRow, recentlyClosedGrid]
+            }
+            views.forEach { contentStack.addArrangedSubview($0) }
+            if section == .recentlyClosed || section == .readingList || section == .suggestions {
+                contentStack.setCustomSpacing(17, after: views[0])
+            }
+        }
+    }
+
+    private func reorderSections(_ visible: [StartPageSection]) {
+        var updated = visible.makeIterator()
+        sectionOrder = sectionOrder.map { visible.contains($0) ? updated.next()! : $0 }
+        arrangeSections()
+        applySectionVisibility()
+        saveSections()
     }
 
     private func applySectionVisibility() {
         privateBannerCard.isHidden = !isPrivateMode
+        readingHeader.isHidden = isPrivateMode || !showReading || readingGrid.arrangedSubviews.isEmpty
+        readingGrid.isHidden = readingHeader.isHidden
+        suggestionsHeader.isHidden = isPrivateMode || !showSuggestions || !showFrequent || suggestionsGrid.arrangedSubviews.isEmpty
+        suggestionsGrid.isHidden = suggestionsHeader.isHidden
         favoritesHeaderRow.isHidden = !showFavoritesSection
         favoritesGrid.isHidden = !showFavoritesSection
         let showRecent = showRecentlyViewedSection && (!isPrivateMode || !recentEntries.isEmpty)
@@ -254,7 +341,9 @@ final class StartPageView: NSView {
 
     func configurePrivateMode(_ enabled: Bool) {
         guard isPrivateMode != enabled else { return }
+        activeEditPopover?.close()
         isPrivateMode = enabled
+        rebuildLinks()
         privateBannerCard.isHidden = !enabled
         if enabled {
             // Private windows must never surface persisted browsing history as "Recently Viewed".
@@ -396,7 +485,6 @@ final class StartPageView: NSView {
             showAllButton.trailingAnchor.constraint(equalTo: favoritesHeaderRow.trailingAnchor),
             showAllButton.centerYAnchor.constraint(equalTo: favoritesHeaderRow.centerYAnchor)
         ])
-        contentStack.addArrangedSubview(favoritesHeaderRow)
 
         favoritesGrid.translatesAutoresizingMaskIntoConstraints = false
         favoritesGrid.onSelectURL = { [weak self] url in
@@ -422,17 +510,14 @@ final class StartPageView: NSView {
         favoritesGrid.onExpandStateChanged = { [weak self] in
             self?.updateShowAllButtonStyle()
         }
-        contentStack.addArrangedSubview(favoritesGrid)
 
         let recentHeader = makeSectionHeader("Recently Viewed")
         self.recentHeaderLabel = recentHeader
-        contentStack.addArrangedSubview(recentHeader)
 
         recentRowStack.orientation = .horizontal
         recentRowStack.alignment = .top
         recentRowStack.spacing = 15
         recentRowStack.translatesAutoresizingMaskIntoConstraints = false
-        contentStack.addArrangedSubview(recentRowStack)
 
         recentlyClosedHeaderRow.translatesAutoresizingMaskIntoConstraints = false
         recentlyClosedHeaderLabel.translatesAutoresizingMaskIntoConstraints = false
@@ -456,23 +541,20 @@ final class StartPageView: NSView {
             clearAllClosedButton.trailingAnchor.constraint(equalTo: recentlyClosedHeaderRow.trailingAnchor),
             clearAllClosedButton.centerYAnchor.constraint(equalTo: recentlyClosedHeaderRow.centerYAnchor)
         ])
-        contentStack.addArrangedSubview(recentlyClosedHeaderRow)
-        contentStack.setCustomSpacing(17, after: recentlyClosedHeaderRow)
 
-        recentlyClosedGrid.orientation = .vertical
-        recentlyClosedGrid.alignment = .leading
-        recentlyClosedGrid.spacing = 8
-        recentlyClosedGrid.translatesAutoresizingMaskIntoConstraints = false
-        contentStack.addArrangedSubview(recentlyClosedGrid)
+        for grid in [recentlyClosedGrid, suggestionsGrid, readingGrid] {
+            grid.orientation = .vertical
+            grid.alignment = .leading
+            grid.spacing = 8
+            grid.translatesAutoresizingMaskIntoConstraints = false
+        }
         updateClearAllClosedButtonStyle()
 
         let privHeader = makeSectionHeader("Privacy Report")
         self.privacyHeaderLabel = privHeader
-        contentStack.addArrangedSubview(privHeader)
 
         let privCard = makePrivacyReportCard()
         self.privacyCardView = privCard
-        contentStack.addArrangedSubview(privCard)
 
         editButton.translatesAutoresizingMaskIntoConstraints = false
         editButton.isBordered = false
@@ -713,31 +795,47 @@ final class StartPageView: NSView {
     }
 
     private func rebuildRecentlyClosedGrid() {
-        for row in recentlyClosedGrid.arrangedSubviews {
-            recentlyClosedGrid.removeArrangedSubview(row)
+        fillGrid(recentlyClosedGrid, titles: recentlyClosedEntries.map(\.title)) { [weak self] index in
+            self?.onReopenClosedTab?(index)
+        }
+        applySectionVisibility()
+    }
+
+    private func rebuildLinks() {
+        let reading: [(String, URL)] = isPrivateMode || !showReading ? [] :
+            AssetLoader.shared.readingList().lazy.compactMap { item -> (String, URL)? in
+                guard let url = URL(string: item.url), url.isWebURL, let host = url.host, !host.isEmpty else { return nil }
+                return (item.title.isEmpty ? host : item.title, url)
+            }.prefix(6).map { $0 }
+        let frequent = !isPrivateMode && showSuggestions && showFrequent
+            ? StartPageSection.frequentSites(in: AssetLoader.shared.browsingHistory()) : []
+        for (grid, entries) in [(readingGrid, reading), (suggestionsGrid, frequent)] {
+            fillGrid(grid, titles: entries.map { $0.0 }) { [weak self] index in
+                guard let self, !self.isPrivateMode else { return }
+                self.onSelectURL?(entries[index].1)
+            }
+        }
+        applySectionVisibility()
+    }
+
+    private func fillGrid(_ grid: NSStackView, titles: [String], select: @escaping (Int) -> Void) {
+        for row in grid.arrangedSubviews {
+            grid.removeArrangedSubview(row)
             row.removeFromSuperview()
         }
         let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-        let pillW: CGFloat = (738.0 - 8.0) * 0.5
-        var index = 0
-        while index < recentlyClosedEntries.count {
-            let rowStack = NSStackView()
-            rowStack.orientation = .horizontal
-            rowStack.alignment = .centerY
-            rowStack.spacing = 8
-            rowStack.translatesAutoresizingMaskIntoConstraints = false
-            for col in 0..<2 where (index + col) < recentlyClosedEntries.count {
-                let itemIdx = index + col
-                let entry = recentlyClosedEntries[itemIdx]
-                let pill = RecentlyClosedTabPillView(title: entry.title, width: pillW, isDark: isDark) { [weak self] in
-                    self?.onReopenClosedTab?(itemIdx)
-                }
-                rowStack.addArrangedSubview(pill)
+        for index in stride(from: 0, to: titles.count, by: 2) {
+            let row = NSStackView()
+            row.orientation = .horizontal
+            row.alignment = .centerY
+            row.spacing = 8
+            row.translatesAutoresizingMaskIntoConstraints = false
+            for i in index..<min(index + 2, titles.count) {
+                let pill = RecentlyClosedTabPillView(title: titles[i], width: 365, isDark: isDark) { select(i) }
+                row.addArrangedSubview(pill)
             }
-            recentlyClosedGrid.addArrangedSubview(rowStack)
-            index += 2
+            grid.addArrangedSubview(row)
         }
-        applySectionVisibility()
     }
 
     private func rebuildRecent() {
@@ -758,6 +856,7 @@ final class StartPageView: NSView {
         super.viewDidChangeEffectiveAppearance()
         applyPrivacyCardAppearance()
         rebuildRecentlyClosedGrid()
+        rebuildLinks()
     }
 
     func refreshAppDisplayName() {
@@ -1039,11 +1138,18 @@ final class StartPageView: NSView {
         let popover = NSPopover()
         popover.behavior = .transient
         let vc = NSViewController()
+        vc.view = makeEditContent()
+        popover.contentViewController = vc
+        activeEditPopover = popover
+        popover.show(relativeTo: editButton.bounds, of: editButton, preferredEdge: .maxY)
+    }
+
+    func makeEditContent() -> NSView {
         let popW: CGFloat = 278
-        let showRecentToggle = !isPrivateMode || !recentEntries.isEmpty
-        let showClosedToggle = !isPrivateMode
-        let showPrivacyToggle = !isPrivateMode
-        let popH: CGFloat = 198 + (showRecentToggle ? 26 : 0) + (showClosedToggle ? 26 : 0) + (showPrivacyToggle ? 26 : 0)
+        let visible = sectionOrder.filter {
+            !isPrivateMode || $0 == .favorites || ($0 == .recentlyViewed && !recentEntries.isEmpty)
+        }
+        let popH = 172 + CGFloat(visible.count) * StartPageSectionRows.pitch + (isPrivateMode ? 0 : 68)
         let container = FlippedStartDocView(frame: NSRect(x: 0, y: 0, width: popW, height: popH))
 
         var y: CGFloat = 14
@@ -1063,47 +1169,60 @@ final class StartPageView: NSView {
             container.addSubview(lbl)
         }
 
-        func addCheckRow(title: String, symbol: String?, checked: Bool, enabled: Bool = true, tag: Int, action: Selector?, at dy: CGFloat) {
+        func addCheckRow(title: String, symbol: String, checked: Bool, tag: Int, action: Selector,
+                         at dy: CGFloat, group: StartPageSectionRows? = nil, section: StartPageSection? = nil) {
+            let row = FlippedStartDocView(frame: NSRect(x: 0, y: dy, width: popW, height: 24))
             let check = NSButton(checkboxWithTitle: "", target: self, action: action)
+            check.setAccessibilityLabel(title)
             check.state = checked ? .on : .off
-            check.isEnabled = enabled
             check.tag = tag
-            check.frame = NSRect(x: 16, y: dy + 1, width: 18, height: 18)
-            container.addSubview(check)
+            check.frame = NSRect(x: 16, y: 1, width: 18, height: 18)
+            row.addSubview(check)
 
-            var labelX: CGFloat = 40
-            if let symbol {
-                let iv = NSImageView(frame: NSRect(x: 40, y: dy + 2, width: 16, height: 16))
-                iv.image = AssetLoader.shared.symbol(named: symbol, pointSize: 13.0, weight: .regular)
-                iv.contentTintColor = enabled ? NSColor.labelColor.withAlphaComponent(0.84) : NSColor.tertiaryLabelColor
-                container.addSubview(iv)
-                labelX = 63
-            }
-
+            let iv = NSImageView(frame: NSRect(x: 40, y: 2, width: 16, height: 16))
+            iv.image = AssetLoader.shared.symbol(named: symbol, pointSize: 13, weight: .regular)
+            iv.contentTintColor = NSColor.labelColor.withAlphaComponent(0.84)
+            row.addSubview(iv)
             let lbl = NSTextField(labelWithString: title)
-            lbl.font = NSFont.systemFont(ofSize: 13.0, weight: .regular)
-            lbl.textColor = enabled ? NSColor.labelColor : NSColor.secondaryLabelColor
-            lbl.frame = NSRect(x: labelX, y: dy + 2, width: popW - labelX - 16, height: 17)
-            container.addSubview(lbl)
+            lbl.font = NSFont.systemFont(ofSize: 13)
+            lbl.frame = NSRect(x: 63, y: 2, width: popW - 79, height: 17)
+            row.addSubview(lbl)
+            if let group, let section {
+                group.add(section, row: row, check: check)
+            } else {
+                container.addSubview(row)
+            }
         }
 
-        addSectionHeader("Sections", at: y)
+        addSectionHeader(visible.count > 1 ? "Drag to Reorder" : "Sections", at: y)
         y += 22
-        addCheckRow(title: "Favorites", symbol: "star", checked: showFavoritesSection, tag: 101, action: #selector(toggleSectionCheckbox(_:)), at: y)
-        if showRecentToggle {
-            y += 26
-            addCheckRow(title: "Recently Viewed", symbol: "rectangle.stack", checked: showRecentlyViewedSection, tag: 102, action: #selector(toggleSectionCheckbox(_:)), at: y)
+        let group = StartPageSectionRows(frame: NSRect(x: 0, y: y, width: popW,
+                                                      height: CGFloat(visible.count) * StartPageSectionRows.pitch))
+        group.onChange = { [weak self] in self?.reorderSections($0) }
+        container.addSubview(group)
+        for section in visible {
+            let checked: Bool
+            switch section {
+            case .favorites: checked = showFavoritesSection
+            case .recentlyViewed: checked = showRecentlyViewedSection
+            case .suggestions: checked = showSuggestions
+            case .privacyReport: checked = showPrivacyReportSection
+            case .readingList: checked = showReading
+            case .recentlyClosed: checked = showRecentlyClosedSection
+            }
+            addCheckRow(title: section.label.title, symbol: section.label.symbol, checked: checked,
+                        tag: 101 + StartPageSection.allCases.firstIndex(of: section)!,
+                        action: #selector(toggleSectionCheckbox(_:)), at: 0, group: group, section: section)
         }
-        if showClosedToggle {
-            y += 26
-            addCheckRow(title: "Recently Closed Tabs", symbol: "clock.arrow.circlepath", checked: showRecentlyClosedSection, tag: 103, action: #selector(toggleSectionCheckbox(_:)), at: y)
-        }
-        if showPrivacyToggle {
-            y += 26
-            addCheckRow(title: "Privacy Report", symbol: "shield.lefthalf.filled", checked: showPrivacyReportSection, tag: 104, action: #selector(toggleSectionCheckbox(_:)), at: y)
-        }
-        y += 28
+        y += group.frame.height + 2
         addDivider(at: y)
+        if !isPrivateMode {
+            addSectionHeader("Show in Suggestions", at: y + 10)
+            addCheckRow(title: "Frequently Visited", symbol: "clock", checked: showFrequent,
+                        tag: 110, action: #selector(toggleSectionCheckbox(_:)), at: y + 34)
+            y += 68
+            addDivider(at: y)
+        }
         y += 10
 
         addCheckRow(title: "Background Image", symbol: "photo", checked: isBackgroundEnabled, tag: 200, action: #selector(toggleBackgroundImageCheckbox(_:)), at: y)
@@ -1159,23 +1278,27 @@ final class StartPageView: NSView {
         stripScroll.documentView = stripDoc
         container.addSubview(stripScroll)
 
-        vc.view = container
-        popover.contentViewController = vc
-        activeEditPopover = popover
-        popover.show(relativeTo: editButton.bounds, of: editButton, preferredEdge: .maxY)
+        return container
     }
 
     @objc private func toggleSectionCheckbox(_ sender: NSButton) {
         let on = (sender.state == .on)
-        switch sender.tag {
-        case 101: showFavoritesSection = on
-        case 102: showRecentlyViewedSection = on
-        case 103: showRecentlyClosedSection = on
-        case 104: showPrivacyReportSection = on
-        default: break
+        if sender.tag == 110 {
+            showFrequent = on
+        } else {
+            let index = sender.tag - 101
+            guard StartPageSection.allCases.indices.contains(index) else { return }
+            switch StartPageSection.allCases[index] {
+            case .favorites: showFavoritesSection = on
+            case .recentlyViewed: showRecentlyViewedSection = on
+            case .recentlyClosed: showRecentlyClosedSection = on
+            case .privacyReport: showPrivacyReportSection = on
+            case .readingList: showReading = on
+            case .suggestions: showSuggestions = on
+            }
         }
-        savePreferences()
-        applySectionVisibility()
+        saveSections()
+        rebuildLinks()
     }
 
     @objc private func toggleBackgroundImageCheckbox(_ sender: NSButton) {

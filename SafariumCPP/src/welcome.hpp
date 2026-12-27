@@ -1,4 +1,5 @@
 #pragma once
+#include "glass_dialog.hpp"
 #include "browser_settings.hpp"
 #include "elements.hpp"
 #include "welcome_film.hpp"
@@ -35,6 +36,7 @@ public:
     void draw(const lg::ElementContext& ctx, lg::DrawList& out, lg::Renderer* renderer);
 
 private:
+    GlassDialog surface_;
     static constexpr float readyTime = 5.762f;
     enum class Focus { None, Layout, Engine, Wallpaper, Import, Start, Skip };
     void focus(Focus group);

@@ -3827,17 +3827,17 @@ class SXHelperApp : public CefApp,
             }
             return null;
           }
-          function probeEdgeContentColor(vw, barTop, canvasRGB, moving) {
-            const y = barTop + 3;
+          function probeEdgeContentColor(leftX, vwVis, y, canvasRGB, moving) {
+            if (!(vwVis > 0) || !(y >= 0)) return null;
             // During motion a single card or video must not veto two matching
             // backgrounds. At rest require all three before trusting the DOM.
-            const center = solidColorBehindPoint(vw * 0.5, y, canvasRGB);
+            const center = solidColorBehindPoint(leftX + vwVis * 0.5, y, canvasRGB);
             if (!center && !moving) return null;
-            const left = solidColorBehindPoint(vw * 0.1, y, canvasRGB);
+            const left = solidColorBehindPoint(leftX + vwVis * 0.1, y, canvasRGB);
             const pair = center && left && colorDiffMax(center, left) <= 6;
             if (moving && pair) return center;
             if (!moving && !pair) return null;
-            const right = solidColorBehindPoint(vw * 0.9, y, canvasRGB);
+            const right = solidColorBehindPoint(leftX + vwVis * 0.9, y, canvasRGB);
             if (!right) return null;
             if (center && colorDiffMax(center, right) <= 6) return center;
             return moving && left && colorDiffMax(left, right) <= 6 ? left : null;
@@ -3880,15 +3880,15 @@ class SXHelperApp : public CefApp,
                 notify(false, null);
                 return;
               }
-              // Pinch-zoomed: layout says the sticky bar is at the top, but on screen it is scaled/offset away
-              // from the toolbar, so treating it as a docked header produced a hard unfeathered edge.
-              if (headerOutsideViewport()) {
-                notify(false, null);
-                return;
-              }
               const vw = (document.documentElement && document.documentElement.clientWidth) || window.innerWidth || 1200;
               const vh = window.innerHeight || 800;
               const barTop = sxTopInset.px;
+              const vv = window.visualViewport;
+              // Pinch-zoomed: layout says the sticky bar is at the top, but on screen it is scaled/offset away
+              // from the toolbar, so treating it as a docked header produced a hard unfeathered edge.
+              // Clear fixedHeader, but keep DOM edge + canvas background probing active in visual-viewport coords.
+              const outsideViewport = headerOutsideViewport();
+              let matchedRGB = null;
               // Probe center first so pages without a full-width docked bar bail after 1 hit-test instead of hitting
               // nested left/right shadow-DOM sidebars first.
               const probeXs = fastLightDomOnly ? [vw * 0.50, vw * 0.04, vw * 0.96] : [vw * 0.50, vw * 0.22, vw * 0.78, vw * 0.02, vw * 0.98];
@@ -3896,7 +3896,6 @@ class SXHelperApp : public CefApp,
               // Search input (`top = barTop + 8px`) never trigger false occlusion against sibling `#frosted-glass`.
               const probeYs = fastLightDomOnly ? [barTop + 4] : [barTop + 2, barTop + 6];
               const maxShadowDepth = fastLightDomOnly ? 0 : 2;
-              let matchedRGB = null;
 
               // A shadow root's elementsFromPoint also returns the outer tree's elements (its own host and every
               // other host above it), so without the visited set each host's shadow root was hit-tested again from
@@ -3928,7 +3927,7 @@ class SXHelperApp : public CefApp,
               let column = null;
               const barColors = new Map();
               const probeMatches = [];
-              let failed = false;
+              let failed = outsideViewport;
               for (let yi = 0; yi < probeYs.length && !failed; yi++) {
                 for (let xi = 0; xi < probeXs.length && !failed; xi++) {
                   const stack = [];
@@ -4052,7 +4051,12 @@ class SXHelperApp : public CefApp,
                   }
                 }
                 // Content colour under the toolbar (4th argument = 1). -1 = unknown: the pixel sampler decides.
-                const edgeRGB = matchedRGB || overlay ? null : probeEdgeContentColor(vw, barTop, bgRGB, fastLightDomOnly);
+                // Blink hit tests use layout-viewport coordinates. Account for both
+                // the pinch anchor and the scale when sampling the visible edge.
+                const leftX = vv ? vv.offsetLeft : 0;
+                const vwVis = vv ? vv.width : vw;
+                const y = vv ? vv.offsetTop + (barTop + 3) / vv.scale : barTop + 3;
+                const edgeRGB = matchedRGB || overlay ? null : probeEdgeContentColor(leftX, vwVis, y, bgRGB, fastLightDomOnly);
                 if (fastLightDomOnly && !wasDocked && window.scrollY > 0 &&
                     lastEdgeKey && lastEdgeRGB && edgeRGB && colorDiffMax(lastEdgeRGB, edgeRGB) < 16) return;
                 lastEdgeRGB = edgeRGB;
@@ -4070,43 +4074,57 @@ class SXHelperApp : public CefApp,
           let scrollSettleTimer = 0;
           let mutDebounceTimer = 0;
           let lastScrollProbeAt = -1e9;
-          // Clear the previous docked state before skipping hit tests during a pinch.
-          // notify deduplicates repeated resize and pan events. On return to 1x,
-          // include shadow roots even if scroll momentum is still active.
+          // Track whether the previous frame was outside the 1x layout viewport so entering
+          // or leaving pinch-zoom runs an unthrottled probe (and re-checks shadow roots at 1x).
           let needsViewportRecheck = false;
-          function suspendHeaderProbe() {
-            if (!headerOutsideViewport()) return false;
-            if (!needsViewportRecheck) notify(false, null);
-            needsViewportRecheck = true;
-            lastScrollProbeAt = performance.now();
-            return true;
-          }
+          let lastDpr = window.devicePixelRatio || 1;
+          let resizeProbePending = false;
           // Scroll, visualViewport and resize can fire in the same frame.
           // Keep one scheduled pass, and only descend into shadow roots at rest.
           let fullProbePending = false;
+          function syncDevicePixelRatio() {
+            const dpr = window.devicePixelRatio || 1;
+            if (dpr !== lastDpr) {
+              lastDpr = dpr;
+              lastKey = '';
+              lastPageBgKey = '';
+              lastEdgeKey = '';
+              resizeProbePending = true;
+              return true;
+            }
+            return false;
+          }
           function queueProbe(full) {
+            if (syncDevicePixelRatio()) full = true;
             fullProbePending = fullProbePending || full;
             if (rafPending) return;
             rafPending = true;
             requestAnimationFrame(function() {
               rafPending = false;
-              const full = fullProbePending;
+              if (syncDevicePixelRatio()) fullProbePending = true;
+              const fullRun = fullProbePending || resizeProbePending;
               fullProbePending = false;
-              if (suspendHeaderProbe()) return;
-              const fast = !full && !needsViewportRecheck && sxTopInset.isScrolling();
+              resizeProbePending = false;
+              const outside = headerOutsideViewport();
+              const viewportBoundary = outside !== needsViewportRecheck;
+              const fast = !fullRun && !viewportBoundary && sxTopInset.isScrolling();
               if (fast) {
                 const now = performance.now();
                 if (now - lastScrollProbeAt < 40) return;
                 lastScrollProbeAt = now;
               }
               probeFixedHeader(fast);
-              needsViewportRecheck = false;
+              needsViewportRecheck = outside;
             });
           }
           function scheduleProbe() {
             // visualViewport reads can force layout while the page's scroll
             // handlers are still mutating styles. Read only inside queueProbe.
             queueProbe(false);
+          }
+          function scheduleResizeProbe() {
+            resizeProbePending = true;
+            queueProbe(true);
           }
           let lastMovement = 0;
           function settleProbe() {
@@ -4122,12 +4140,43 @@ class SXHelperApp : public CefApp,
             sxTopInset.noteScroll();
             lastMovement = performance.now();
             // A new gesture can arrive after the idle timeout but before paint.
-            fullProbePending = false;
+            if (!resizeProbePending) fullProbePending = false;
             // Viewport resize schedules the immediate return-to-1x check.
             // A zoomed pan alone cannot reattach a fixed header.
             if (lastMovement - lastScrollProbeAt >= 40) queueProbe(false);
             if (!scrollSettleTimer) scrollSettleTimer = setTimeout(settleProbe, 80);
           }
+          function scheduleViewportResizeProbe() {
+            lastMovement = performance.now();
+            if (!scrollSettleTimer) scrollSettleTimer = setTimeout(settleProbe, 80);
+            if (syncDevicePixelRatio()) {
+              queueProbe(true);
+              return;
+            }
+            queueProbe(false);
+          }
+          let dprMediaQuery = null;
+          function onDprChange() {
+            syncDevicePixelRatio();
+            resizeProbePending = true;
+            queueProbe(true);
+            watchDevicePixelRatio();
+          }
+          function watchDevicePixelRatio() {
+            if (dprMediaQuery) {
+              try { dprMediaQuery.removeEventListener('change', onDprChange); } catch (_) {}
+              dprMediaQuery = null;
+            }
+            if (typeof window.matchMedia !== 'function') return;
+            try {
+              const mq = window.matchMedia('(resolution: ' + lastDpr + 'dppx)');
+              if (mq && mq.matches) {
+                dprMediaQuery = mq;
+                dprMediaQuery.addEventListener('change', onDprChange, { once: true });
+              }
+            } catch (_) {}
+          }
+          watchDevicePixelRatio();
           let headerHiddenDirty = false;
           function scheduleMutationProbe() {
             if (document.hidden) { headerHiddenDirty = true; return; }
@@ -4181,11 +4230,11 @@ class SXHelperApp : public CefApp,
             scheduleProbe();
           }, { passive: true });
           window.addEventListener('scroll', scheduleScrollProbe, { passive: true });
-          window.addEventListener('resize', scheduleProbe, { passive: true });
+          window.addEventListener('resize', scheduleResizeProbe, { passive: true });
           window.addEventListener('popstate', scheduleProbe, { passive: true });
           window.addEventListener('hashchange', scheduleProbe, { passive: true });
           if (window.visualViewport) {
-            window.visualViewport.addEventListener('resize', scheduleProbe, { passive: true });
+            window.visualViewport.addEventListener('resize', scheduleViewportResizeProbe, { passive: true });
             window.visualViewport.addEventListener('scroll', scheduleScrollProbe, { passive: true });
           }
           window.addEventListener('yt-navigate-finish', scheduleProbe, { passive: true });
@@ -6405,15 +6454,23 @@ class SXHelperApp : public CefApp,
 
         let lastX = -1, lastY = -1, lastH = -1, lastVH = -1, lastS = -1, lastPinch = false;
         let pageScroller = null;
+        function independentBodyScroller(el) {
+          return el === document.body && el !== document.scrollingElement &&
+            getComputedStyle(document.documentElement).overflowY !== 'visible' &&
+            /^(auto|scroll|overlay)$/.test(getComputedStyle(el).overflowY);
+        }
         function maybeAdoptPageScroller(el) {
           try {
             if (!el || el.nodeType !== 1) return;
             const se = document.scrollingElement || document.documentElement;
-            if (el === se) return;
+            if (el === se || (el === document.body && !independentBodyScroller(el))) return;
             const r = el.getBoundingClientRect();
             const vw = window.innerWidth || 1;
             const vh = window.innerHeight || 1;
-            if (r.top <= 2 && r.width >= vw * 0.6 && r.height >= vh * 0.6 && el.scrollHeight > el.clientHeight + 4) {
+            // A full-height wrapper can overflow visibly into its parent
+            // without owning any scroll offset.
+            if (r.top <= 2 && r.width >= vw * 0.6 && r.height >= vh * 0.6 && el.scrollHeight > el.clientHeight + 4 &&
+                /^(auto|scroll|overlay)$/.test(getComputedStyle(el).overflowY)) {
               pageScroller = el;
             }
           } catch (_) {}
@@ -6874,7 +6931,9 @@ class SXHelperApp : public CefApp,
             cachedDocScrollW = Math.max(layoutW, (se ? se.scrollWidth : 0) || (document.body ? document.body.scrollWidth : 0) || layoutW);
             docDimensionsDirty = false;
           }
-          const h = Math.max(vh, cachedDocScrollH);
+          const h = pageScroller && pageScroller === document.body
+            ? Math.max(vh, cachedDocScrollH, vh + pageScroller.scrollHeight - pageScroller.clientHeight)
+            : Math.max(vh, cachedDocScrollH);
           const docScrollWidth = Math.max(layoutW, cachedDocScrollW);
           const s = Math.round(vvScale * 1000) / 1000;
           const docMaxLeft = Math.max(0, docScrollWidth - layoutW);
@@ -7605,7 +7664,7 @@ class SXHelperApp : public CefApp,
           // Nearest vertical scroll box with room in `dir` on el's ancestor chain (stops at the root scroller).
           function scrollerWithRoom(el, dir) {
             for (let n = el, hops = 0; n && n.nodeType === 1 && hops < 48; n = parentOrShadowHost(n), hops++) {
-              if (n === document.body || n === document.documentElement) break;
+              if (n === document.documentElement || (n === document.body && !independentBodyScroller(n))) break;
               if (boxHasRoom(n, dir) && isScrollBoxY(n)) return n;
             }
             return null;
@@ -7677,7 +7736,7 @@ class SXHelperApp : public CefApp,
               const hit = hitOverride || deepElementFromPoint(vw / 2, vh / 2);
               if (!hit) return;
               for (let el = hit, hops = 0; el && el.nodeType === 1 && hops < 48; el = parentOrShadowHost(el), hops++) {
-                if (el === document.body || el === document.documentElement) break;
+                if (el === document.documentElement) break;
                 maybeAdoptPageScroller(el);
                 if (pageScroller === el) break;
               }
@@ -7686,11 +7745,14 @@ class SXHelperApp : public CefApp,
               docDimensionsDirty = true;
             } catch (_) {}
           }
-          function canRepeatSpaceInDirection(dir) {
-            let el = deepActiveElement();
+          function canRepeatSpaceInDirection(dir, hit) {
+            // Check the same chain that receives the glide. Focus can stay
+            // on the body while an independent scroll box moves underneath.
+            let el = hit || deepActiveElement();
             const root = document.scrollingElement || document.documentElement;
             let hops = 0;
-            while (el && el !== root && el !== document.body && el !== document.documentElement && hops++ < 48) {
+            while (el && el !== root && el !== document.documentElement && hops++ < 48) {
+              if (el === document.body && !independentBodyScroller(el)) break;
               if (el.nodeType === 1) {
                 const sh = el.scrollHeight || 0;
                 const ch = el.clientHeight || 0;
@@ -7747,7 +7809,7 @@ class SXHelperApp : public CefApp,
             }
             probeSpaceScrollTarget(target && target.el);
             emitMetrics(false, true);
-            if (e.repeat && !canRepeatSpaceInDirection(dir)) return;
+            if (e.repeat && !canRepeatSpaceInDirection(dir, target && target.el)) return;
             if (target) spaceScroll(dir, !!e.repeat, target.fx, target.fy, isLine);
             else spaceScroll(dir, !!e.repeat, -1, -1, isLine);
           }, false);

@@ -2,6 +2,7 @@
 #include "context_menu.hpp"
 #include "download_popover.hpp"
 #include "elastic_scroll.hpp"
+#include "glass_button_style.hpp"
 #include "reader_menu_button.hpp"
 #include "toolbar_customization.hpp"
 #include <array>
@@ -405,6 +406,7 @@ class BrowserToolbar {
     float switchTime_ = 0;
     std::vector<lg::Rect> previousSlots_;
     void beginSwitch(int i);
+    GlassDragLift reorderLift_;
     lg::TabDrag drag_;
     std::vector<lg::Rect> dragSlots_;
     std::vector<float> dragStartWidths_;

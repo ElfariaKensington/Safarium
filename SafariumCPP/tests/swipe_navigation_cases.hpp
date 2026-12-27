@@ -1,6 +1,7 @@
 #pragma once
 
 #include "swipe_navigation.hpp"
+#include "scroll_units.hpp"
 #include <cmath>
 #include <stdexcept>
 #include <vector>
@@ -192,6 +193,38 @@ inline void runSwipeNavigationTests() {
     scroll(0, 0, 1.2, Phase::Cancelled);
     swipe.tick(.3f);
     check(commits.empty() && !swipe.visuals(), "Cancelled native swipe always returns to the current page");
+    reset();
+
+    auto shifted = [&](float dx, float dy, double time, bool inferred = false) {
+        auto event = InputEvent::signal(InputEvent::Scroll);
+        event.dx = dx; event.dy = dy; event.shift = true;
+        if (inferred) {
+            event.phase = Phase::Changed;
+            event.precise = event.inferredWheelPhase = true;
+        }
+        safarium::orientShiftWheel(event);
+        check(event.dx == (dx ? dx : dy) && !event.dy, "Shift wheel axis converted twice");
+        return swipe.input(event, time);
+    };
+    check(shifted(0, 1, 1) && starts.size() == 1 && commits.empty(), "Shift wheel starts animated Back");
+    swipe.tick(.1f);
+    check(swipe.visuals() && swipe.visuals()->progress > 0 && swipe.visuals()->progress < 1,
+          "Shift wheel must show intermediate frames");
+    check(shifted(0, 40, 1.12, true), "Rapid Win32 detent escaped navigation");
+    swipe.tick(.2f);
+    swipe.revealCommittedSnapshot();
+    check(shifted(12, 0, 1.28) && starts.size() == 1 && commits == std::vector<Direction>{Direction::back},
+          "Held Shift wheel navigated twice");
+    check(shifted(-12, 0, 1.55), "AppKit horizontal Shift wheel starts Forward");
+    swipe.tick(.3f);
+    check(commits == std::vector<Direction>{Direction::back, Direction::forward}, "Shift wheel forward commit");
+    reset();
+    swipe.canScrollHorizontally = [](Direction) { return true; };
+    check(!shifted(0, -42, 2), "Horizontal content lost the Shift wheel");
+    swipe.canScrollHorizontally = {};
+    check(!shifted(0, -42, 2.08) && starts.empty(), "Carousel edge triggered history during a burst");
+    swipe.canGoForward = [] { return false; };
+    check(!shifted(0, -42, 2.4) && starts.empty(), "Unavailable direction started a preview");
     reset();
 
     auto native = InputEvent::signal(InputEvent::Swipe);

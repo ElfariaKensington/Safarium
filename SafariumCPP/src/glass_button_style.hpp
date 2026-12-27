@@ -229,6 +229,17 @@ inline void drawGlassButtonFace(const lg::ElementContext& ctx, lg::DrawList& out
     }
 }
 
+// A moving tab crosses other labels. Widen the refracting edge of the
+// button glass and keep that sample sharp. The tab's own artwork draws above it.
+inline void drawReorderingTabGlass(const lg::ElementContext& ctx, lg::DrawList& out, lg::Rect card) {
+    if (card.w <= 0 || card.h <= 0) return;
+    drawGlassButtonFace(ctx, out, card, {}, true);
+    auto& glass = out.glassOverlay.back();
+    glass.refractionAmount = 26.f * ctx.optRefract;
+    glass.refractionHeight = .5f * card.h * ctx.optBevel;
+    glass.blurMix = lg::clampf(.14f * ctx.optBlur, 0.f, 1.f);
+}
+
 inline void drawGlassCapsuleButton(const lg::ElementContext& ctx, lg::DrawList& out, lg::Rect r,
                                    const std::string& title, GlassButtonState state, bool emphasized = false,
                                    bool overlay = true, lg::Vec4 clip = {}) {

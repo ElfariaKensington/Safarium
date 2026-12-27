@@ -210,6 +210,8 @@ struct WebTabCallbacks {
     bool preferNativeChild = false;
     int initialTopInset = 0;
     bool initialRefractiveGlass = false;
+    bool initialNavigationBrowserInitiated = false;
+    std::string initialLinkReferrer;
 };
 
 class WebTab {
@@ -219,7 +221,7 @@ public:
     // Rebind notifications on the UI thread when a live tab changes windows.
     virtual int browserIdentifier() const { return 0; }
     virtual void setCallbacks(WebTabCallbacks callbacks) = 0;
-    virtual void navigate(const std::string& url) = 0;
+    virtual void navigate(const std::string& url, bool browserInitiated = true) = 0;
     virtual void goBack() = 0;
     virtual void goForward() = 0;
     virtual bool reload(bool ignoreCache = false) = 0;
@@ -351,6 +353,7 @@ public:
     virtual void stopFinding() = 0;
     virtual void executeJavaScript(const std::string& code) = 0;
     virtual void executeJavaScriptInAllFrames(const std::string& code) = 0;
+    // Explicit browser commands only. Renderer requests use the permission callbacks.
     virtual void startDownload(const std::string& url) = 0;
     virtual void setFocus(bool focused) = 0;
     virtual void close() = 0;

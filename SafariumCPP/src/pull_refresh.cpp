@@ -141,6 +141,7 @@ PullRefreshController::ScrollResult PullRefreshController::input(const InputEven
 
     const bool wheel = event.phase == Scroll::Unspecified;
     if (wheelDeadline_ && !wheel && owning_) resetImmediately();
+    advanceWheelPull(now);
     if (wheelDeadline_ && (!wheel || now >= wheelDeadline_))
         finishWheel(now, atTop && metrics.reloadable);
 
@@ -172,28 +173,36 @@ PullRefreshController::ScrollResult PullRefreshController::input(const InputEven
         }
     }
     if (wheel) {
-        // No native begin/end phases. Latch where the burst started, including
-        // bursts delegated to the page, so an overshoot cannot arm a refresh.
+        // Only physical detents reach this branch during a mouse glide.
+        // Its animation frames and momentum never count toward a reload.
         if (phase_ == Phase::refreshing || phase_ == Phase::dismissing)
             return atTop && event.dy > 0 ? ScrollResult{Kind::consume} : ScrollResult{};
         if (fingersDown_ && !wheelDeadline_) return {};
         const bool first = !wheelDeadline_;
         wheelDeadline_ = now + wheelIdleSeconds;
         const bool vertical = std::abs(event.dy) >= std::abs(event.dx);
+        const bool approaching = !event.precise && vertical && event.dy > 0 &&
+                                 metrics.reloadable && !innerUp;
+        if (first) wheelApproachingTop_ = approaching && liveY > 1;
+        if (!approaching) wheelApproachingTop_ = false;
         if (!atTop || !metrics.reloadable || !vertical) {
             if (owning_) endTouchGesture(now);
             return {};
         }
-        // Match pageScroll's wheel units for residuals. Limit accelerated
-        // detents so one large notch can reveal the spinner without reloading.
+        // A normalized detent is one step. Bound outward force per packet
+        // so acceleration cannot reload on a single notch. Reverse travel
+        // still uses the page's units for the residual.
         const float scale = event.precise ? 1.f : 40.f;
-        const float dy = event.precise ? event.dy : std::min(event.dy * scale, 2 * holdOffsetY);
-        if (first) {
+        const float dy = !event.precise && event.dy > 0
+            ? std::min(event.dy, 1.f) * (2 * holdOffsetY) : event.dy * scale;
+        if (first || wheelApproachingTop_) {
+            wheelApproachingTop_ = false;
             if (dy <= .01f) return {};
             smoothedWheelPull_ = false;
             fingersDown_ = true;
             chromiumSawStart_ = triggeredThisGesture_ = dismissedThisGesture_ = false;
             if (display_.kind == DisplayState::Kind::hidden) offset_ = 0;
+            if (!event.precise && !metrics.reducedMotion) wheelPull_ = WheelPull{offset_, 0, now};
             beginOwnedPull(dy, true, now);
             return {Kind::consume};
         }
@@ -204,8 +213,12 @@ PullRefreshController::ScrollResult PullRefreshController::input(const InputEven
     }
     if (!event.precise) return {};
     const auto evPhase = event.phase;
-    if (momentum(evPhase))
-        return handleMomentum(event.dy, evPhase, atTop, liveY, innerUp, metrics.reloadable, now);
+    if (momentum(evPhase)) {
+        // Keep feeding momentum to any pull we already own. A fling arriving
+        // from the document already stretches inside the native compositor.
+        const bool bounceAtTop = atTop && !metrics.nativeElasticity;
+        return handleMomentum(event.dy, evPhase, bounceAtTop, liveY, innerUp, metrics.reloadable, now);
+    }
 
     if (!metrics.reloadable) {
         if (owning_ || offset_ > .05f) resetImmediately();
@@ -312,10 +325,9 @@ PullRefreshController::ScrollResult PullRefreshController::input(const InputEven
                 return {};
             }
             if (!innerScroller_ && dy > .01f && std::abs(dy) >= std::abs(dx) && liveY <= 1) {
-                // An inferred wheel stream arrived at the top from inside
-                // the page. Let elastic scrolling absorb the inertial tail.
-                // A new pull starting at the top can still trigger a reload.
-                if (event.inferredWheelPhase) return {};
+                // scrollY can report zero after Chromium has already stretched.
+                // Only a fresh gesture at the top may take over a native view.
+                if (metrics.nativeElasticity || event.inferredWheelPhase) return {};
                 chromiumSawStart_ = false;
                 beginOwnedPull(std::max(dy, .5f), false, now);
                 return {Kind::cancelChromiumGestureAtTop};
@@ -378,11 +390,24 @@ PullRefreshController::ScrollResult PullRefreshController::consumeActiveDelta(fl
     const double dt = now - lastTouchTime_;
     if (dt >= minEventInterval && dt <= maxEventInterval) touchInterval_ = touchInterval_ * .6 + dt * .4;
     lastTouchTime_ = now;
-    auto delta = inferredPull_ ? inferredPullDelta(offset_, dy, viewportHeight_)
-                              : applyPullDelta(offset_, dy, viewportHeight_);
+    // Count real detents independently of frame rate. On reversal discard
+    // unseen outward travel so the page responds to the very next tick.
+    float current = wheelPull_ ? wheelPull_->target : offset_;
+    if (wheelPull_ && dy < 0) current = std::min(current, offset_);
+    auto delta = inferredPull_ ? inferredPullDelta(current, dy, viewportHeight_)
+                              : applyPullDelta(current, dy, viewportHeight_);
     if (phase_ == Phase::refreshing) {
         // Continued outward pull stretches the gap without a second reload.
         setVisual(std::max(holdOffsetY, delta.offset), spinningState(now - triggeredAt_));
+        return {Kind::consume};
+    }
+    if (wheelPull_) {
+        if (delta.residualDownScrollDY < -.001f) {
+            endTouchGesture(now);
+            return {Kind::forwardResidual, delta.residualDownScrollDY, true};
+        }
+        wheelPull_->target = delta.offset;
+        if ((delta.offset - offset_) * wheelPull_->velocity <= 0) wheelPull_->velocity = 0;
         return {Kind::consume};
     }
     offset_ = delta.offset;
@@ -421,6 +446,7 @@ void PullRefreshController::triggerRefresh(double now) {
 }
 
 void PullRefreshController::endTouchGesture(double now) {
+    wheelPull_.reset();
     inferredPull_ = false;
     fingersDown_ = owning_ = awaitingDirection_ = delegated_ = dismissedThisGesture_ = false;
     if (phase_ == Phase::pulling) {
@@ -555,15 +581,34 @@ void PullRefreshController::beginDismiss() {
     syncInteractionState();
 }
 
+void PullRefreshController::advanceWheelPull(double now) {
+    if (!wheelPull_ || now <= wheelPull_->time) return;
+    // Exact critically damped response. Retain velocity between detents,
+    // and drive the native page gap and spinner from the same sample.
+    auto& pull = *wheelPull_;
+    constexpr double omega = 48;
+    const double dt = now - pull.time;
+    const double decay = std::exp(-omega * dt);
+    const double distance = offset_ - pull.target;
+    const double slope = pull.velocity + omega * distance;
+    const float next = float(pull.target + (distance + slope * dt) * decay);
+    pull.velocity = float((pull.velocity - omega * slope * dt) * decay);
+    pull.time = now;
+    setVisual(next, pullingState(next));
+}
+
 void PullRefreshController::finishWheel(double now, bool allowRefresh) {
     wheelDeadline_ = 0;
+    wheelApproachingTop_ = false;
     if (!fingersDown_) return;
-    if (allowRefresh && owning_ && offset_ >= triggerOffsetY && !triggeredThisGesture_)
+    const float travel = wheelPull_ ? wheelPull_->target : offset_;
+    if (allowRefresh && owning_ && travel >= triggerOffsetY && !triggeredThisGesture_)
         triggerRefresh(now);
     endTouchGesture(now);
 }
 
 void PullRefreshController::step(double now) {
+    advanceWheelPull(now);
     if (wheelDeadline_ && now >= wheelDeadline_) finishWheel(now, lastReportedScrollY_ <= 1);
     switch (phase_) {
     case Phase::pulling: {
@@ -639,9 +684,11 @@ void PullRefreshController::resetImmediately() {
     observedLoad_ = recoilToHold_ = dismissStarted_ = false;
     scrollingDuringRefresh_ = false;
     inferredPull_ = smoothedWheelPull_ = false;
+    wheelPull_.reset();
     recoilStart_ = recoilVelocity_ = 0;
     recoilTime_ = triggeredAt_ = lastTouchTime_ = lastMomentumTime_ = 0;
     wheelDeadline_ = 0;
+    wheelApproachingTop_ = false;
     touchInterval_ = momentumInterval_ = defaultEventInterval;
     setVisual(0, {});
 }

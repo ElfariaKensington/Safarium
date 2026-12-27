@@ -64,6 +64,7 @@ public:
     void open();
     void dismiss();
     bool isOpen() const { return sheet_.isOpen(); }
+    bool animating() const { return sheet_.animating(); }
     void tick(float dt);
     bool input(const lg::InputEvent&);
     void draw(const lg::ElementContext&, lg::DrawList&, lg::Renderer&, const lg::ThemeColors&);

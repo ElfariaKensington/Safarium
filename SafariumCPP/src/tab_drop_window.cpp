@@ -6,6 +6,7 @@
 #elif defined(__linux__)
 #include <X11/Xlib.h>
 #include <X11/Xatom.h>
+#include <X11/XKBlib.h>
 #ifdef SAFARIUM_XRANDR
 #include <X11/extensions/Xrandr.h>
 #include <cmath>
@@ -14,6 +15,19 @@
 #endif
 
 namespace safarium {
+
+#if defined(_WIN32) || defined(__linux__)
+std::optional<bool> desktopAltHeld() {
+#ifdef _WIN32
+    return (GetKeyState(VK_MENU) & 0x8000) != 0;
+#else
+    static thread_local std::unique_ptr<Display, decltype(&XCloseDisplay)> display(XOpenDisplay(nullptr), XCloseDisplay);
+    XkbStateRec state{};
+    if (!display || XkbGetState(display.get(), XkbUseCoreKbd, &state) != Success) return std::nullopt;
+    return (state.mods & Mod1Mask) != 0;
+#endif
+}
+#endif
 
 #ifdef _WIN32
 int tabWindowRefreshRate(TabWindowHandle handle) {

@@ -44,6 +44,12 @@ public:
 
     const std::vector<HistoryEntry>& entries() const { return entries_; }
     std::vector<HistoryEntry> search(const std::string& query, size_t maxResults = 200) const;
+    struct FrequentSite {
+        std::string host, url;
+        int64_t visits = 0;
+        double lastVisit = 0;
+    };
+    std::vector<FrequentSite> frequentSites(size_t limit = 6) const;
     static std::string formatRelativeTime(double unixSeconds);
 
 private:

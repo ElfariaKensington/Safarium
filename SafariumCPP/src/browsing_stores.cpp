@@ -355,6 +355,32 @@ int HistoryStore::clearSince(double cutoff) {
     return removed;
 }
 
+std::vector<HistoryStore::FrequentSite> HistoryStore::frequentSites(size_t limit) const {
+    std::unordered_map<std::string, FrequentSite> sites;
+    for (const auto& entry : entries_) {
+        if (!isWebUrl(entry.url) || entry.visitCount <= 0) continue;
+        auto host = BrowserSettingsStore::normalizeHost(entry.url);
+        if (host.empty()) continue;
+        auto& site = sites[host];
+        site.visits += entry.visitCount;
+        if (site.url.empty() || site.lastVisit < entry.lastVisitedUnix) {
+            site.host = host;
+            site.url = entry.url;
+            site.lastVisit = entry.lastVisitedUnix;
+        }
+    }
+    std::vector<FrequentSite> result;
+    for (auto& [_, site] : sites) if (site.visits > 1) result.push_back(std::move(site));
+    limit = std::min(limit, result.size());
+    std::partial_sort(result.begin(), result.begin() + limit, result.end(), [](const auto& a, const auto& b) {
+        if (a.visits != b.visits) return a.visits > b.visits;
+        if (a.lastVisit != b.lastVisit) return a.lastVisit > b.lastVisit;
+        return a.host < b.host;
+    });
+    result.resize(limit);
+    return result;
+}
+
 std::vector<HistoryEntry> HistoryStore::search(const std::string& query, size_t maxResults) const {
     std::vector<HistoryEntry> out;
     if (!maxResults) return out;

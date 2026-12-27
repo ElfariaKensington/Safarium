@@ -35,6 +35,8 @@ public:
     std::function<uint64_t(int)> tabIdentity;
 
 private:
+    GlassDragLift reorderLift_;
+    bool reduced_ = false;
     enum class Capture { none, row, middle, preview, previewClose };
     lg::Rect bounds_, viewport_, previewFrame_, previewOrigin_;
     lg::Vec2 pointer_{-1000, -1000}, pressOrigin_;

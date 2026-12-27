@@ -1,7 +1,71 @@
 #import <AppKit/AppKit.h>
 #include "tab_drop_window.hpp"
+#include <cmath>
 
 namespace safarium {
+
+// Keep browser frames in AppKit points, including negative display origins.
+// A missing display must never put the title bar beyond reach.
+static void restoreBrowserFrame(NSWindow* window, const std::string& saved) {
+    if (saved.empty() || saved.size() > 256) return;
+    NSString* text = [NSString stringWithUTF8String:saved.c_str()];
+    if (!text) return;
+    NSRect frame = NSRectFromString(text);
+    if (!std::isfinite(frame.origin.x) || !std::isfinite(frame.origin.y) ||
+        !std::isfinite(frame.size.width) || !std::isfinite(frame.size.height) ||
+        frame.size.width <= 0 || frame.size.height <= 0) return;
+    NSScreen* target = NSScreen.mainScreen;
+    CGFloat best = 0;
+    for (NSScreen* screen in NSScreen.screens) {
+        const NSRect overlap = NSIntersectionRect(frame, screen.visibleFrame);
+        const CGFloat area = overlap.size.width * overlap.size.height;
+        if (area > best) { target = screen; best = area; }
+    }
+    if (!target) return;
+    const NSRect work = target.visibleFrame;
+    frame.size.width = std::min(work.size.width, std::max(frame.size.width, window.minSize.width));
+    frame.size.height = std::min(work.size.height, std::max(frame.size.height, window.minSize.height));
+    frame.origin.x = std::clamp(frame.origin.x, NSMinX(work), NSMaxX(work) - frame.size.width);
+    frame.origin.y = std::clamp(frame.origin.y, NSMinY(work), NSMaxY(work) - frame.size.height);
+    [window setFrame:frame display:NO animate:NO];
+}
+
+struct MacWindowPlacement {
+    std::vector<id> observations;
+    bool fullscreen = false;
+    ~MacWindowPlacement() {
+        for (id observation : observations) [NSNotificationCenter.defaultCenter removeObserver:observation];
+    }
+};
+
+std::shared_ptr<MacWindowPlacement> trackMacWindowPlacement(TabWindowHandle handle,
+    const std::string& frame, std::function<void(std::string)> changed) {
+    NSWindow* window = [NSApp windowWithWindowNumber:NSInteger(handle)];
+    if (!window || !window.isVisible) return {};
+    auto placement = std::make_shared<MacWindowPlacement>();
+    placement->fullscreen = (window.styleMask & NSWindowStyleMaskFullScreen) != 0;
+    if (!placement->fullscreen) restoreBrowserFrame(window, frame);
+
+    std::weak_ptr<MacWindowPlacement> weak = placement;
+    auto observe = ^(NSNotification* note) {
+        auto current = weak.lock();
+        if (!current) return;
+        NSWindow* win = note.object;
+        if ([note.name isEqualToString:NSWindowWillEnterFullScreenNotification]) current->fullscreen = true;
+        if ([note.name isEqualToString:NSWindowDidExitFullScreenNotification]) current->fullscreen = false;
+        if (current->fullscreen || (win.styleMask & NSWindowStyleMaskFullScreen) ||
+            !win.isVisible || win.isMiniaturized || win.inLiveResize) return;
+        changed(NSStringFromRect(win.frame).UTF8String);
+    };
+    for (NSString* name in @[NSWindowDidMoveNotification, NSWindowDidResizeNotification,
+                             NSWindowDidEndLiveResizeNotification, NSWindowWillEnterFullScreenNotification,
+                             NSWindowDidExitFullScreenNotification]) {
+        placement->observations.push_back([NSNotificationCenter.defaultCenter
+            addObserverForName:name object:window queue:nil usingBlock:observe]);
+    }
+    if (!placement->fullscreen && !window.isMiniaturized) changed(NSStringFromRect(window.frame).UTF8String);
+    return placement;
+}
 
 int tabWindowRefreshRate(TabWindowHandle handle) {
     @autoreleasepool {

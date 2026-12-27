@@ -8,6 +8,19 @@ public func isSmoothedWheel() -> Bool {
     return event.cgEvent?.getIntegerValueField(.eventSourceUserData) == 0x534D_4F4F_5448
 }
 
+@_cdecl("SafariumWheelPoints")
+public func wheelPoints(_ x: UnsafeMutablePointer<Float>, _ y: UnsafeMutablePointer<Float>) {
+    guard let event = NSApp?.currentEvent, event.type == .scrollWheel,
+          !event.hasPreciseScrollingDeltas, let cg = event.cgEvent else { return }
+    // Keep faster system acceleration without replacing a full line with
+    // a smaller pixel delta. AppKit owns axis remapping and direction.
+    let vertical = abs(Float(cg.getIntegerValueField(.scrollWheelEventPointDeltaAxis1)))
+    let horizontal = abs(Float(cg.getIntegerValueField(.scrollWheelEventPointDeltaAxis2)))
+    let dx = horizontal == 0 && event.modifierFlags.contains(.shift) ? vertical : horizontal
+    if x.pointee != 0 && dx > abs(x.pointee) { x.pointee = x.pointee.sign == .minus ? -dx : dx }
+    if y.pointee != 0 && vertical > abs(y.pointee) { y.pointee = y.pointee.sign == .minus ? -vertical : vertical }
+}
+
 private final class ScrollerEntry {
     let view = WebViewportScrollerView(frame: .zero)
     var tabID: UInt64 = 0

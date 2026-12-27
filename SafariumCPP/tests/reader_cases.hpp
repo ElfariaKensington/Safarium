@@ -76,7 +76,7 @@ inline int exerciseReader(SafariumApp& app, lg::Renderer& renderer, const std::s
     auto pageButton = [&] {
         draw();
         const auto tab = bar.captureVisualTabRects().at(bar.selected);
-        const bool trailing = bar.tabLayout == "compact" || bar.tabs[bar.selected].readerActive;
+        const bool trailing = bar.tabLayout == "compact";
         return lg::Vec2{trailing ? tab.right() - 20.f : tab.x + 20.f, tab.center().y};
     };
     auto holdPage = [&] {
@@ -167,12 +167,17 @@ inline int exerciseReader(SafariumApp& app, lg::Renderer& renderer, const std::s
                         "document.documentElement.style.overflowY==='auto' && "
                         "document.documentElement.style.getPropertyPriority('overflow-y')==='important'", false).asBool();
     };
+    const auto originalLayout = bar.tabLayout;
+    app.settingsStore().data().tabLayout = "separate";
+    if (!wait([&]{ return bar.tabLayout == "separate"; }, 1s)) return fail("Missing separate address field");
     const auto closeAt = holdPage();
     if (app.isReaderModeActive() || bar.menuOpen() || !wait(removed, 3s))
         return fail("Holding the active Reader icon did not close the sheet before release");
     pointer(lg::InputEvent::MouseUp, closeAt);
     if (bar.menuOpen() || app.isReaderModeActive() || bar.capturesPointer())
         return fail("Releasing the Reader icon opened a menu or retained the press");
+    app.settingsStore().data().tabLayout = "vertical";
+    if (!wait([&]{ return bar.tabLayout == "vertical"; }, 1s)) return fail("Missing vertical address field");
     const auto held = holdPage();
     if (bar.menuOpen() || !opened() || !app.isReaderModeActive())
         return fail("Holding Page did not open Reader before release");
@@ -180,6 +185,7 @@ inline int exerciseReader(SafariumApp& app, lg::Renderer& renderer, const std::s
     if (bar.menuOpen() || !app.isReaderModeActive() || !click() || !label("Summarizing… Cancel"))
         return fail("Release interrupted Reader or opened the Page menu");
     delay(200ms);
+    app.settingsStore().data().tabLayout = originalLayout;
     const auto host = BrowserSettingsStore::normalizeHost(root);
     auto settings = app.settingsStore().siteSettingsForHost(host);
     settings.readerAuto = true;

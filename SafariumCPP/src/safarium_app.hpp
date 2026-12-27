@@ -1,11 +1,13 @@
 #pragma once
 #include "glass_button_style.hpp"
+#include "favorite_jiggle.hpp"
 #include <span>
 
 #include "browser_settings.hpp"
 #include "app_link.hpp"
 #include "site_permission.hpp"
 #include "browser_toolbar.hpp"
+#include "site_favicon.hpp"
 #include "toolbar_rows.hpp"
 #include "toolbar_glass_backing.hpp"
 #include "default_toolbar_reflection.hpp"
@@ -34,6 +36,7 @@
 #include "sheet_actions.hpp"
 #include "ai_gate.hpp"
 #include "elastic_scroll.hpp"
+#include "wheel_glide.hpp"
 #include "pull_refresh.hpp"
 #include "swipe_navigation.hpp"
 #include "toolbar_customization.hpp"
@@ -80,12 +83,12 @@ struct RecentVisit {
     struct Page {
         std::string title;
         std::string url;
+        uint64_t slotId = 0;
     };
     std::string url;
     std::string domain;
     std::string title;
     std::string timeAgo;
-    int tabCount = 1;
     uint32_t brandColor = 0x007AFF;
     std::vector<Page> pages;
 };
@@ -148,6 +151,7 @@ struct WebTabSlot {
     PageFailureState failure;
     PagePrivacy navigationPrivacy;
     std::string url, pageTitle;
+    SiteFavicon pageIcon;
     double lastActive = notificationTime();
     bool isLoading = false;
     float estimatedProgress = 1.f;
@@ -261,6 +265,9 @@ struct RecentlyClosedEntry {
 
 // Windows within one running browser share the same in-memory saved pages and preferences.
 class SafariumApp;
+#ifdef __APPLE__
+struct MacWindowPlacement;
+#endif
 class MenuDismissal;
 class WelcomeScreen;
 struct BrowserProfile {
@@ -288,7 +295,7 @@ struct BrowserProfile {
     bool wallpapersLoaded = false;
     std::vector<WallpaperEntry> wallpapers;
     std::unordered_map<std::string, lg::Image> sharedImages;
-    std::unordered_set<std::string> sharedLightBackedIcons;
+    std::unordered_map<std::string, SiteFavicon> favicons;
     std::unordered_set<std::string> sharedMissingImages;
     std::unordered_map<std::string, TouchArtwork> sharedTouchArtwork;
     std::unordered_set<std::string> sharedMissingTouchArtwork;
@@ -382,7 +389,7 @@ public:
     void setClearHistorySheetOpen(bool open, bool snap = false);
     void openHistoryPage();
     void selectTab(int index);
-    void navigateActiveTab(const std::string& urlOrQuery, const std::string& titleHint = "");
+    void navigateActiveTab(const std::string& urlOrQuery, const std::string& titleHint = "", bool fromLink = false);
     BrowserToolbar& toolbar() { return bar_; }
 
     BrowserSettingsStore& settingsStore() { return settingsStore_; }
@@ -489,10 +496,10 @@ public:
     void togglePinTab(int idx);
     void toggleMuteTab(int idx);
     bool isTabMuted(int idx) const;
-    void openBackgroundTab(const std::string& url) {
+    void openBackgroundTab(const std::string& url, bool fromLink = true) {
         syncWebTabsSize();
         if (bar_.selected >= 0 && bar_.selected < int(webTabs_.size()))
-            openLinkInTab(webTabs_[bar_.selected].slotId, url, false);
+            openLinkInTab(webTabs_[bar_.selected].slotId, url, false, fromLink);
     }
     void setTabAudioPlaying(int idx, bool playing);
     bool isTabAudioPlaying(int idx) const;
@@ -547,6 +554,12 @@ private:
     bool tabWindowHandleOwnedByOther(uintptr_t handle) const;
     uint64_t windowIdentity_ = 0;
     uintptr_t tabWindowHandle_ = 0;
+#ifdef __APPLE__
+    std::shared_ptr<MacWindowPlacement> windowPlacement_;
+    std::string normalWindowFrame_;
+    void trackWindowPlacement();
+    void savePrimaryFrame() const;
+#endif
     bool closeAfterTabDrop_ = false;
     bool singleTabPopupReady_ = false;
     bool singleTabGhosted_ = false;
@@ -628,9 +641,18 @@ private:
     TabGroupRecord windowDefault_;
     const TabGroupRecord& tabGroupAt(int index) const;
     TabGroupRecord captureWindowTabs(bool saveThumbnails);
-    void saveCurrentTabGroup();
+    void saveCurrentTabGroup(bool saveThumbnails = true);
+    void checkpointSession();
+    struct SessionCheckpoint {
+        std::string profile, group;
+        int selected = -1;
+        bool primary = false;
+        struct Tab { uint64_t slot; std::string address; bool pinned; };
+        std::vector<Tab> tabs;
+    } checkpoint_;
     struct RestoredWindowSession {
         std::string profileId;
+        std::string frame;
         TabGroupRecord current;
         TabGroupRecord ungrouped;
     };
@@ -775,7 +797,7 @@ private:
     uint64_t nextTabSlotId_ = 1;
     uint64_t unvisitedChildTabChainEndId_ = 0;
     std::unordered_map<std::string, lg::Image> images_;
-    std::set<std::string> lightBackedIcons_;
+    std::unordered_map<std::string, SiteFavicon> privateFavicons_;
     std::unordered_map<std::string, TouchArtwork> touchArtwork_;
     std::set<std::string> requestedTouchIcons_;
     std::set<std::string> requestedFavicons_;
@@ -789,7 +811,9 @@ private:
     void loadFavoriteIcons();
     void acceptFavoriteIcon(const std::string& domain, const std::vector<uint8_t>& png,
                             const std::string& theme, bool fromTab);
-    bool cacheFavicon(const std::string& domain, const std::vector<uint8_t>& png);
+    SiteFavicon cacheFavicon(const std::string& domain, const std::vector<uint8_t>& png, bool persist);
+    SiteFavicon domainFavicon(const std::string& domain);
+    SiteFavicon tabFavicon(int index);
     void buildSidebarModel(const lg::ElementContext& ctx, lg::Renderer& renderer);
     BrowserToolbar bar_;
     SeparateStrip separateStrip_;
@@ -834,14 +858,26 @@ private:
     PullRefreshController pullRefresh_;
     ElasticScrollEngine elastic_;
     lg::Vec2 glidePoint_{.5f,.5f};
-    float scrollRemainder_ = 0;
+    uint64_t keyboardScrollSlot_ = 0;
     lg::Vec2 wheelRemainder_{};
+    struct NativeWheelBurst {
+        uint64_t slot = 0;
+        int x = 0, y = 0;
+        double end = 0;
+        uint64_t navigation = 0;
+        bool startPage = false, sent = false, momentum = false;
+        WheelGlide glide;
+        bool active() const { return slot || startPage; }
+    } nativeWheel_;
+    void deliverNativeWheel(lg::Vec2 delta, lg::ScrollPhase phase);
+    void stepNativeWheel(double now);
+    void finishNativeWheel();
 #if defined(__APPLE__) || defined(_WIN32)
     bool trackpadInnerUp_ = false;
     bool trackpadInnerDown_ = false;
 #endif
     void syncPageScroll(const WebTabSlot& slot, bool fresh);
-    void pageScroll(const lg::InputEvent&, int x, int y);
+    void pageScroll(const lg::InputEvent&, int x, int y, float detentsY = 0);
     void startPageScroll(const lg::InputEvent&);
     bool startKeyboardScroll(const lg::InputEvent&);
     void stepScroll();
@@ -903,6 +939,8 @@ private:
     lg::Rect nativeLiveToolbarBounds_{};
     int overviewEnterUnderlayHoldFrames_ = 0;
     int overviewExitCoverFrames_ = 0;
+    PageSnapshot overviewReturn_{};
+    uint64_t overviewReturnSnapshotSlotId_ = 0;
     float overviewElapsed_ = 1.0f;
     float overviewDuration_ = 0.165f;
     float overviewKStart_ = 1.0f;
@@ -1199,6 +1237,7 @@ private:
     int fileDialogPressIndex_ = -1;
     int addressPressKind_ = 0;
     int addressPressIndex_ = -1;
+    std::string addressPressedRecentUrl_;
     int favoriteDialogPress_ = 0;
     int describeBannerPress_ = 0;
     int describePanelPressKind_ = 0;
@@ -1217,10 +1256,6 @@ private:
     lg::Spring1D websiteSettingsAnim_{0.0f, 0.27f, 0.56f};
 
     // Start Page section toggles & wallpaper
-    bool showFavorites_ = true;
-    bool showRecentlyViewed_ = true;
-    bool showRecentlyClosed_ = true;
-    bool showPrivacyReport_ = true;
     bool choosingWallpaper_ = false;
     enum class BookmarkFile { None, Import, Export };
     BookmarkFile bookmarkFile_ = BookmarkFile::None;
@@ -1234,7 +1269,30 @@ private:
     bool importScanning_ = false;
     bool importSelection_[4] = {};
     float importCheckAnim_[4] = {};
-    float editCheckAnim_[5] = {1.f, 1.f, 1.f, 1.f, 1.f};
+    struct StartSection {
+        const char* title;
+        const char* sym;
+        bool BrowserSettingsData::*preference;
+        bool visible;
+        float y = 0;
+    };
+    static constexpr int frequentRow = start_page::Count;
+    static constexpr int backgroundRow = frequentRow + 1;
+    static constexpr int startSectionCount = backgroundRow + 1;
+    static constexpr float startRowPitch = 26.f;
+    struct StartReorder {
+        lg::Vec2 down{};
+        float grab = 0;
+        int source = -1;
+        start_page::Order preview{};
+    } startReorder_;
+    std::array<TimedFloat, start_page::Count> startRowY_{};
+    std::array<TimedFloat, start_page::Count> startRowLift_{};
+    void moveStartSection(lg::Vec2 local, lg::Rect box);
+    void finishStartReorder(bool commit);
+    void stepStartRows(float dt, bool snap = false);
+    std::array<StartSection, startSectionCount> startSections() const;
+    float editCheckAnim_[startSectionCount]{};
     void beginReloadHold(WebTabSlot& slot, const lg::Image* preview = nullptr);
     bool reloadWebTab(WebTabSlot& slot, bool ignoreCache = false);
     void releaseNavigationCoverForInput(WebTabSlot& slot);
@@ -1253,35 +1311,46 @@ private:
     float wallpaperOffset_ = 0;
     struct StartLayout {
         float x = 0, width = 0, top = 0, favoritesY = 0, recentY = 0, closedY = 0, privacyY = 0;
-        int count = 0, closedCount = 0;
+        float readingY = 0, suggestionsY = 0, bottom = 0;
+        int suggestionCount = 0;
+        int count = 0, closedCount = 0, readingCount = 0;
         bool recent = false, closed = false, privacy = false;
         lg::Rect tile(int index) const;
         lg::Rect card(int index) const;
-        lg::Rect closedPill(int index) const;
+        lg::Rect linkPill(float y, int index) const;
+        lg::Rect closedPill(int index) const { return linkPill(closedY, index); }
+        lg::Rect suggestionPill(int index) const { return linkPill(suggestionsY, index); }
         lg::Rect clearClosedBtn() const;
+        lg::Rect readingCard(int index) const;
+        lg::Rect showReadingList() const { return {x + width - 96, readingY, 96, 26}; }
     };
     struct StartPress {
         int source = -1, target = -1;
-        bool recent = false, closedTab = false, middle = false, badge = false, dragging = false, pill = false;
+        bool recent = false, closedTab = false, reading = false, suggestion = false, middle = false, badge = false, dragging = false, pill = false;
         lg::Vec2 down{}, grab{};
         std::string url;
     } startPress_;
     struct TileMotion { TimedFloat x, y, lift; };
     std::vector<TileMotion> tileMotion_;
+    FavoriteJiggle favoriteJiggle_;
+    bool drewFavorites_ = false;
     bool startOption_ = false;
+    void setFavoriteOption(bool held);
     uint64_t overlayBackdropSlotId_ = 0;
     lg::ContextMenu startMenu_;
     lg::ModalSheet favoriteSheet_;
     lg::TextEditState favoriteEdit_;
     lg::Rect favoriteClear_{};
     std::string menuUrl_, menuTitle_;
-    bool startMenuForRecentPill_ = false;
     std::vector<RecentVisit::Page> recentPillMenuPages_;
     int menuIndex_ = -1;
     bool editingAddress_ = false;
     StartLayout startLayout(float offsetY) const;
     float startPageVisualScrollY() const;
-    lg::Rect recentPill(lg::Rect card, int tabCount = 1) const;
+    int recentTabs(const RecentVisit& visit, std::vector<RecentVisit::Page>* pages = nullptr) const;
+    std::string recentPillLabel(const RecentVisit& visit) const;
+    lg::Rect recentPill(lg::Rect card, const std::string& label) const;
+    void openRecentMenu(const RecentVisit& visit, lg::Rect pill);
     bool startInput(const lg::InputEvent&);
     bool favoriteDialogInput(const lg::InputEvent&);
     void drawFavoriteDialog(const lg::ElementContext&, lg::DrawList&, lg::Renderer&, const lg::ThemeColors&);
@@ -1302,6 +1371,8 @@ private:
     void updateAddressSuggestions(const std::string& text);
     void applyAddressSuggestionAutoFill(int index, bool explicitMove);
     std::vector<ReadingItem> addressReadingList() const;
+    void drawReadingCard(const lg::ElementContext&, lg::DrawList&, const ReadingItem&, lg::Rect, int tier,
+                         lg::Vec4 clip, lg::Vec4 fill, lg::Vec4 border, lg::Vec4 title, lg::Vec4 subtitle);
     float addressFavoritesRows() const;
     void updateAddressFavoritesHeight();
     bool handleAddressKey(const lg::InputEvent& ev);
@@ -1377,6 +1448,7 @@ private:
     // Content datasets
     std::vector<FavoriteSite> favorites_;
     std::vector<RecentVisit> recents_;
+    std::vector<HistoryStore::FrequentSite> frequentSites_;
     std::vector<ReadingItem> readingList_;
     std::vector<BookmarkEntry> bookmarks_;
     std::vector<WallpaperEntry> wallpapers_;
@@ -1416,9 +1488,9 @@ private:
     void moveTabsToWindow(const std::set<int>& indices, bool placeAtCursor = false);
     void removeTab(int idx, bool remember);
     void openBackgroundLinks(uint64_t opener, std::span<const std::string> urls,
-                             std::optional<lg::Vec2> drop = {});
-    void insertLinkTab(uint64_t opener, int at, const std::string& url, bool activate);
-    void openLinkInTab(uint64_t opener, const std::string& url, bool activate = true);
+                             std::optional<lg::Vec2> drop = {}, bool fromLink = true);
+    void insertLinkTab(uint64_t opener, int at, const std::string& url, bool activate, bool fromLink = true);
+    void openLinkInTab(uint64_t opener, const std::string& url, bool activate = true, bool fromLink = true);
     void reloadTabs(bool ignoreCache = false);
     int findTabIndexBySlotId(uint64_t slotId) const;
     bool canSwipeBackToClose(const WebTabSlot& slot) const;
@@ -1429,14 +1501,18 @@ private:
     bool buildNativeWebContextMenu(const WebContextMenuParams& params,
                                    const std::vector<WebCustomMenuItem>& chromiumItems,
                                    std::vector<WebCustomMenuItem>& outItems);
-    void ensureWebTabFor(int index, const std::string& url);
+    void ensureWebTabFor(int index, const std::string& url, bool browserInitiated = true);
     const lg::Image& tabThumbnailImage(int index) const;
+    const lg::Image& resolveOverviewReturnImage(int index);
+    void clearOverviewReturnCache();
+    void requestOverviewReturnSnapshotIfNeeded(int index);
+    void resizeForSnapshot(WebTabSlot& slot);
     void hydrateThumbnailFromCache(int index);
     void updateAndPersistThumbnail(int index, bool forceDisk = false);
     void releaseBackgroundTabFrame(int index);
     void requestSlotBackgroundSnapshot(int index, bool force = false);
     void ensureOverviewThumbnailsReady();
-    lg::ToolbarArtwork makeDomainArtwork(const std::string& domain);
+    lg::ToolbarArtwork makeDomainArtwork(const std::string& domain, SiteFavicon pageIcon = {});
     static std::string extractDomain(const std::string& url);
     bool activeTabIsStartPage() const;
     bool activeTabIsHistoryPage() const;
@@ -1496,7 +1572,7 @@ private:
     void drawDomainIcon(const lg::ElementContext& ctx, lg::DrawList& out, lg::Renderer& renderer,
                         const std::string& domain, const std::string& fallbackLabel, uint32_t brandHex,
                         const lg::Rect& r, float radius, int tier = 1, lg::Vec4 clip = {},
-                        float alpha = 1.0f, bool useTouchArtwork = false);
+                        float alpha = 1.0f, bool useTouchArtwork = false, float angle = 0);
     void drawBackdrop(const lg::ElementContext& ctx, lg::DrawList& out, lg::Renderer& renderer);
     void drawStartPage(const lg::ElementContext& ctx, lg::DrawList& out, lg::Renderer& renderer, const lg::ThemeColors& tc, float startReveal);
     void drawHistoryPage(const lg::ElementContext& ctx, lg::DrawList& out, lg::Renderer& renderer, const lg::ThemeColors& tc);

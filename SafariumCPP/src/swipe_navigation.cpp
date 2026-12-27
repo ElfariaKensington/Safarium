@@ -1,4 +1,5 @@
 #include "swipe_navigation.hpp"
+#include "scroll_units.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -57,6 +58,8 @@ void SwipeNavigationController::cancelImmediately() {
     committedDirection_.reset();
     holdRemaining_ = fadeRemaining_ = 0;
     swipeOwnsMomentum_ = false;
+    shiftWheelUntil_ = 0;
+    shiftWheelNavigating_ = false;
     clearTouch();
 }
 
@@ -106,7 +109,28 @@ bool SwipeNavigationController::beginSwipe(Direction direction, float initialDel
     return true;
 }
 
+bool SwipeNavigationController::shiftWheel(float dx, double timestamp) {
+    // Latch the first target for a burst. Reaching the edge of a carousel
+    // or completing a transition must not redirect the remaining ticks.
+    if (!dx) return shiftWheelNavigating_ && timestamp < shiftWheelUntil_;
+    const bool continuing = timestamp < shiftWheelUntil_;
+    shiftWheelUntil_ = timestamp + .18;
+    if (continuing) return shiftWheelNavigating_;
+    if (state_ != State::idle || committedDirection_) {
+        shiftWheelNavigating_ = true;
+        return true;
+    }
+    const auto direction = dx > 0 ? Direction::back : Direction::forward;
+    shiftWheelNavigating_ = false;
+    if (directTouchActive_ || (canScrollHorizontally && canScrollHorizontally(direction)) ||
+        !canNavigate(direction) || !beginSwipe(direction, 0, timestamp)) return false;
+    shiftWheelNavigating_ = true;
+    endSwipe(false, true);
+    return true;
+}
+
 bool SwipeNavigationController::input(const lg::InputEvent& event, double timestamp) {
+    if (isShiftWheel(event)) return shiftWheel(event.dx, timestamp);
     const bool recognizedSwipe = event.type == lg::InputEvent::Swipe;
     if ((!recognizedSwipe && event.type != lg::InputEvent::Scroll) || !event.precise) return false;
     const auto phase = event.phase;

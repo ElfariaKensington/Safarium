@@ -1,4 +1,5 @@
 #pragma once
+#include "glass_dialog.hpp"
 #include "glass_button_style.hpp"
 #include "scroll_units.hpp"
 #include <utility>
@@ -6,6 +7,7 @@
 namespace safarium {
 // Portable counterpart to the AppKit site permission sheet.
 class SitePermissionDialog {
+    GlassDialog surface_;
     std::string question_, detail_, help_;
     bool showingHelp_ = false;
     lg::Rect helpButton_{}, closeButton_{};
@@ -66,7 +68,9 @@ class SitePermissionDialog {
 public:
     bool isRendered() const { return bool(reply_); }
     bool isAnimating() const {
-        if (!reply_ || !suppression_) return false;
+        if (!reply_) return false;
+        if (surface_.animating()) return true;
+        if (!suppression_) return false;
         const float target = suppression_->checked ? 1.f : 0.f;
         return std::abs(suppressionAnim_ - target) > 0.001f;
     }
@@ -128,6 +132,8 @@ public:
         }
         if (e.type == E::FocusLost || e.type == E::Cancel) down_ = -1;
         if (e.type == E::MouseDown) down_ = hit;
+        if (e.type != E::MouseDown || (hit < 0 && (!field_ || !field_->frame.contains(point))))
+            surface_.input(e);
         if (e.type == E::MouseUp && std::exchange(down_, -1) == hit && hit >= 0) {
             if (hit == helpIndex) return toggleHelp();
             if (hit == closeIndex) return finish(false);
@@ -220,70 +226,72 @@ public:
         DrawList::ScopedOverlayGroup overlay(out, DrawList::OverlayLayer::Alert);
         auto theme = themeFor(c);
         out.uiOverlayRects.push_back(makeRectCmd(c,{0,0,c.vpW,c.vpH},0,Vec4::hex(0,.28f)));
-        drawFloatingPanel(c,out,box);
-        Vec4 clip{body_.x,body_.y,inner,body_.h};
-        float x = body_.x+6, y = body_.y-offset_;
-        if (icon_) {
-            ImageStyle style; style.layer = ImageLayer::Overlay; style.clipRect = clip;
-            out.drawImage(icon_,{x,y,64,64},style);
-        } else putTextCmd(c,out,"sf:globe",x+32,y+32,48,FontWeight::Regular,theme.accentBlue,1,2,clip);
-        y += 80;
-        for (const auto& line : title) {
-            putTextCmd(c,out,line,x,y+8,13,FontWeight::Semibold,theme.textPrimary,0,2,clip);
-            y += 16;
-        }
-        y += 8;
-        for (const auto& line : detail) {
-            putTextCmd(c,out,line,x,y+7,12,FontWeight::Regular,theme.textSecondary,0,2,clip);
-            y += 15;
-        }
-        if (field_) {
-            field_->frame = {body_.x,body_.bottom()+4,inner,28};
-            if (pendingFocus_) {
-                field_->focus();
-                if (selectAll_) field_->editor.selectAll(c.time);
-                pendingFocus_ = false;
+        surface_.draw(c, out, box, [&] {
+            drawFloatingPanel(c,out,box);
+            Vec4 clip{body_.x,body_.y,inner,body_.h};
+            float x = body_.x+6, y = body_.y-offset_;
+            if (icon_) {
+                ImageStyle style; style.layer = ImageLayer::Overlay; style.clipRect = clip;
+                out.drawImage(icon_,{x,y,64,64},style);
+            } else putTextCmd(c,out,"sf:globe",x+32,y+32,48,FontWeight::Regular,theme.accentBlue,1,2,clip);
+            y += 80;
+            for (const auto& line : title) {
+                putTextCmd(c,out,line,x,y+8,13,FontWeight::Semibold,theme.textPrimary,0,2,clip);
+                y += 16;
             }
-            field_->draw(c,out,renderer);
-        }
-        if (suppression_) {
-            check_ = {body_.x,body_.bottom()+8,inner,20};
-            ControlState state;
-            state.focused = focus_ == 2;
-            const float checkProgress = stepCheckboxAnim(suppressionAnim_, suppression_->checked, dt, 0.14f, true);
-            lg::CheckboxRadioConfig cbCfg;
-            cbCfg.borderColor = lg::Vec4::rgba(0.f, 0.f, 0.f, 0.f);
-            drawCheckbox(c,out,theme,check_.x,check_.y,suppression_->checked,suppression_->title,
-                         {check_.x,check_.y,check_.w,check_.h},&cbCfg,state,false,true,checkProgress);
-        }
-        out.beginOverlayGroup(DrawList::OverlayLayer::Alert);
-        const Vec4 buttonClip{box.x, box.y, width, h};
-        if (!help_.empty()) {
-            helpButton_ = {box.right() - 44, box.y + 16, 26, 26};
-            closeButton_ = {helpButton_.x - 34, helpButton_.y, 26, 26};
-            drawGlassCapsuleButton(c, out, helpButton_, "?", glassPress_.button(c, helpButton_, down_ == helpIndex), false, true, buttonClip);
-            drawGlassCapsuleButton(c, out, closeButton_, "sf:xmark", glassPress_.button(c, closeButton_, down_ == closeIndex), false, true, buttonClip);
-        }
-        for (auto& b : buttons_) b = {};
-        if (multi3) {
-            for (int i = 0; i < multiCount; ++i) {
-                auto& r = buttons_[i];
-                r = {body_.x, box.bottom() - 44.f - (multiCount - 1 - i) * 34.f, inner, 28.f};
-                auto state = glassPress_.button(c, r, down_ == i, enabled(i));
-                state.focused = focus_ == i && c.windowActive;
-                const bool primary = i == 0 && actions_[i].role == AlertActionRole::Default;
-                drawGlassCapsuleButton(c, out, r, actions_[i].title, state, primary, true, buttonClip);
+            y += 8;
+            for (const auto& line : detail) {
+                putTextCmd(c,out,line,x,y+7,12,FontWeight::Regular,theme.textSecondary,0,2,clip);
+                y += 15;
             }
-        } else {
-            float w = stack || single ? inner : (inner-8)/2;
-            for (int i=single ? 1 : 0;i<2;++i) {
-                auto& r = buttons_[i];
-                r = {body_.x+(stack || single ? 0 : i*(w+8)),box.bottom()-44-(stack && !i ? 34 : 0),w,28};
-                auto state = glassPress_.button(c, r, down_ == i, enabled(i));
-                state.focused = focus_ == i && c.windowActive;
-                drawGlassCapsuleButton(c, out, r, actions_[1-i].title, state, i == 1 && state.enabled, true, buttonClip);
+            if (field_) {
+                field_->frame = {body_.x,body_.bottom()+4,inner,28};
+                if (pendingFocus_) {
+                    field_->focus();
+                    if (selectAll_) field_->editor.selectAll(c.time);
+                    pendingFocus_ = false;
+                }
+                field_->draw(c,out,renderer);
             }
-        }
+            if (suppression_) {
+                check_ = {body_.x,body_.bottom()+8,inner,20};
+                ControlState state;
+                state.focused = focus_ == 2;
+                const float checkProgress = stepCheckboxAnim(suppressionAnim_, suppression_->checked, dt, 0.14f, true);
+                lg::CheckboxRadioConfig cbCfg;
+                cbCfg.borderColor = lg::Vec4::rgba(0.f, 0.f, 0.f, 0.f);
+                drawCheckbox(c,out,theme,check_.x,check_.y,suppression_->checked,suppression_->title,
+                             {check_.x,check_.y,check_.w,check_.h},&cbCfg,state,false,true,checkProgress);
+            }
+            out.beginOverlayGroup(DrawList::OverlayLayer::Alert);
+            const Vec4 buttonClip{box.x, box.y, width, h};
+            if (!help_.empty()) {
+                helpButton_ = {box.right() - 44, box.y + 16, 26, 26};
+                closeButton_ = {helpButton_.x - 34, helpButton_.y, 26, 26};
+                drawGlassCapsuleButton(c, out, helpButton_, "?", glassPress_.button(c, helpButton_, down_ == helpIndex), false, true, buttonClip);
+                drawGlassCapsuleButton(c, out, closeButton_, "sf:xmark", glassPress_.button(c, closeButton_, down_ == closeIndex), false, true, buttonClip);
+            }
+            for (auto& b : buttons_) b = {};
+            if (multi3) {
+                for (int i = 0; i < multiCount; ++i) {
+                    auto& r = buttons_[i];
+                    r = {body_.x, box.bottom() - 44.f - (multiCount - 1 - i) * 34.f, inner, 28.f};
+                    auto state = glassPress_.button(c, r, down_ == i, enabled(i));
+                    state.focused = focus_ == i && c.windowActive;
+                    const bool primary = i == 0 && actions_[i].role == AlertActionRole::Default;
+                    drawGlassCapsuleButton(c, out, r, actions_[i].title, state, primary, true, buttonClip);
+                }
+            } else {
+                float w = stack || single ? inner : (inner-8)/2;
+                for (int i=single ? 1 : 0;i<2;++i) {
+                    auto& r = buttons_[i];
+                    r = {body_.x+(stack || single ? 0 : i*(w+8)),box.bottom()-44-(stack && !i ? 34 : 0),w,28};
+                    auto state = glassPress_.button(c, r, down_ == i, enabled(i));
+                    state.focused = focus_ == i && c.windowActive;
+                    drawGlassCapsuleButton(c, out, r, actions_[1-i].title, state, i == 1 && state.enabled, true, buttonClip);
+                }
+            }
+        });
     }
 };
 }

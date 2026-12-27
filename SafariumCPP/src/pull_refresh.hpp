@@ -14,6 +14,8 @@ struct PullRefreshMetrics {
     bool reloadable = false;
     float viewportHeight = 800;
     bool smoothedWheel = false;
+    bool nativeElasticity = false;
+    bool reducedMotion = false;
 };
 
 struct PullRefreshResult {
@@ -89,6 +91,7 @@ public:
 
     bool isActive() const;
     bool isOwningGesture() const { return owning_; }
+    bool isWheelPull() const { return owning_ && wheelDeadline_ != 0; }
     bool isScrollingDuringRefresh() const { return scrollingDuringRefresh_; }
     float overscrollOffset() const { return offset_; }
     const DisplayState& displayState() const { return display_; }
@@ -116,6 +119,12 @@ private:
     float recoilStart_ = 0, recoilVelocity_ = 0;
     double recoilTime_ = 0, triggeredAt_ = 0, lastTouchTime_ = 0, lastMomentumTime_ = 0;
     double wheelDeadline_ = 0;
+    bool wheelApproachingTop_ = false;
+    struct WheelPull {
+        float target, velocity;
+        double time;
+    };
+    std::optional<WheelPull> wheelPull_;
     double touchInterval_ = defaultEventInterval, momentumInterval_ = defaultEventInterval;
     DisplayState display_, cachedDisplay_;
     bool cachedLightInk_ = false;
@@ -130,6 +139,7 @@ private:
     ScrollResult consumeActiveDelta(float deltaY, double now);
     void triggerRefresh(double now);
     void endTouchGesture(double now);
+    void advanceWheelPull(double now);
     void finishWheel(double now, bool allowRefresh);
     ScrollResult handleMomentum(float deltaY, lg::ScrollPhase, bool atTop, float liveScrollY,
                                 bool innerUp, bool reloadable, double now);

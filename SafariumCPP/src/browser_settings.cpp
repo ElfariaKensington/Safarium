@@ -18,6 +18,10 @@ namespace safarium {
 
 namespace {
 
+constexpr std::array<std::string_view, start_page::Count> sectionKeys{
+    "favorites", "recentlyViewed", "suggestions", "privacyReport", "readingList", "recentlyClosed"
+};
+
 std::string userHomeDir() {
 #if defined(_WIN32)
     if (const char* p = std::getenv("USERPROFILE")) return p;
@@ -448,6 +452,19 @@ bool BrowserSettingsStore::load() {
     readBool("showPrivacyReportInStartPage", data_.showPrivacyReportInStartPage);
     readBool("showReadingListInStartPage", data_.showReadingListInStartPage);
     readBool("showSuggestionsInStartPage", data_.showSuggestionsInStartPage);
+    readBool("showFrequentlyVisited", data_.showFrequentlyVisited);
+    // Move each recognized key to the front once. Unknown and repeated keys
+    // leave the remaining sections in their default order.
+    auto& order = data_.startPageOrder;
+    order = start_page::defaultOrder;
+    auto insertion = order.begin();
+    for (const auto& key : root.get("startPageOrder").aval) {
+        if (!key.isString()) continue;
+        auto found = std::find_if(insertion, order.end(), [&](auto id) { return sectionKeys[id] == key.sval; });
+        if (found == order.end()) continue;
+        std::rotate(insertion, found, found + 1);
+        ++insertion;
+    }
     if (root.has("startPageWallpaperIndex") && root.get("startPageWallpaperIndex").isNumber()) {
         data_.startPageWallpaperIndex = root.get("startPageWallpaperIndex").asInt();
     }
@@ -580,6 +597,9 @@ bool BrowserSettingsStore::save() const {
     root["showPrivacyReportInStartPage"] = Json(data_.showPrivacyReportInStartPage);
     root["showReadingListInStartPage"] = Json(data_.showReadingListInStartPage);
     root["showSuggestionsInStartPage"] = Json(data_.showSuggestionsInStartPage);
+    root["showFrequentlyVisited"] = data_.showFrequentlyVisited;
+    root["startPageOrder"] = Json::array();
+    for (auto section : data_.startPageOrder) root["startPageOrder"].push(Json(std::string(sectionKeys[section])));
     root["startPageWallpaperIndex"] = Json(data_.startPageWallpaperIndex);
 
     root["requireTouchIDForPrivate"] = Json(data_.requireTouchIDForPrivate);

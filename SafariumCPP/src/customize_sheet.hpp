@@ -1,4 +1,5 @@
 #pragma once
+#include "glass_dialog.hpp"
 #include "glass_button_style.hpp"
 
 #include "browser_toolbar.hpp"
@@ -40,6 +41,7 @@ public:
     void draw(const lg::ElementContext&, lg::DrawList&, lg::Renderer&, BrowserToolbar&, lg::Rect pane);
 
 private:
+    GlassDialog surface_;
     GlassPress glassPress_;
     struct Tile {
         std::optional<ToolbarItem> native;

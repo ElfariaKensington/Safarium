@@ -30,6 +30,8 @@ bool isStart(const BrowserTab& tab) {
 } // namespace
 
 void VerticalRail::layout(Rect bounds, BrowserToolbar& toolbar) {
+    reduced_ = toolbar.reducedMotion();
+    if (reduced_) reorderLift_.reset();
     if (bounds.w <= 0 || bounds.h <= 0) {
         bounds_ = viewport_ = {};
         count_ = 0;
@@ -95,7 +97,7 @@ void VerticalRail::rebuildRows(bool animate) {
     } else {
         externalDropSlot_ = {};
     }
-    if (!animate || visualY_.size() != rows_.size()) {
+    if (reduced_ || !animate || visualY_.size() != rows_.size()) {
         visualY_.resize(rows_.size());
         for (size_t i = 0; i < rows_.size(); ++i) visualY_[i] = rows_[i].y;
         animationOriginY_ = visualY_;
@@ -249,6 +251,7 @@ void VerticalRail::updatePreview(float dt) {
 }
 
 void VerticalRail::tick(float dt) {
+    reorderLift_.tick(dt);
     if (viewport_.w <= 0 || viewport_.h <= 0) return;
     if (rowAnimation_ < rowAnimationDuration_) {
         rowAnimation_ = std::min(rowAnimationDuration_, rowAnimation_ + dt);
@@ -304,13 +307,22 @@ void VerticalRail::updateDrag(BrowserToolbar& toolbar) {
 bool VerticalRail::input(const InputEvent& event, BrowserToolbar& toolbar) {
     if (viewport_.w <= 0 || viewport_.h <= 0) return false;
     using E = InputEvent;
+    auto cancelReorder = [&] {
+        std::vector<float> from;
+        if (dragging_ && !detached_ && !reduced_ && pressed_ >= 0 && pressed_ < int(visualY_.size())) {
+            from = visualY_;
+            from[pressed_] = dragY_;
+            reorderLift_.land(pressed_);
+        }
+        clearCapture();
+        if (!from.empty()) beginDropReflow(std::move(from));
+    };
     if (event.type == E::FocusLost || event.type == E::Cancel || event.type == E::PointerLeave) {
         hovered_ = -1;
         dismissPreview();
         if (event.type != E::PointerLeave || !dragging_) {
             pointer_ = {-1000, -1000};
-            clearCapture();
-            rebuildRows(false);
+            cancelReorder();
         }
         return false;
     }
@@ -318,8 +330,7 @@ bool VerticalRail::input(const InputEvent& event, BrowserToolbar& toolbar) {
         bool cancelledDrag = capture_ != Capture::none && event.keyCode == KeyCode::Escape;
         dismissPreview();
         if (cancelledDrag) {
-            clearCapture();
-            rebuildRows(false);
+            cancelReorder();
         }
         return cancelledDrag;
     }
@@ -399,6 +410,7 @@ bool VerticalRail::input(const InputEvent& event, BrowserToolbar& toolbar) {
                     pressOrigin_ = thresholdOrigin;
                     dragStartY_ = dragY_ = rows_[targetTab].y;
                 }
+                reorderLift_.begin(reduced_);
                 dragging_ = true;
                 dismissPreview();
                 dragOrder_.resize(count_);
@@ -424,6 +436,11 @@ bool VerticalRail::input(const InputEvent& event, BrowserToolbar& toolbar) {
             if (position != dragOrder_.end()) to = int(position - dragOrder_.begin());
             commitDetach = detached_;
         }
+        std::vector<float> from;
+        if (dragging_ && !commitDetach && !reduced_ && dragOrder_.size() == visualY_.size()) {
+            for (int i : dragOrder_) from.push_back(i == index ? dragY_ : visualY_[i]);
+            reorderLift_.land(to);
+        }
         const bool wasDragging = dragging_;
         const bool closePreview = inPreview && closePreviewRect().contains(pointer_);
         clearCapture();
@@ -440,6 +457,7 @@ bool VerticalRail::input(const InputEvent& event, BrowserToolbar& toolbar) {
             } else {
                 layout(bounds_, toolbar);
                 rebuildRows(false);
+                if (!from.empty()) beginDropReflow(std::move(from));
             }
         } else if (capture == Capture::row && event.type == E::MouseUp && row == index) {
             if (modified && count_ >= 2) toolbar.modifyTabSelection(index, range);
@@ -475,7 +493,11 @@ void VerticalRail::drawRow(const ElementContext& c, DrawList& out, const Browser
 
     const Vec4 clip = clipRect(viewport_);
     const int tier = elevated ? 2 : 1;
-    if (pressed || (index == toolbar.selected && !toolbar.multiSelection().contains(index))) {
+    const float scale = elevated ? reorderLift_.scale() : reorderLift_.landingScale(index);
+    const ScopedPopoverTransform lift(out, {circle.center(), scale, 1.f});
+    if (elevated) {
+        drawReorderingTabGlass(c, out, circle);
+    } else if (pressed || (index == toolbar.selected && !toolbar.multiSelection().contains(index))) {
         drawTabSurface(c, out, circle, !dragging_ && index == hovered_, false, false,
                        isStart(tab), safarium::darkTabSelectionStyle(c), false, elevated, clip);
     } else {

@@ -367,6 +367,7 @@ bool NotifyPanel::input(const InputEvent& e, double now) {
     tick(now);
     if (!isOpen()) return false;
     using E = InputEvent;
+    continueSheetDrag(sheet_, e);
     if (methodAlert_.isRendered()) { methodAlert_.input(e, editTime()); return true; }
     if (e.type == E::FocusGained) {
         return false;
@@ -472,7 +473,8 @@ bool NotifyPanel::input(const InputEvent& e, double now) {
     doneBtn_.setEnabled(canSubmit);
     if (layout_.cancel.w && layout_.cancel.contains(mouse)) { cancelBtn_.input(e); pressed_ = PressTarget::Cancel; return true; }
     if (canSubmit && layout_.done.w && layout_.done.contains(mouse)) { doneBtn_.input(e); pressed_ = PressTarget::Done; return true; }
-    if (stage_ != Stage::Edit) return true;
+    if (layout_.done.w && layout_.done.contains(mouse)) return true;
+    if (stage_ != Stage::Edit) return sheet_.input(e);
     if (layout_.prompt.w && layout_.prompt.contains(mouse)) {
         setFocus(Focus::Prompt);
         promptArea_.input(e, editTime());
@@ -507,7 +509,7 @@ bool NotifyPanel::input(const InputEvent& e, double now) {
         popupCtx.vpH = height_;
         popupCtx.mouse = mouse;
         unitPopup_.input(e, popupCtx);
-    }
+    } else sheet_.input(e);
     return true;
 }
 

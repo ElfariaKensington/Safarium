@@ -40,7 +40,7 @@ class MockTab final:public WebTab {
 public:
     MockTab(std::string url,int w,int h,WebTabCallbacks callbacks):width_(w),height_(h),callbacks_(std::move(callbacks)) {navigate(url);}
     void setCallbacks(WebTabCallbacks callbacks)override{callbacks_=std::move(callbacks);}
-    void navigate(const std::string& url)override{
+    void navigate(const std::string& url, bool = true)override{
         if(index_+1<int(history_.size()))history_.resize(index_+1);
         if(index_<0||history_[index_]!=url){history_.push_back(url);index_=int(history_.size())-1;}
         begin();

@@ -65,12 +65,15 @@ private:
     double lastEventTime_ = 0;
     bool gestureBlocked_ = false, directTouchActive_ = false;
     bool swipeOwnsMomentum_ = false;
+    double shiftWheelUntil_ = 0;
+    bool shiftWheelNavigating_ = false;
     float accumulatedX_ = 0, accumulatedY_ = 0, travel_ = 0;
     bool committing_ = false;
     float animationElapsed_ = 0, animationDuration_ = 0, animationStart_ = 0, animationSlope_ = 0;
     std::optional<Direction> committedDirection_;
     float holdRemaining_ = 0, fadeRemaining_ = 0;
 
+    bool shiftWheel(float dx, double timestamp);
     bool canNavigate(Direction direction) const;
     bool horizontalIntent() const;
     bool beginSwipe(Direction direction, float initialDelta, double timestamp);

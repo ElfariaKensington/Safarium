@@ -1,9 +1,11 @@
 #include "../resources/fonts/ui_fonts.hpp"
 #include "page_tool_cases.hpp"
 #include "reader_cases.hpp"
+#include "favicon_cases.hpp"
 #include "app_link_cases.hpp"
 #include "profile_data_cases.hpp"
 #include "trackpad_replay.hpp"
+#include "system_wheel.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -14,7 +16,7 @@
 #include <initializer_list>
 #include <iostream>
 #ifdef _WIN32
-#include "include/cef_sandbox_win.h"
+#include "include/cef_version_info.h"
 #include <ole2.h>
 #else
 #include <unistd.h>
@@ -77,13 +79,23 @@ static int checkGestures(SafariumApp& app, lg::Renderer& renderer, const fs::pat
         return -1000.f;
     };
     const float atRest = favoritesY();
-    app.onInput(wheel);
-    if (atRest < 0 || std::abs(favoritesY() - (atRest - 42)) > .5f)
-        return fail("One X11 click should scroll the Start Page by 42 points");
+    auto glide = [&](const auto& event, float target) {
+        const auto deadline = std::chrono::steady_clock::now() + 600ms;
+        float previous = favoritesY();
+        app.onInput(event);
+        int moves = 0;
+        while (std::chrono::steady_clock::now() < deadline) {
+            const float y = favoritesY();
+            if (std::abs(y - previous) > .1f) ++moves;
+            previous = y;
+        }
+        return moves >= 3 && std::abs(previous - target) < .5f;
+    };
+    if (atRest < 0 || !glide(wheel, atRest + systemWheelPoints(0, wheel.dy, 400).y))
+        return fail("One X11 click should glide the desktop distance on the Start Page");
     auto up = wheel;
     up.dy = 42;
-    app.onInput(up);
-    if (std::abs(favoritesY() - atRest) > .5f) return fail("Start Page wheel reversal did not return to rest");
+    if (!glide(up, atRest)) return fail("Start Page wheel reversal did not return to rest");
     app.setViewport(1000, 720);
 #endif
     auto replay = [&](const char* spec, bool pinch = false, bool cancel = false,
@@ -178,22 +190,39 @@ static int checkGestures(SafariumApp& app, lg::Renderer& renderer, const fs::pat
     if (!waitFor("first")) return fail("First page failed to load");
     tick(45);
     const auto resting = pageFrame();
+    // One Win32 detent or one X11 Button5 should stretch the bottom edge
+    // and return without a separate mouse-up or touch-end event.
+    app.executeActiveTabJs("scrollTo(0,document.scrollingElement.scrollHeight)");
+    tick(45);
+    app.onInput(wheel);
+    const auto stretchDeadline = std::chrono::steady_clock::now() + 350ms;
+    do { tick(1); } while (pageFrame().y >= resting.y - 5 &&
+                           std::chrono::steady_clock::now() < stretchDeadline);
+    const auto stretched = pageFrame();
+    if (stretched.w <= 0 || stretched.y >= resting.y - 5)
+        return fail("Mouse wheel did not stretch the bottom edge");
+    const auto releaseDeadline = std::chrono::steady_clock::now() + 2s;
+    while (std::abs(pageFrame().y - resting.y) > .5f &&
+           std::chrono::steady_clock::now() < releaseDeadline) tick(1);
+    if (std::abs(pageFrame().y - resting.y) > .5f) return fail("Mouse wheel stretch did not settle");
+    app.executeActiveTabJs("scrollTo(0,0)");
+    tick(45);
     // A renderer restart can look like a successful return to 1x. Only the
     // original document will still have this variable and the wheel listener.
     app.executeActiveTabJs("window.wheels = 0; addEventListener('wheel', e => {"
                            "if (!e.ctrlKey && e.deltaY > 0) { ++window.wheels; window.stepY = e.deltaY; }"
                            "}, {passive:true}); document.title='listening'");
     if (!waitFor("listening")) return fail("Wheel listener did not start");
-#ifdef __linux__
-    // One Button5 event is already 42 logical pixels in the X11 host.
+    // A single detent keeps the platform's distance but spans many frames.
+    const float distance = -systemWheelPoints(0, wheel.dy, resting.h).y;
     app.onInput(wheel);
-    tick(80);
-    app.executeActiveTabJs("document.title = window.wheels === 1 && window.stepY === 42 && "
-                           "Math.abs(scrollY - 42) < 1 ? 'one step' : 'wrong wheel units'");
-    if (!waitFor("one step")) return fail("Discrete wheel was scaled twice");
+    const auto glideDeadline = std::chrono::steady_clock::now() + 650ms;
+    while (std::chrono::steady_clock::now() < glideDeadline) tick(1);
+    app.executeActiveTabJs("document.title = window.wheels >= 3 && Math.abs(scrollY - " +
+                           std::to_string(distance) + ") <= 1 ? 'one step' : 'wrong wheel units'");
+    if (!waitFor("one step")) return fail("Discrete wheel jumped or lost its platform distance");
     app.executeActiveTabJs("window.wheels = 0; scrollTo(0,600)");
     tick(45);
-#endif
     replay("0.66 0.25 0.025", true);
     tick(45);
     app.executeActiveTabJs("window.beforePan = visualViewport.pageTop;"
@@ -215,7 +244,7 @@ static int checkGestures(SafariumApp& app, lg::Renderer& renderer, const fs::pat
     // A small pan at this zoom stays inside the visual viewport. The layout
     // viewport (scrollY) need not move, and zooming out consumes the offset.
     app.executeActiveTabJs("document.title = window.wheels === 1 && "
-                           "Math.abs(window.stepY * visualViewport.scale - 42) < 1 && "
+                           "Math.abs(window.stepY * visualViewport.scale - " + std::to_string(distance) + ") < 1 && "
                            "Math.abs(visualViewport.pageTop - window.beforePan - window.stepY) < 1.5 "
                            "? 'panned' : 'wrong zoomed step'");
     if (!waitFor("panned")) return fail("Zoomed wheel did not pan once by its reported delta");
@@ -358,9 +387,13 @@ int main(int argc, char** argv) {
 #endif
                     return exerciseProfileWebsiteData(app, renderer, url, settings);
                 }
+                if (std::getenv("SAFARIUM_TEST_FAVICONS")) {
+                    const char* url = std::getenv("SAFARIUM_FIXTURE_URL");
+                    return url ? exerciseFavicons(app, renderer, url) : 1;
+                }
                 if (std::getenv("SAFARIUM_TEST_READER_ONLY")) {
                     const char* url = std::getenv("SAFARIUM_FIXTURE_URL");
-                    return url ? exerciseReader(app, url) : 1;
+                    return url ? exerciseReader(app, renderer, url) : 1;
                 }
                 if (std::getenv("SAFARIUM_TEST_APP_LINKS")) {
                     const char* url = std::getenv("SAFARIUM_FIXTURE_URL");

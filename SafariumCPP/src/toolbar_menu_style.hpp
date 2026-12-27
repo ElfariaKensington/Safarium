@@ -238,7 +238,8 @@ inline float measureContextMenuWidth(const lg::ContextMenu& menu,
 }
 
 inline void openWebMenu(lg::ContextMenu& menu, std::vector<lg::ContextMenu::Item> items,
-                        lg::Vec2 point, lg::Vec2 viewport, bool dark, lg::Renderer* renderer) {
+                        lg::Vec2 point, lg::Vec2 viewport, bool dark, lg::Renderer* renderer,
+                        bool atPointer = true) {
     // Size context menus adaptively to their actual items in both light and dark modes.
     lg::ElementContext appearance{};
     appearance.darkMode = dark;
@@ -252,7 +253,7 @@ inline void openWebMenu(lg::ContextMenu& menu, std::vector<lg::ContextMenu::Item
         }
     }
     const float width = measureContextMenuWidth(menu, items, renderer, 178.f);
-    menu.open(point, std::move(items), viewport.x, viewport.y, true, width);
+    menu.open(point, std::move(items), viewport.x, viewport.y, atPointer, width);
     menu.style = saved;
 }
 

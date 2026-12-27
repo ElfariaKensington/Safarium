@@ -11,6 +11,7 @@ namespace safarium {
 // the one being displayed when decoding completes. Zero scale means unknown.
 struct CefCaptureViewport {
     float x = 0, y = 0, scale = 0;
+    float fixedHeaderHeight = 0;
 };
 CefCaptureViewport macCaptureViewport(const lg::NativeImageSurface& surface);
 

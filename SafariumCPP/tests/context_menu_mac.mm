@@ -1,4 +1,6 @@
 #include "safarium_app.hpp"
+#include "system_wheel.hpp"
+#include "store_json.hpp"
 #import <AppKit/AppKit.h>
 #include <cstdio>
 
@@ -10,6 +12,73 @@ void postMouse(NSWindow* window, NSEventType type, NSPoint point, NSEventModifie
         context:nil eventNumber:0 clickCount:1 pressure:0];
     [NSApp postEvent:event atStart:NO];
 }
+}
+
+void sendFavoriteOptionFlags(bool held) {
+    NSEvent* event = [NSEvent keyEventWithType:NSEventTypeFlagsChanged location:NSZeroPoint
+        modifierFlags:(held ? NSEventModifierFlagOption : 0)
+        timestamp:NSProcessInfo.processInfo.systemUptime windowNumber:0 context:nil
+        characters:@"" charactersIgnoringModifiers:@"" isARepeat:NO keyCode:58];
+    [NSApp sendEvent:event];
+}
+
+// The test host owns two invisible AppKit windows and a temporary browser profile.
+bool exerciseMacWindowPlacement(uintptr_t first, uintptr_t second) {
+    using namespace safarium;
+    auto* a = [NSApp windowWithWindowNumber:NSInteger(first)];
+    auto* b = [NSApp windowWithWindowNumber:NSInteger(second)];
+    if (!a || !b || !a.screen) return false;
+    const NSRect work = a.screen.visibleFrame;
+    const auto path = BrowserSettingsStore::appSupportDir() + "/window-frame-cpp.json";
+    const auto saved = [&] {
+        Json value;
+        if (!Json::loadFile(path, value)) return NSZeroRect;
+        return NSRectFromString([NSString stringWithUTF8String:value.asString().c_str()]);
+    };
+    auto profile = std::make_shared<BrowserProfile>();
+    profile->nativeLifecycle = true;
+    NSRect expected;
+    {
+        SafariumApp owner(false, profile);
+        owner.openInitialTabs(true);
+        owner.setNativeWindowHandleForTesting(first);
+        owner.tick(.016f);
+        NSRect moved = NSInsetRect(work, 62, 78);
+        [a setFrame:moved display:NO];
+        [a setFrameOrigin:NSMakePoint(NSMinX(work) + 23, NSMinY(work) + 39)];
+        expected = a.frame;
+        if (!NSEqualRects(saved(), expected)) return false;
+        SafariumApp other(false, profile);
+        other.setNativeWindowHandleForTesting(second);
+        other.tick(.016f);
+        [b setFrame:NSInsetRect(work, 48, 48) display:NO];
+        owner.saveSession();
+        Json windows;
+        if (!NSEqualRects(saved(), expected) ||
+            !Json::loadFile(BrowserSettingsStore::appSupportDir() + "/session-windows-cpp.json", windows) ||
+            windows.aval.size() != 1 || windows.aval[0].get("frame").asString() != NSStringFromRect(b.frame).UTF8String)
+            return false;
+        other.onWindowClosed();
+        owner.onWindowClosed();
+    }
+    [a setFrame:NSInsetRect(work, 90, 90) display:NO];
+    if (!NSEqualRects(saved(), expected)) return false;
+    {
+        SafariumApp reopened(false, profile);
+        reopened.openInitialTabs(true);
+        reopened.setNativeWindowHandleForTesting(second);
+        reopened.tick(.016f);
+        if (!NSEqualRects(b.frame, expected)) return false;
+        reopened.onWindowClosed();
+    }
+    saveStoreJson(path, Json(std::string("{{999999, 999999}, {900, 600}}")));
+    SafariumApp fallback(false, profile);
+    fallback.openInitialTabs(true);
+    fallback.setNativeWindowHandleForTesting(first);
+    fallback.tick(.016f);
+    const bool visible = NSContainsRect(a.screen.visibleFrame, a.frame) && NSEqualRects(saved(), a.frame);
+    fallback.onWindowClosed();
+    return visible;
 }
 
 // Run through the actual AppKit window. Calling SafariumApp::onInput directly
@@ -104,4 +173,38 @@ int exerciseMacContextMenu(safarium::SafariumApp& app, const std::string& url) {
         app.closeWebTabs();
         return result;
     }
+}
+
+// Populate NSApp.currentEvent in the test application just as AppKit does
+// before forwarding a key to the browser. No system-wide events are posted.
+void sendScrollKey(safarium::SafariumApp& app, const lg::InputEvent& key, bool repeat) {
+    const unichar ch = key.ch == ' ' ? ' ' :
+        (key.keyCode == lg::KeyCode::UpArrow ? NSUpArrowFunctionKey : NSDownArrowFunctionKey);
+    NSString* text = [NSString stringWithCharacters:&ch length:1];
+    NSEvent* event = [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint
+        modifierFlags:(key.shift ? NSEventModifierFlagShift : 0)
+        timestamp:NSProcessInfo.processInfo.systemUptime windowNumber:0 context:nil
+        characters:text charactersIgnoringModifiers:text isARepeat:repeat keyCode:key.keyCode];
+    [NSApp postEvent:event atStart:YES];
+    [NSApp nextEventMatchingMask:NSEventMaskKeyDown untilDate:NSDate.distantPast
+                          inMode:NSDefaultRunLoopMode dequeue:YES];
+    app.onInput(key);
+}
+
+bool checkMacWheelDistances() {
+    for (int pixels : {12, -12, 97, -97}) {
+        const int direction = pixels > 0 ? 1 : -1;
+        auto cg = CGEventCreateScrollWheelEvent(nullptr, kCGScrollEventUnitLine, 1, direction);
+        if (!cg) return false;
+        CGEventSetIntegerValueField(cg, kCGScrollWheelEventPointDeltaAxis1, pixels);
+        auto event = [NSEvent eventWithCGEvent:cg];
+        CFRelease(cg);
+        if (!event || event.hasPreciseScrollingDeltas) return false;
+        [NSApp postEvent:event atStart:YES];
+        [NSApp nextEventMatchingMask:NSEventMaskScrollWheel untilDate:NSDate.distantPast
+                              inMode:NSDefaultRunLoopMode dequeue:YES];
+        const auto points = safarium::systemWheelPoints(0, direction * 12.f, 748);
+        if (points.x || points.y != direction * std::max(40, std::abs(pixels))) return false;
+    }
+    return true;
 }

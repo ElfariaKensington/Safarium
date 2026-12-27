@@ -10,6 +10,8 @@
 
 namespace safarium {
 
+std::string mediaLinkReferrer(const std::string& source, const std::string& destination);
+
 struct TrackerDetails {
     std::string host, owner, category;
     std::set<std::string> domains, websites;

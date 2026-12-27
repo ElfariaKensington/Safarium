@@ -49,6 +49,9 @@ void SafariumApp::unregisterBrowserWindow() {
 }
 
 void SafariumApp::onWindowClosed() {
+#ifdef __APPLE__
+    windowPlacement_.reset();
+#endif
     unpublishAllDownloadDockProgress();
     recordWindowClosedEntries();
     const bool wasPrimary = primaryWindow_;
@@ -66,6 +69,12 @@ void SafariumApp::onWindowClosed() {
         for (auto* w : profile_->browserWindows) {
             if (w && !w->privateMode_ && w->auxiliaryWindow_ == AuxiliaryWindow::None) {
                 w->primaryWindow_ = true;
+                if (!profile_->terminating) {
+#ifdef __APPLE__
+                    w->savePrimaryFrame();
+#endif
+                    w->saveSession();
+                }
                 break;
             }
         }
@@ -106,7 +115,7 @@ void SafariumApp::openExternalURLs(const std::vector<std::string>& urls) {
             target->navigateActiveTab(url);
         } else {
             target->syncWebTabsSize();
-            target->openLinkInTab(target->webTabs_[target->bar_.selected].slotId, url, true);
+            target->openLinkInTab(target->webTabs_[target->bar_.selected].slotId, url, true, false);
         }
     }
     target->activateWindow();

@@ -117,6 +117,21 @@ inline bool exerciseProfileWindows() {
           "Detaching a Work tab must keep its profile and address");
     app.onOpenWindow = {};
     child.reset();
+    // Simulate a fresh process reading the last checkpoint before any normal
+    // quit callbacks. Neither a private window nor its tabs may replace it.
+    app.tick(1.f / 60);
+    {
+        SafariumApp hidden(true, profile);
+        hidden.setViewport(1200, 800);
+        hidden.navigateActiveTab("https://private.example/");
+        hidden.tick(1.f / 60);
+        auto fresh = std::make_shared<BrowserProfile>();
+        SafariumApp recovered(false, fresh);
+        recovered.openInitialTabs(true);
+        check(recovered.activeProfileId() == work && recovered.toolbar().tabs.size() == 1 &&
+              recovered.toolbar().tabs.front().address == "safarium://history",
+              "An interrupted session must recover the active profile before normal quit");
+    }
     app.saveSession();
     for (bool restore : {true, false}) {
         auto fresh = std::make_shared<BrowserProfile>();

@@ -1287,11 +1287,9 @@ TabControls BrowserToolbar::controls(Rect r, bool editor, bool hasIndicator, boo
                               tabs[selected].readerActive;
     const bool hasTranslate = hasTranslateButton(r, editor);
     if (standaloneAddress()) {
-        if (activeReader) {
-            const float page = r.right() - 18.f;
-            return {-100, -100, r.x + 20.f, page, r.x + (hasIndicator ? 44.f : 14.f), r.right() - 38.f, false};
-        }
         const float page = r.x + 20;
+        if (activeReader)
+            return {-100, -100, page + 24.f, page, page + 20.f, r.right() - 12.f, false};
         const float reload = r.right() - 20;
         return {-100, reload, page + 24, page, r.x + 54, reload - (hasTranslate ? 42.f : 18.f), false};
     }
@@ -1306,13 +1304,20 @@ TabControls BrowserToolbar::controls(Rect r, bool editor, bool hasIndicator, boo
         result.disclosure = true;
         return result;
     }
-    if ((hasDistractionBadge || hasTranslate) && !editor) {
+    // Keep Reload one button pitch from its nearest visible neighbor, including
+    // when a compact tab crosses the wide-label breakpoint.
+    constexpr float reloadPitch = 22.f;
+    if (!hasRightAccessory || (!result.disclosure && !hasDistractionBadge && !hasTranslate)) {
+        result.page = r.right() - 20.f;
+        result.reload = result.page - reloadPitch;
+        result.trailing = result.reload - 9.f;
+    } else if (hasDistractionBadge || hasTranslate) {
         result.page = r.right() - 22.f;
         result.indicator = result.page - 24.f;
         const float leftmostAccessory = hasTranslate
             ? translateButtonX(result, hasIndicator, hasDistractionBadge)
             : distractionBadgeX(result, hasIndicator);
-        result.reload = leftmostAccessory - 25.f;
+        result.reload = leftmostAccessory - reloadPitch;
         result.trailing = result.reload - 9.f;
         result.disclosure = true;
     }
@@ -1363,7 +1368,8 @@ BrowserToolbar::Hit BrowserToolbar::hit(Vec2 p) const {
                 return {Part::DistractionBadge,j};
             if (webAddress && indicator && std::abs(p.x - ui.indicator) <= 10)
                 return {Part::Audio, j};
-            if (webAddress && !editor && tabs[j].readerActive && p.x >= r.right() - 36.f && p.x <= r.right())
+            if (webAddress && !editor && tabs[j].readerActive &&
+                (standaloneAddress() ? p.x <= r.x + 36.f : p.x >= r.right() - 36.f))
                 return {Part::Page, j};
             if (webAddress && std::abs(p.x - ui.page) <= 11)
                 return {Part::Page, j};
@@ -1549,6 +1555,7 @@ void BrowserToolbar::beginSwitch(int i) {
 void BrowserToolbar::setReducedMotion(bool reduced) {
     reducedMotion_ = reduced;
     if (!reduced) return;
+    reorderLift_.reset();
     dropFromSlots_.clear();
     loadProgressWidth_.snap(loadProgressTarget_);
     loadProgressOpacity_.snap(loadProgressVisible_ ? 1.f : 0.f);
@@ -2228,6 +2235,18 @@ bool BrowserToolbar::input(const InputEvent &e) {
         active_ = true;
         return false;
     }
+    if (dragging_ && !drag_.outside && !reducedMotion_ &&
+        (e.type == E::Cancel || e.type == E::FocusLost ||
+         (e.type == E::KeyDown && e.keyCode == KeyCode::Escape)) &&
+        down_.i >= first_ && down_.i < first_ + visible_ && first_ + visible_ <= int(tabs.size()) &&
+        int(dragSlots_.size()) == visible_) {
+        dropFromSlots_.assign(tabs.size(), {});
+        std::copy(dragSlots_.begin(), dragSlots_.end(), dropFromSlots_.begin() + first_);
+        dropFromSlots_[down_.i] = drag_.frame(dragHomeRect_, track_, origin_, mouse_).inset(-2.5f, -3.f);
+        dropElapsed_ = 0;
+        dropDuration_ = .27f;
+        reorderLift_.land(down_.i);
+    }
     if (e.type == E::FocusLost || e.type == E::Cancel) {
         if (editing_ && addressInput) addressInput(e, addressPanel());
         resetAddressScroll();
@@ -2501,6 +2520,7 @@ bool BrowserToolbar::input(const InputEvent &e) {
                 }
                 dragTrack_ = track_;
                 dropFromSlots_.clear();
+                reorderLift_.begin(reducedMotion_);
                 dragging_ = true;
                 target_ = down_.i;
                 addressSlide_.elapsed = 0;
@@ -2545,6 +2565,7 @@ bool BrowserToolbar::input(const InputEvent &e) {
         if (drag) {
             if (!detached) {
                 moveTab(pressed.i, to);
+                if (!releaseFrames.empty()) reorderLift_.land(to);
                 dropFromSlots_ = std::move(releaseFrames);
                 dropElapsed_ = 0;
                 dropDuration_ = .27f;
@@ -2881,7 +2902,7 @@ float BrowserToolbar::readerAvailableHintAlpha(int tabIndex) const {
 bool BrowserToolbar::hasActiveAnimation() const {
     if (readerHintTab_ >= 0 || menu_.isAnimatingClose()) return true;
     if (customizing && !reducedMotion_) return true;
-    if (dragging_ || down_.part != Part::Empty || previewPressed_) return true;
+    if (dragging_ || reorderLift_.settling() || down_.part != Part::Empty || previewPressed_) return true;
     if (navigationTarget_ >= 0 && navigationTarget_ != navigationButtonCount()) return true;
     if (navigationReveal_.running() || forwardReveal_.running() || navigationOpacity_.running()) return true;
     const bool wantProfileNow = profileBadge.visible && !profileBadge.name.empty() && !privateMode && !overviewActive;
@@ -2929,6 +2950,7 @@ double BrowserToolbar::nextIdleWakeSeconds(float currentTime) const {
 }
 
 void BrowserToolbar::tick(float dt) {
+    reorderLift_.tick(dt);
     bool reflow = false;
     for (auto& surface : surfaces_) {
         if (surface.travel.remaining <= 0) continue;
@@ -3324,18 +3346,20 @@ void applyPrivatePillSurface(const ElementContext &toolbarTheme, DrawList &out, 
 
 void BrowserToolbar::drawButtonPress(const ElementContext&, DrawList&, Hit, Vec2) const {}
 
-static void drawReaderCap(const ElementContext& c, DrawList& out, Rect pill, bool hot, float alpha) {
-    const Rect inner = pill.inset(std::max(1.f, (pill.h - 30.f) * .5f));
-    const float capW = std::min(29.f, inner.w * 0.35f);
+static void drawReaderCap(const ElementContext& c, DrawList& out, Rect pill, float pageX, bool hot, float alpha) {
+    // Reader replaces the Page button in place, including its popover anchor.
+    const bool leading = pageX < pill.center().x;
+    const Rect inner = pill.inset(leading ? 1.f : std::max(1.f, (pill.h - 30.f) * .5f));
+    const float capW = std::min(leading ? 33.f : 29.f, inner.w * 0.35f);
     if (capW <= 4.f || inner.h <= 4.f) return;
-    const float capLeft = inner.right() - capW;
+    const float capLeft = leading ? inner.x : inner.right() - capW;
     const Vec4 capFill = c.darkMode
         ? Vec4::hex(0x636366, (hot ? .96f : .84f) * alpha)
         : Vec4::hex(0x7c7c80, (hot ? .96f : .88f) * alpha);
     auto capCmd = makeRectCmd(c, inner, inner.h * 0.5f, capFill);
     capCmd.clipRect = {capLeft, inner.y, capW + 0.5f, inner.h};
     out.uiMainRects.push_back(capCmd);
-    const float gx = capLeft + capW * 0.46f;
+    const float gx = leading ? pageX : capLeft + capW * 0.46f;
     const float gy = inner.center().y;
     const Vec4 pageFill = Vec4::hex(0xffffff, alpha);
     const Vec4 lineFill = c.darkMode ? Vec4::hex(0x636366, alpha) : Vec4::hex(0x7c7c80, alpha);
@@ -3400,7 +3424,7 @@ void BrowserToolbar::drawTab(const ElementContext &c, DrawList &out, Renderer &r
     const float hintAlpha = current && !editor ? readerAvailableHintAlpha(i) : 0.f;
     auto pageIcon = [&](float opacity) {
         if (tab.readerActive && !editor) {
-            drawReaderCap(c, out, r, pageHot, alpha);
+            drawReaderCap(c, out, r, ui.page, pageHot, alpha);
             return;
         }
         const float boosted = pageHot ? (privateCurrent ? .98f : (dark ? 1.f : std::max(opacity, .82f))) : opacity;
@@ -3614,7 +3638,7 @@ void BrowserToolbar::drawStandaloneAddress(const ElementContext &c, DrawList &ou
         const float pageAlpha = pageHot ? (privateMode ? .98f : (addressContext.darkMode ? 1.f : .82f))
                                         : (privateMode ? .74f : (addressContext.darkMode && c.windowActive ? .82f : .51f));
         if (tab.readerActive && !editor) {
-            drawReaderCap(addressContext, out, r, pageHot, 1.f);
+            drawReaderCap(addressContext, out, r, controls.page, pageHot, 1.f);
         } else {
             if (hintAlpha < 0.995f)
                 drawMoreOptions(addressContext, out, {controls.page, cy}, pageAlpha * (1.f - hintAlpha));
@@ -3657,8 +3681,9 @@ void BrowserToolbar::drawStandaloneAddress(const ElementContext &c, DrawList &ou
         }
     }
     // accessories. On focus, the favicon glides to the leading editing slot.
-    const float left = r.x + (page && !tab.readerActive ? 34.f + (indicator ? 24.f : 0.f) + (badge ? 24.f : 0.f) : (indicator ? 34.f : 12.f));
-    const float right = r.right() - (tab.readerActive ? 40.f : (reload ? (translate ? 58.f : 34.f) : 12.f));
+    const float pageEnd = tab.readerActive && !editor ? controls.leading : r.x + 34.f;
+    const float left = page ? pageEnd + (indicator ? 24.f : 0.f) + (badge ? 24.f : 0.f) : r.x + 12.f;
+    const float right = r.right() - (reload ? (translate ? 58.f : 34.f) : 12.f);
     const float available = right - left;
     const std::string title = (overviewActive || (!page && !c.windowActive)) ? "Search or enter website name" :
         (tab.address.starts_with("chrome-extension://") && !tab.title.empty() ? tab.title : displayAddress(tab));
@@ -3853,6 +3878,7 @@ void BrowserToolbar::drawTabs(const ElementContext &c, DrawList &out, Renderer &
     }
     if (!dragging_ || down_.i != selected) {
         Rect pill = dragging_ ? dragSlots_[selected - first_].inset(3, 3) : selectionRect();
+        const ScopedPopoverTransform settle(out, {pill.center(), reorderLift_.landingScale(selected), 1.f});
         const bool compactHover = actionsVisible_ && !editing_ && pill.w < 170;
         auto addressContext = selectedAddressContext(c, editing_);
         if (privateMode) addressContext.darkMode = true;
@@ -3950,6 +3976,7 @@ void BrowserToolbar::drawTabs(const ElementContext &c, DrawList &out, Renderer &
         const auto rectStart = out.uiMainRects.size(), textStart = out.texts.size(), imageStart = out.images.size();
         ElementContext tabCtx = c;
         if (current && privateMode) tabCtx.darkMode = true;
+        const ScopedPopoverTransform settle(out, {r.center(), reorderLift_.landingScale(i), 1.f});
         drawTab(tabCtx, out, renderer, i, r, false, current);
         if (opacity < 1) {
             for (auto j = rectStart; j < out.uiMainRects.size(); ++j) {
@@ -4007,13 +4034,17 @@ void BrowserToolbar::drawDragCard(const ElementContext& c, DrawList& out, Render
         layer.popupFrame = card.inset(-12);
         layer.popupIgnoresMouse = true;
     }
-    const size_t firstOverlayGlass = layer.glassOverlay.size();
-    const size_t firstOverlayRect = layer.uiOverlayRects.size();
-    drawLiftedTab(c, layer, card, t);
-    if (privateMode && index == selected && t == 0.f)
-        applyPrivatePillSurface(c, layer, firstOverlayGlass, firstOverlayRect);
-    if (t > 0 && !layer.uiOverlayRects.empty())
-        layer.uiOverlayRects.back().radius = lerpf(15.f, 0.f, t);
+    const bool reordering = dragging_ && !drag_.outside && tabs.size() > 1 && t == 0.f;
+    const ScopedPopoverTransform lift(layer, {card.center(), reordering ? reorderLift_.scale() : 1.f, 1.f});
+    if (reordering) {
+        auto face = c;
+        if (privateMode && index == selected) face.darkMode = true;
+        drawReorderingTabGlass(face, layer, card);
+    } else {
+        drawLiftedTab(c, layer, card, t);
+        if (t > 0 && !layer.uiOverlayRects.empty())
+            layer.uiOverlayRects.back().radius = lerpf(15.f, 0.f, t);
+    }
     const float imageAlpha = clampf((t - .25f) * 2, 0, 1);
     if (imageAlpha > 0) {
         const auto first = layer.uiOverlayRects.size(), label = layer.texts.size(), image = layer.images.size();

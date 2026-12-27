@@ -1,5 +1,6 @@
 #include "touch_fetch.hpp"
 #include "touch_discovery.hpp"
+#include "touch_artwork.hpp"
 
 #include "include/cef_image.h"
 #include "include/cef_parser.h"
@@ -413,8 +414,10 @@ void TouchFetcher::State::Job::received(int expected, Response response) {
                     if (!png.empty()) { finish(std::move(png)); return; }
                 }
             } else if (favicon) {
-                auto png = encodePNG(image);
-                if (!png.empty()) { finish(std::move(png)); return; }
+                if (isFaviconArtworkSize(int(w), int(h))) {
+                    auto png = encodePNG(image);
+                    if (!png.empty()) { finish(std::move(png)); return; }
+                }
             } else if (phase == Phase::Fallback) {
                 auto png = encodePNG(image, true);
                 if (!png.empty()) { finish(std::move(png)); return; }
@@ -488,10 +491,10 @@ void TouchFetcher::request(std::string pageURL, Callback callback, bool favicon)
         return;
     }
     for (const auto& job : state_->active) {
-        if (!job->descriptionOnly && job->root == root && job->favicon == favicon) { job->callbacks.push_back(std::move(callback)); return; }
+        if (!job->descriptionOnly && !job->preview && job->root == root && job->favicon == favicon) { job->callbacks.push_back(std::move(callback)); return; }
     }
     for (const auto& job : state_->pending) {
-        if (!job->descriptionOnly && job->root == root && job->favicon == favicon) { job->callbacks.push_back(std::move(callback)); return; }
+        if (!job->descriptionOnly && !job->preview && job->root == root && job->favicon == favicon) { job->callbacks.push_back(std::move(callback)); return; }
     }
     auto job = std::make_shared<State::Job>();
     job->owner = state_;
