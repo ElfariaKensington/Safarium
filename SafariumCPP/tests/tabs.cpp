@@ -210,9 +210,9 @@ int main(int argc, char** argv) {
             };
             send(InputEvent::MouseDown, target);
             auto edge = send(InputEvent::MouseMove, target + Vec2{0, 48});
-            auto far = send(InputEvent::MouseMove, target + Vec2{100, 80});
-            check(edge.pressAmount > 0 && far.pressAmount > 0 && edge.pointerX == target.x &&
-                  edge.pointerY == target.y + 14 && far.pointerX == edge.pointerX && far.pointerY == edge.pointerY,
+            auto farDrag = send(InputEvent::MouseMove, target + Vec2{100, 80});
+            check(edge.pressAmount > 0 && farDrag.pressAmount > 0 && edge.pointerX == target.x &&
+                  edge.pointerY == target.y + 14 && farDrag.pointerX == edge.pointerX && farDrag.pointerY == edge.pointerY,
                   "Permission sheet holds the first exit point for a captured drag");
             auto released = send(InputEvent::MouseUp, target + Vec2{100, 80});
             check(released.pressAmount == 0 && sheet.isRendered(), "Outside release neither lights nor accepts");
@@ -1694,10 +1694,10 @@ int main(int argc, char** argv) {
                 Vec2 point{face.cx, face.cy};
                 actionFrame(InputEvent::MouseDown, point, i);
                 auto edge = actionFrame(InputEvent::MouseMove, point + Vec2{0, -35}, i);
-                auto far = actionFrame(InputEvent::MouseMove, point + Vec2{80, -80}, i);
-                check(far.pressAmount > .95f &&
+                auto farDrag = actionFrame(InputEvent::MouseMove, point + Vec2{80, -80}, i);
+                check(farDrag.pressAmount > .95f &&
                       std::abs(edge.pointerY - (edge.shapes[0].cy - face.hy)) < .15f &&
-                      far.shapes[0].stretchY > 1.0f,
+                      farDrag.shapes[0].stretchY > 1.0f,
                       "Download Clear glass button holds shine at its edge and stretches on drag");
                 auto back = actionFrame(InputEvent::MouseMove, point + Vec2{1, 2}, i);
                 check(std::abs(back.pointerX - back.shapes[0].cx - 1) < .5f &&

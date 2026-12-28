@@ -11,7 +11,7 @@ inline void runElasticScrollTests() {
     using namespace safarium;
     using namespace lg;
     auto check = [](bool good, const char* message) { if (!good) throw std::runtime_error(message); };
-    auto near = [](float a, float b, float tolerance = .01f) { return std::abs(a - b) < tolerance; };
+    auto approx = [](float a, float b, float tolerance = .01f) { return std::abs(a - b) < tolerance; };
     {
         auto event = InputEvent::signal(InputEvent::Scroll);
         event.precise = event.inferredWheelPhase = true;
@@ -54,21 +54,21 @@ inline void runElasticScrollTests() {
             }
         }
         if (!reference) reference = travel.y;
-        check(!glide.active() && near(travel.y, -80) && near(travel.y, reference) &&
-              near(travel.x * 8, -travel.y), "Wheel momentum changed with display cadence or axis");
+        check(!glide.active() && approx(travel.y, -80) && approx(travel.y, reference) &&
+              approx(travel.x * 8, -travel.y), "Wheel momentum changed with display cadence or axis");
     }
     {
         WheelGlide glide;
         glide.push(0, -40, 0);
         const float early = glide.step(.025).y;
-        check(early < 0 && early > -40 && near(early + glide.step(.5).y, -40),
+        check(early < 0 && early > -40 && approx(early + glide.step(.5).y, -40),
               "One slow notch must land precisely");
         glide.push(0, -40, 1);
         glide.push(0, -40, 1.001);
         check(glide.step(1.2).y < 0 && glide.coasting(1.2), "Missing wheel momentum");
         glide.push(0, 40, 1.21);
         const float reversed = glide.step(1.23).y;
-        check(reversed > 0 && !glide.coasting(1.23) && near(reversed + glide.step(2).y, 40) &&
+        check(reversed > 0 && !glide.coasting(1.23) && approx(reversed + glide.step(2).y, 40) &&
               !glide.active(), "Reversal kept old momentum or lost travel after a stalled frame");
     }
     auto wheel = [](ElasticScrollEngine& engine, ScrollPhase phase, float dy, double now, float dx = 0) {
@@ -104,8 +104,8 @@ inline void runElasticScrollTests() {
             return sign * surface.overscrollY();
         };
         const float reference = travel(1, 1, 1);
-        check(reference > 0 && near(travel(128, 19, -1), reference) &&
-              near(travel(256, 7, 1), reference), "Packet splits and frame pacing preserve travel");
+        check(reference > 0 && approx(travel(128, 19, -1), reference) &&
+              approx(travel(256, 7, 1), reference), "Packet splits and frame pacing preserve travel");
     }
     for (bool inferred : {true, false}) {
         ElasticScrollEngine surface;
@@ -136,7 +136,7 @@ inline void runElasticScrollTests() {
         wheel(monotonic, ScrollPhase::Ended, 0, 1.03);
         const float atRelease = monotonic.overscrollY();
         monotonic.stepAnimation(1.031);
-        check(near(atRelease, beforeRelease) && monotonic.overscrollY() <= atRelease,
+        check(approx(atRelease, beforeRelease) && monotonic.overscrollY() <= atRelease,
               "Recoil keeps the release point and never grows on the next display frame");
     }
 
@@ -172,7 +172,7 @@ inline void runElasticScrollTests() {
             check(!discrete.isElasticInteractionActive(), "A missing mouse wheel end cannot leave a held gap");
         }
         discrete.updateMetrics(metrics(400), true, 3);
-        check(!impulse(40, 3.01).consumed && near(discrete.estimatedScrollY(), 360),
+        check(!impulse(40, 3.01).consumed && approx(discrete.estimatedScrollY(), 360),
               "Discrete wheel movement inside a page stays ordinary bounded scroll");
     }
 
@@ -192,7 +192,7 @@ inline void runElasticScrollTests() {
         // A normal short pull still has exactly the original resistance.
         for (int frame = 1; frame <= 10; ++frame)
             send(ScrollPhase::Changed, -10, 1.0 + frame * .015);
-        check(near(std::abs(virtualWheel.overscrollY()), ElasticScrollEngine::hyperbolicElasticDelta(100, 800)),
+        check(approx(std::abs(virtualWheel.overscrollY()), ElasticScrollEngine::hyperbolicElasticDelta(100, 800)),
               "An inferred short wheel pull keeps the original stretch amplitude");
         send(ScrollPhase::Ended, 0, 1.21);
         virtualWheel.stepAnimation(2.0);
@@ -216,7 +216,7 @@ inline void runElasticScrollTests() {
         check(caught > live && caught <= live + .5f && !virtualWheel.isAnimatingRubberBand(),
               "A fractional delta regrabs the visible spring without a jump");
         send(ScrollPhase::Changed, 5, 3.36);
-        check(near(std::abs(virtualWheel.overscrollY()), caught - 5),
+        check(approx(std::abs(virtualWheel.overscrollY()), caught - 5),
               "Reversal retracts the visible stretch immediately");
         check(!send(ScrollPhase::Changed, 100, 3.40).consumed,
               "Reversal past the edge resumes document scrolling");
@@ -245,7 +245,7 @@ inline void runElasticScrollTests() {
             send(ScrollPhase::Changed, -float(8 - i), 5.7 + i * .025);
         const float slowed = std::abs(virtualWheel.overscrollY());
         virtualWheel.stepAnimation(5.83);
-        check(!virtualWheel.isAnimatingRubberBand() && near(std::abs(virtualWheel.overscrollY()), slowed),
+        check(!virtualWheel.isAnimatingRubberBand() && approx(std::abs(virtualWheel.overscrollY()), slowed),
               "Slowing down keeps the current stretch until release");
         send(ScrollPhase::Changed, -1, 5.84);
         check(std::abs(virtualWheel.overscrollY()) > slowed, "Small continued movements remain responsive");
@@ -274,7 +274,7 @@ inline void runElasticScrollTests() {
             }
             check(last > halfway + 1.f && last < 80, "The final half of the pull remains visible");
             send(ScrollPhase::Changed, 12, 8.27);
-            check(near(-virtualWheel.overscrollY(), last - 12), "Reversing a full pull responds immediately");
+            check(approx(-virtualWheel.overscrollY(), last - 12), "Reversing a full pull responds immediately");
             send(ScrollPhase::Changed, -1, 8.28);
             check(-virtualWheel.overscrollY() > last - 12 && -virtualWheel.overscrollY() < last - 11,
                   "Regrab retains the visible displacement of a full pull");
@@ -316,10 +316,10 @@ inline void runElasticScrollTests() {
     // ElasticScrollEngineTests: forward and inverse hyperbolic elasticity.
     for (float force : {-900.f, -300.f, -25.f, 25.f, 300.f, 900.f}) {
         const float stretch = ElasticScrollEngine::hyperbolicElasticDelta(force, 800);
-        check(near(ElasticScrollEngine::hyperbolicReboundDelta(stretch, 800), force, .02f), "Hyperbolic elasticity round-trips signed force");
+        check(approx(ElasticScrollEngine::hyperbolicReboundDelta(stretch, 800), force, .02f), "Hyperbolic elasticity round-trips signed force");
     }
-    check(near(ElasticScrollEngine::hyperbolicElasticDelta(100, 100, .55f), 35.48387f), "WebKit hyperbolic coefficient");
-    check(near(ElasticScrollEngine::hyperbolicElasticDelta(100, 100), 32.43243f), "Reduced browser edge stretch");
+    check(approx(ElasticScrollEngine::hyperbolicElasticDelta(100, 100, .55f), 35.48387f), "WebKit hyperbolic coefficient");
+    check(approx(ElasticScrollEngine::hyperbolicElasticDelta(100, 100), 32.43243f), "Reduced browser edge stretch");
     const float peak = ElasticScrollEngine::elasticDelta(0, 1600, .08);
     check(peak < -10 && std::abs(ElasticScrollEngine::elasticDelta(0, 1600, .8)) < .1f,
           "Time-domain bounce is signed and fades to zero");
@@ -328,25 +328,25 @@ inline void runElasticScrollTests() {
     ElasticScrollEngine engine;
     engine.updateMetrics(metrics(300), true, 1);
     wheel(engine, ScrollPhase::Began, 0, 1.01);
-    check(!wheel(engine, ScrollPhase::Changed, -100, 1.02).consumed && near(engine.estimatedScrollY(), 400), "Predictive estimate uses original wheel sign");
+    check(!wheel(engine, ScrollPhase::Changed, -100, 1.02).consumed && approx(engine.estimatedScrollY(), 400), "Predictive estimate uses original wheel sign");
     engine.updateMetrics(metrics(300), false, 1.025);
-    check(near(engine.estimatedScrollY(), 400), "Stale pre-event telemetry never resets estimate");
+    check(approx(engine.estimatedScrollY(), 400), "Stale pre-event telemetry never resets estimate");
     engine.updateMetrics(metrics(396), true, 1.03);
-    check(near(engine.estimatedScrollY(), 396), "Small fresh direct-touch correction resyncs estimate");
+    check(approx(engine.estimatedScrollY(), 396), "Small fresh direct-touch correction resyncs estimate");
     engine.resetImmediately();
 
     engine.updateMetrics(metrics(0), true, 2);
     wheel(engine, ScrollPhase::Began, 0, 2.01);
     check(wheel(engine, ScrollPhase::Changed, 200, 2.018).consumed && engine.overscrollY() > 10, "Direct top pull is consumed as visual stretch");
     const float pull = engine.overscrollY();
-    check(wheel(engine, ScrollPhase::Changed, -6, 2.026).consumed && near(engine.overscrollY(), pull - 6), "Same-gesture reversal unwinds the visual stretch one-to-one");
+    check(wheel(engine, ScrollPhase::Changed, -6, 2.026).consumed && approx(engine.overscrollY(), pull - 6), "Same-gesture reversal unwinds the visual stretch one-to-one");
     const auto residual = wheel(engine, ScrollPhase::Changed, -200, 2.034);
-    check(!residual.consumed && residual.residualDeltaY && near(*residual.residualDeltaY, -(200 - (pull - 6))) && near(engine.overscrollY(), 0),
+    check(!residual.consumed && residual.residualDeltaY && approx(*residual.residualDeltaY, -(200 - (pull - 6))) && approx(engine.overscrollY(), 0),
           "Crossing stretch zero forwards only the residual wheel delta");
     engine.resetImmediately();
     engine.updateMetrics(metrics(1600), true, 3);
     wheel(engine, ScrollPhase::Began, 0, 3.01);
-    check(wheel(engine, ScrollPhase::Changed, -200, 3.018).consumed && near(engine.overscrollY(), -pull), "Bottom stretch mirrors the top");
+    check(wheel(engine, ScrollPhase::Changed, -200, 3.018).consumed && approx(engine.overscrollY(), -pull), "Bottom stretch mirrors the top");
     wheel(engine, ScrollPhase::Ended, 0, 3.026);
     check(engine.isAnimatingRubberBand(), "Finger release launches spring recoil");
     engine.stepAnimation(4);
@@ -356,7 +356,7 @@ inline void runElasticScrollTests() {
     engine.updateMetrics(metrics(25), true, 5);
     wheel(engine, ScrollPhase::Began, 0, 5.01);
     auto crossing = wheel(engine, ScrollPhase::Changed, 60, 5.018);
-    check(!crossing.consumed && crossing.residualDeltaY && near(*crossing.residualDeltaY, 25) && engine.overscrollY() > 0,
+    check(!crossing.consumed && crossing.residualDeltaY && approx(*crossing.residualDeltaY, 25) && engine.overscrollY() > 0,
           "Direct crossing of root edge forwards only distance to edge");
     engine.resetImmediately();
     engine.updateMetrics(metrics(0, true), true, 6);
@@ -397,7 +397,7 @@ inline void runElasticScrollTests() {
         const float delta = top ? 50.f : -50.f;
         crossing = wheel(engine, ScrollPhase::MomentumBegan, delta, 8.21);
         check(!crossing.consumed && crossing.residualDeltaY &&
-              near(*crossing.residualDeltaY, top ? 20.f : -20.f) &&
+              approx(*crossing.residualDeltaY, top ? 20.f : -20.f) &&
               (top ? engine.overscrollY() > 0.f : engine.overscrollY() < 0.f),
               "Synchronous edge crossing forwards the bounded part and starts the bounce immediately");
         native.scrollY = top ? 0.f : native.maxScrollY();
@@ -423,12 +423,12 @@ inline void runElasticScrollTests() {
             }
             const float stretch = std::abs(engine.overscrollY());
             const auto flip = wheel(engine, ScrollPhase::Changed, -sign * (stretch + 96 + 40), 8.49);
-            check(!flip.consumed && flip.residualDeltaY && near(*flip.residualDeltaY, -sign * 96),
+            check(!flip.consumed && flip.residualDeltaY && approx(*flip.residualDeltaY, -sign * 96),
                   "Start Page must forward only the distance between edges");
             page.scrollY = sign > 0 ? 96.f : 0.f;
             engine.updateMetrics(page, true, 8.50);
             engine.stepAnimation(8.50);
-            check(near(engine.overscrollY(), -sign * ElasticScrollEngine::hyperbolicElasticDelta(40, 800)),
+            check(approx(engine.overscrollY(), -sign * ElasticScrollEngine::hyperbolicElasticDelta(40, 800)),
                   "Opposite edge must stretch in the same frame and survive the old recoil");
         }
         engine.resetImmediately();
@@ -438,7 +438,7 @@ inline void runElasticScrollTests() {
         wheel(engine, ScrollPhase::MomentumBegan, sign * 36.f, 8.61);
         engine.stepAnimation(8.63);
         auto back = wheel(engine, ScrollPhase::MomentumChanged, -sign * 130.f, 8.64);
-        check(back.residualDeltaY && near(*back.residualDeltaY, -sign * 96.f) &&
+        check(back.residualDeltaY && approx(*back.residualDeltaY, -sign * 96.f) &&
               sign * engine.overscrollY() < 0.f,
               "Reversed momentum crossing a short viewport must launch the opposite spring immediately");
 
@@ -457,8 +457,8 @@ inline void runElasticScrollTests() {
         const float remaining = 73.f + sign * engine.overscrollY();
         back = wheel(engine, ScrollPhase::Changed, -sign * (remaining + 10.f), 8.77);
         engine.stepAnimation(8.78);
-        check(!back.consumed && back.residualDeltaY && near(*back.residualDeltaY, -sign * 73.f) &&
-              near(engine.overscrollY(), -sign * ElasticScrollEngine::hyperbolicElasticDelta(10, 800)),
+        check(!back.consumed && back.residualDeltaY && approx(*back.residualDeltaY, -sign * 73.f) &&
+              approx(engine.overscrollY(), -sign * ElasticScrollEngine::hyperbolicElasticDelta(10, 800)),
               "Re-touch must preserve the visual position and cancel the detached spring");
     }
 
@@ -466,7 +466,7 @@ inline void runElasticScrollTests() {
     auto scaled = metrics(100);
     scaled.pageZoomFactor = 1.25f; scaled.pageScale = 2;
     engine.updateMetrics(scaled, true, 9);
-    check(near(engine.metrics().viewportHeight, 1000) && near(engine.estimatedScrollY(), 250) && near(engine.metrics().maxScrollY(), 5000),
+    check(approx(engine.metrics().viewportHeight, 1000) && approx(engine.estimatedScrollY(), 250) && approx(engine.metrics().maxScrollY(), 5000),
           "CSS scroll telemetry maps to physical points at browser and pinch zoom");
     engine.resetImmediately();
     engine.updateMetrics(metrics(300), true, 10);
@@ -479,7 +479,7 @@ inline void runElasticScrollTests() {
     };
     engine.triggerSpaceScroll(-1, false, false, false, 10);
     for (int frame = 1; frame < 360 && engine.isAnimatingKeyboardScroll(); ++frame) engine.stepAnimation(10 + frame / 120.);
-    check(near(total, -760, .1f) && began == 1 && ended == 1 && !engine.isAnimatingKeyboardScroll(), "Space glide reaches one WebKit page step with balanced gesture phases");
+    check(approx(total, -760, .1f) && began == 1 && ended == 1 && !engine.isAnimatingKeyboardScroll(), "Space glide reaches one WebKit page step with balanced gesture phases");
     for (bool line : {false, true}) {
         engine.resetImmediately();
         engine.updateMetrics(metrics(300), true, 10.5);
@@ -491,11 +491,11 @@ inline void runElasticScrollTests() {
         const auto middle = engine.estimatedScrollY();
         engine.stepAnimation(at + .001);
         const auto after = engine.estimatedScrollY();
-        check(middle > before && near((after - middle) / (middle - before), 1, .06f),
+        check(middle > before && approx((after - middle) / (middle - before), 1, .06f),
               "Key repeat must keep the in-flight velocity");
         engine.interruptKeyboardScroll();
         engine.stepAnimation(10.98);
-        check(near(engine.estimatedScrollY(), after), "Interrupted keyboard motion must stay stopped");
+        check(approx(engine.estimatedScrollY(), after), "Interrupted keyboard motion must stay stopped");
     }
     for (int sign : {-1, 1}) {
         const float edge = sign > 0 ? 0.f : 1600.f;
@@ -509,7 +509,7 @@ inline void runElasticScrollTests() {
             engine.stepAnimation(11.04);
             check(sign * total > (line ? 9.f : 50.f), "Keyboard scroll brakes before reaching the edge");
             engine.stepAnimation(11.10);
-            check(near(total, sign * room) && began == 1 && ended == 1 && !engine.isOverscrolling(),
+            check(approx(total, sign * room) && began == 1 && ended == 1 && !engine.isOverscrolling(),
                   "Edge crossing sends only the remaining distance and waits for the page");
             engine.updateMetrics(metrics(edge), true, 11.12);
             engine.stepAnimation(11.12);
@@ -528,7 +528,7 @@ inline void runElasticScrollTests() {
             check(sign * engine.overscrollY() > 5 && ended == 1, "A fresh key tap at the edge must bounce without a wheel event");
             engine.triggerSpaceScroll(-sign, false, false, line, 12.16);
             engine.stepAnimation(12.5);
-            check(!engine.isOverscrolling() && near(total, sign * (room - (line ? 40.f : 760.f))) &&
+            check(!engine.isOverscrolling() && approx(total, sign * (room - (line ? 40.f : 760.f))) &&
                   began == 2 && ended == 2, "The opposite key must immediately scroll away from the edge");
         }
     }
@@ -537,7 +537,7 @@ inline void runElasticScrollTests() {
     total = 0;
     engine.triggerSpaceScroll(-1, false, false, true, 13);
     engine.stepAnimation(13.14);
-    check(near(total, -40) && !engine.isAnimatingRubberBand(), "An inner scroller owns the arrow key at the document edge");
+    check(approx(total, -40) && !engine.isAnimatingRubberBand(), "An inner scroller owns the arrow key at the document edge");
     engine.updateMetrics(metrics(20), true, 13.2);
     engine.triggerSpaceScroll(1, false, false, true, 13.2);
     engine.stepAnimation(13.3);

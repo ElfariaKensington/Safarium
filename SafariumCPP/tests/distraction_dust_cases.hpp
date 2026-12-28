@@ -15,7 +15,7 @@ inline void runDistractionDustTests() {
         return frame.x >= clip.x && frame.y >= clip.y &&
             frame.right() <= clip.right() + .001f && frame.bottom() <= clip.bottom() + .001f;
     };
-    auto near = [](float a, float b) { return std::abs(a - b) <= .001f; };
+    auto approx = [](float a, float b) { return std::abs(a - b) <= .001f; };
 
     DistractionDustOverlay overlay;
     const Rect clip{0, 0, 1000, 1000};
@@ -38,8 +38,8 @@ inline void runDistractionDustTests() {
     DistractionDustOverlay seededCopy;
     seededCopy.spawnBurst(tile, 1, 8721);
     auto deterministic = seededCopy.renderFrame(clip, 1.03);
-    check(deterministic && near(early.frame.x, deterministic.frame.x) &&
-          near(early.frame.y, deterministic.frame.y) && near(early.frame.w, deterministic.frame.w) &&
+    check(deterministic && approx(early.frame.x, deterministic.frame.x) &&
+          approx(early.frame.y, deterministic.frame.y) && approx(early.frame.w, deterministic.frame.w) &&
           deterministic.visibleParticles == early.visibleParticles,
           "Seeded particle calculations are deterministic");
 
@@ -71,7 +71,7 @@ inline void runDistractionDustTests() {
     check(list.images.size() == 1 && list.images[0].image.width() > 0 &&
           list.images[0].style.layer == lg::ImageLayer::Main &&
           list.images[0].style.tint.x > 1.f && list.images[0].style.tint.w == 1.f &&
-          near(list.images[0].style.clipRect.z, clip.w), "Dust image draws above webpage on main layer, clipped before toolbar");
+          approx(list.images[0].style.clipRect.z, clip.w), "Dust image draws above webpage on main layer, clipped before toolbar");
     overlay.clearAll();
     check(!overlay.active() && overlay.particleCount() == 0, "Explicit clear removes all bursts");
 }
