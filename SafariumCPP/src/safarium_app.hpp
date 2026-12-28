@@ -9,6 +9,7 @@
 #include "browser_toolbar.hpp"
 #include "site_favicon.hpp"
 #include "toolbar_rows.hpp"
+#include "sticky_scroll_opt.hpp"
 #include "toolbar_glass_backing.hpp"
 #include "default_toolbar_reflection.hpp"
 #include "separate_strip.hpp"
@@ -136,6 +137,9 @@ struct WebTabSlot {
     bool hasDomFixedHeader = false;
     lg::Vec4 domFixedHeaderColor{};
     bool domFixedOverlay = false;
+    bool hasFullWidthOpaqueStickyHeader = false;
+    bool stickyHeaderSettled = false;
+    float pendingSettleSnapshotAt = 0.f;
     bool hasDomEdgeColor = false;
     lg::Vec4 domEdgeColor{};
     bool darkPage = false;
@@ -578,7 +582,7 @@ private:
     void dropDetachedTab(int index);
     SafariumApp* findTabDropTarget(bool pinned, int& outIndex, lg::Vec2& outLocalPoint) const;
     int singleTabDropIndex(lg::Vec2 point, bool pinned) const;
-    void setExternalTabDrop(int index, bool pinned);
+    void setExternalTabDrop(int index, bool pinned, const BrowserTab* ghostTab = nullptr, lg::Vec2 localPointer = {});
     void clearExternalTabDrop(bool animateClose = true);
     lg::Rect externalTabDropSlotRect() const;
     void transferTabToWindow(int index, SafariumApp& target, int targetIndex, lg::Vec2 localDropPoint);
@@ -909,6 +913,7 @@ private:
         std::shared_ptr<const std::vector<uint8_t>> encoded;
         std::string previewKey;
         bool saved = false;
+        float cropTopFraction = 0.0f;
     };
     void appendPage(lg::DrawList&, const lg::DrawList&, lg::Rect, lg::Vec4, float) const;
     void drawNativePreview(NativePreview, lg::ElementContext, lg::DrawList&, lg::Renderer&, float startReveal = 0.f);

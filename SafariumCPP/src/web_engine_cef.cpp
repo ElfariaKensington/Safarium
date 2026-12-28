@@ -168,7 +168,7 @@ void scheduleMacMessagePumpWork(int64_t delayMs) {
             }
         });
     if (macPumpTimer) {
-        CFRunLoopTimerSetTolerance(macPumpTimer, sec <= 0.020 ? 0.0 : std::min(0.200, sec * 0.25));
+        CFRunLoopTimerSetTolerance(macPumpTimer, sec <= 0.020 ? 0.0 : std::min(1.0, sec * 0.25));
         macTimerFireDate = due;
         if (CFRunLoopRef mainLoop = CFRunLoopGetMain()) {
             CFRunLoopAddTimer(mainLoop, macPumpTimer, kCFRunLoopCommonModes);
@@ -947,6 +947,10 @@ public:
             command_line->AppendSwitch("no-default-browser-check");
             command_line->AppendSwitch("disable-component-update");
             command_line->AppendSwitch("disable-domain-reliability");
+            command_line->AppendSwitch("disable-background-networking");
+            command_line->AppendSwitch("disable-breakpad");
+            command_line->AppendSwitch("disable-metrics");
+            command_line->AppendSwitch("disable-metrics-reporting");
             command_line->AppendSwitch("disable-backgrounding-occluded-windows");
             command_line->AppendSwitch("site-per-process");
             // Share renderer processes across same-site tabs while keeping strict
@@ -954,7 +958,7 @@ public:
             command_line->AppendSwitch("process-per-site");
             command_line->AppendSwitchWithValue("autoplay-policy", "no-user-gesture-required");
             command_line->AppendSwitchWithValue("enable-features", "ThirdPartyStoragePartitioning,PartitionedCookies,ProcessPerSiteUpToMainFrameThreshold,MainFrameProcessReuseAllowDevToolsAttached,MainFrameProcessReuseAllowIPAndLocalhost,MemoryPurgeInBackground,CompressParkableStrings,UseZstdForParkableStrings,V8CompileHints");
-            command_line->AppendSwitchWithValue("disable-features", "PrivacySandboxAdsAPIsOverride,BrowsingTopics,InterestGroupStorage,Fledge,AttributionReportingCrossAppWeb,ConversionMeasurement,OptimizationHints,InterestFeedContentSuggestions,FedCm");
+            command_line->AppendSwitchWithValue("disable-features", "PrivacySandboxAdsAPIsOverride,BrowsingTopics,InterestGroupStorage,Fledge,AttributionReportingCrossAppWeb,ConversionMeasurement,OptimizationHints,OptimizationGuideModelDownloading,InterestFeedContentSuggestions,FedCm,EnableHangWatcher,MediaRouter,BackgroundTracing,MetricsReporting");
             command_line->AppendSwitchWithValue("enable-blink-features", "CSSVideoDynamicRangeMediaQueries");
             command_line->AppendSwitchWithValue("disable-blink-features", "FedCm,WebShare,DocumentPictureInPictureAPI");
             // Load persisted MV3 extensions so chrome-extension://<id>/ popups get full chrome.* APIs
@@ -1903,6 +1907,8 @@ public:
         }
         if (!watchNativePaints_ || method != "LayerTree.layerTreeDidChange") return;
         if (paintRefreshPending_) return;
+        if (fullWidthOpaqueStickyHeader_.load(std::memory_order_acquire) &&
+            stickyHeaderSnapshotSettled_.load(std::memory_order_acquire)) return;
 
         // Fast 80ms recapture on the first paint after a quiet period (>600ms),
         // during the initial post-navigation/activation window, or while no
@@ -2079,7 +2085,8 @@ public:
             std::shared_ptr<lg::NativeImageSurface> surface;
             std::vector<uint8_t> cpuBgra;
             if (decodeAsCpuThumb) {
-                if (!decodeMacEncodedImageToBGRA(encoded.data(), encoded.size(), cpuBgra, stats) ||
+                if (!decodeMacEncodedImageToBGRA(encoded.data(), encoded.size(), cpuBgra, stats,
+                                                 viewport.cropTopFraction) ||
                     stats.width <= 0 || stats.height <= 0) {
                     failWaiters(self, queuedFollowUp);
                     return;
@@ -2130,6 +2137,9 @@ public:
                         self->hasHeadingBandSample_ = true;
                     }
                     if (stats.stdDev > 2.0f) self->hasCapturedBackgroundFrame_ = true;
+                    if (self->fullWidthOpaqueStickyHeader_.load(std::memory_order_acquire)) {
+                        self->stickyHeaderSnapshotSettled_.store(true, std::memory_order_release);
+                    }
                     observer = self->frameObserver_;
                 }
             }
@@ -2297,6 +2307,10 @@ public:
                     self->pendingSnapshotCmdId_ = id;
                     self->pendingSnapshotPageRevision_ = self->nativePageRevision_;
                     self->pendingSnapshotViewport_ = self->lastViewport_;
+                    self->pendingSnapshotViewport_.cropTopFraction =
+                        (self->nativeTopInset_ > 0 && self->heightPt_ > 0)
+                            ? float(self->nativeTopInset_) / float(self->heightPt_ + self->nativeTopInset_)
+                            : 0.0f;
                     self->pendingSnapshotThumbnailOnly_ = thumbnailOnly;
                     self->snapshotDeadline_ = std::chrono::steady_clock::now() + std::chrono::milliseconds(750);
                 } else {
@@ -3566,8 +3580,11 @@ public:
             auto channel = [&](int index) { return float(std::clamp(args->GetDouble(index), 0., 1.)); };
             const float a = args->GetSize() >= 5 ? channel(4) : 1.0f;
             const bool overlay = args->GetSize() >= 6 && args->GetBool(5);
+            const bool fullWidthOpaque = args->GetSize() >= 7 && args->GetBool(6);
+            fullWidthOpaqueStickyHeader_.store(fullWidthOpaque, std::memory_order_release);
+            stickyHeaderSnapshotSettled_.store(false, std::memory_order_release);
             if (callbacks_.onFixedHeaderColor) {
-                callbacks_.onFixedHeaderColor(hasFixed, channel(1), channel(2), channel(3), a, overlay);
+                callbacks_.onFixedHeaderColor(hasFixed, channel(1), channel(2), channel(3), a, overlay, fullWidthOpaque);
             }
             return true;
         }
@@ -4516,6 +4533,8 @@ public:
             std::lock_guard<std::mutex> lk(mu_);
             ++nativePageRevision_;
             lastViewport_ = {};
+            fullWidthOpaqueStickyHeader_.store(false, std::memory_order_release);
+            stickyHeaderSnapshotSettled_.store(false, std::memory_order_release);
             nativeReloadBoundary_ = nativeContainer_ &&
                 (transition_type & (TT_SOURCE_MASK | TT_FORWARD_BACK_FLAG)) == TT_RELOAD;
             // A queued paint of the departing page must not count as the
@@ -5676,6 +5695,8 @@ private:
     std::chrono::steady_clock::time_point snapshotDeadline_{};
     bool awaitingPaintBaseline_ = false;
     bool watchNativePaints_ = false;
+    std::atomic<bool> fullWidthOpaqueStickyHeader_{false};
+    std::atomic<bool> stickyHeaderSnapshotSettled_{false};
     std::atomic<bool> liveBackdropStreaming_{false};
     std::atomic<uint64_t> frameReleaseGen_{0};
     std::chrono::steady_clock::time_point lastPaintBurstAt_{std::chrono::steady_clock::now()};
@@ -6551,7 +6572,8 @@ public:
 
     void dragSourceEnded(int x, int y, uint32_t performedOp) override {
         if (auto b = client_->browser(); b && b->GetHost()) {
-            b->GetHost()->DragSourceEndedAt(x, y, SafariumCefClient::toCefDragOps(performedOp));
+            const int wy = y + (hasNativeChildView() ? client_->nativeTopInset() : 0);
+            b->GetHost()->DragSourceEndedAt(x, wy, SafariumCefClient::toCefDragOps(performedOp));
         }
     }
 
@@ -6658,6 +6680,11 @@ public:
             pinchUnusedAmount_ = 1.f;
             send(CEF_GESTURE_EVENT_PINCH_BEGIN, 1);
             pinchActive_ = true;
+        } else if (route == WebPinchRoute::Direct && pinchNeedsWheel_) {
+            // Crossing from overshoot back into compositor zoom must not stall
+            // waiting on main-thread wheel ACKs from an earlier WheelFirst begin.
+            pinchNeedsWheel_ = false;
+            pinchReachedZoomThreshold_ = true;
         }
         if (phase == WebPinchPhase::Update && factor > 0 && factor != 1) {
             if (!pinchReachedZoomThreshold_) {
@@ -7370,7 +7397,7 @@ void WebEngine::pumpMessageLoop() {
                 std::lock_guard<std::mutex> lk(macTimerMutex);
                 hasTimer = (macPumpTimer != nullptr && CFRunLoopTimerIsValid(macPumpTimer));
             }
-            if (!hasTimer) scheduleMacMessagePumpWork(1000);
+            if (!hasTimer) scheduleMacMessagePumpWork(10000);
         }
     }
 #else

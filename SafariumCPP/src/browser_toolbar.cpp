@@ -1200,8 +1200,15 @@ void BrowserToolbar::recomputeExternalDropTargets() {
     }
 }
 
-void BrowserToolbar::setExternalDrop(int insertionIndex, bool pinned) {
+void BrowserToolbar::setExternalDrop(int insertionIndex, bool pinned,
+                                     const BrowserTab* ghostTab, Vec2 pointer) {
     if (standaloneAddress() || tabs.empty() || visible_ <= 0) return;
+    if (ghostTab) {
+        externalDropGhostActive_ = true;
+        externalDropGhostTab_ = *ghostTab;
+        externalDropPointer_ = pointer;
+        if (reducedMotion_) externalDropGhostMorph_ = 1.f;
+    }
     const int clamped = std::clamp(insertionIndex, 0, int(tabs.size()));
     const bool entering = externalDropIndex_ < 0;
     if (!entering && externalDropIndex_ == clamped && externalDropPinned_ == pinned) return;
@@ -1218,6 +1225,9 @@ void BrowserToolbar::setExternalDrop(int insertionIndex, bool pinned) {
 }
 
 void BrowserToolbar::clearExternalDrop(bool animateClose) {
+    externalDropGhostActive_ = false;
+    externalDropGhostMorph_ = 0.f;
+    externalDropGhostTab_ = {};
     if (externalDropIndex_ < 0) return;
     if (animateClose && !reducedMotion_ && externalDropSlots_.size() == size_t(visible_)) {
         dropFromSlots_.assign(tabs.size(), {});
@@ -1230,6 +1240,11 @@ void BrowserToolbar::clearExternalDrop(bool animateClose) {
     externalDropSlot_ = {};
     externalDropSlots_.clear();
     externalDropTargets_.clear();
+}
+
+void BrowserToolbar::setExternalDropHidden(bool hidden) {
+    externalDropHidden_ = hidden;
+    if (reducedMotion_) externalDropHideMorph_ = hidden ? 1.f : 0.f;
 }
 
 Rect BrowserToolbar::externalDropSlotRect() const {
@@ -1504,6 +1519,8 @@ void BrowserToolbar::cancel() {
     dragging_ = false;
     standaloneDragCancelled_ = false;
     drag_ = {};
+    externalDropHidden_ = false;
+    externalDropHideMorph_ = 0.f;
     dragSlots_.clear();
     reorderSlots_.clear();
     dragStartWidths_.clear();
@@ -2910,6 +2927,8 @@ bool BrowserToolbar::hasActiveAnimation() const {
         toolTipDelay >= 0.f && dwell_ < toolTipDelay)
         return true;
     if (externalDropIndex_ >= 0 && externalDropSlots_ != externalDropTargets_) return true;
+    if (std::abs(externalDropGhostMorph_ - (externalDropGhostActive_ ? 1.f : 0.f)) > 1e-4f) return true;
+    if (std::abs(externalDropHideMorph_ - (externalDropHidden_ ? 1.f : 0.f)) > 1e-4f) return true;
     if (lights.visible && lightGlyphs_ > 1e-4f && lightGlyphs_ < 1.f - 1e-4f) return true;
     for (const auto* g : {&side_, &profile_, &nav_, &extensions, &leftTools_, &tools_, &privacy_}) {
         if (g->isAnimating()) return true;
@@ -3082,6 +3101,16 @@ void BrowserToolbar::tick(float dt) {
             cur = {step(cur.x, dst.x), step(cur.y, dst.y), step(cur.w, dst.w), step(cur.h, dst.h)};
         }
     }
+    if (externalDropGhostActive_) {
+        externalDropGhostMorph_ = reducedMotion_ ? 1.f : clampf(externalDropGhostMorph_ + dt / .14f, 0.f, 1.f);
+    } else if (externalDropGhostMorph_ > 0.f) {
+        externalDropGhostMorph_ = reducedMotion_ ? 0.f : clampf(externalDropGhostMorph_ - dt / .14f, 0.f, 1.f);
+    }
+    if (externalDropHidden_) {
+        externalDropHideMorph_ = reducedMotion_ ? 1.f : clampf(externalDropHideMorph_ + dt / .12f, 0.f, 1.f);
+    } else if (externalDropHideMorph_ > 0.f) {
+        externalDropHideMorph_ = reducedMotion_ ? 0.f : clampf(externalDropHideMorph_ - dt / .12f, 0.f, 1.f);
+    }
     if (!dragging_) return;
     if (reducedMotion_) {
         dragMorphElapsed_ = transition.duration;
@@ -3101,7 +3130,17 @@ void BrowserToolbar::tick(float dt) {
                 dragEdgeScrollAccum_ = 0.f;
                 first_ += pullLeft ? -1 : 1;
                 layout(width_, height_);
-                if (!dragging_) return;
+                if (externalDropGhostActive_) {
+        externalDropGhostMorph_ = reducedMotion_ ? 1.f : clampf(externalDropGhostMorph_ + dt / .14f, 0.f, 1.f);
+    } else if (externalDropGhostMorph_ > 0.f) {
+        externalDropGhostMorph_ = reducedMotion_ ? 0.f : clampf(externalDropGhostMorph_ - dt / .14f, 0.f, 1.f);
+    }
+    if (externalDropHidden_) {
+        externalDropHideMorph_ = reducedMotion_ ? 1.f : clampf(externalDropHideMorph_ + dt / .12f, 0.f, 1.f);
+    } else if (externalDropHideMorph_ > 0.f) {
+        externalDropHideMorph_ = reducedMotion_ ? 0.f : clampf(externalDropHideMorph_ - dt / .12f, 0.f, 1.f);
+    }
+    if (!dragging_) return;
                 dragSlots_ = reorderSlots_;
                 for (int j = 0; j < visible_; ++j)
                     dragStartWidths_[j] = reorderSlots_[j].w;
@@ -3922,6 +3961,66 @@ void BrowserToolbar::drawTabs(const ElementContext &c, DrawList &out, Renderer &
         }
     }
     if (dragging_) drawDrag(c, out, renderer);
+    if (externalDropIndex_ >= 0 && externalDropGhostActive_ && externalDropGhostMorph_ > 0.01f &&
+        externalDropSlot_.w > 10.f && externalDropSlot_.h > 10.f) {
+        const float pm = externalDropGhostMorph_ * externalDropGhostMorph_ * (3.f - 2.f * externalDropGhostMorph_);
+        const float pillW = std::max(28.f, externalDropSlot_.w - 5.f);
+        const float pillH = std::max(24.f, externalDropSlot_.h - 6.f);
+        const float cx = clampf(externalDropPointer_.x, track_.x + pillW * 0.5f,
+                                std::max(track_.x + pillW * 0.5f, track_.right() - pillW * 0.5f));
+        const float cy = track_.center().y;
+        Rect card{cx - pillW * 0.5f, cy - pillH * 0.5f, pillW, pillH};
+        const float liftScale = lerpf(0.92f, 1.035f, pm);
+        const ScopedPopoverTransform lift(out, {card.center(), liftScale, 1.f});
+        card = tabLiftBounds(card, liftScale);
+        auto face = c;
+        if (privateMode) face.darkMode = true;
+        drawReorderingTabGlass(face, out, card);
+        if (!out.glassOverlay.empty()) {
+            auto& g = out.glassOverlay.back();
+            g.transparency = 1.f - (1.f - g.transparency) * pm;
+        }
+        const float iconSz = 16.f;
+        const bool hasIcon = bool(externalDropGhostTab_.favicon);
+        const bool pinnedOnly = externalDropPinned_ || card.w < 56.f;
+        const Vec4 ink = toolbarInk(face, .90f * pm);
+        auto drawGhostIcon = [&](Rect iconRect) {
+            const size_t img0 = out.images.size();
+            const size_t rect0 = out.uiMainRects.size();
+            externalDropGhostTab_.favicon(face, out, iconRect, pm);
+            for (size_t j = img0; j < out.images.size(); ++j) {
+                out.images[j].style.layer = ImageLayer::Overlay;
+                out.images[j].style.opacity *= pm;
+            }
+            for (size_t j = rect0; j < out.uiMainRects.size(); ++j) {
+                auto r = out.uiMainRects[j];
+                r.fillColor.w *= pm;
+                r.borderColor.w *= pm;
+                out.uiOverlayRects.push_back(r);
+            }
+            if (out.uiMainRects.size() > rect0) out.uiMainRects.resize(rect0);
+        };
+        if (pinnedOnly) {
+            if (hasIcon) {
+                drawGhostIcon({card.center().x - iconSz * 0.5f, card.center().y - iconSz * 0.5f, iconSz, iconSz});
+            } else {
+                const std::string lbl = fitToolbarLabel(renderer, externalDropGhostTab_.title, card.w - 10.f);
+                putTextCmd(face, out, lbl, card.center().x, card.center().y, 12.f, FontWeight::Medium, ink, 1, 2,
+                           {card.x, card.y, card.w, card.h});
+            }
+        } else {
+            const float pad = 12.f;
+            float textLeft = card.x + pad;
+            if (hasIcon) {
+                drawGhostIcon({textLeft, card.center().y - iconSz * 0.5f, iconSz, iconSz});
+                textLeft += iconSz + 6.f;
+            }
+            const float availW = std::max(8.f, card.right() - pad - textLeft);
+            const std::string lbl = fitToolbarLabel(renderer, externalDropGhostTab_.title, availW);
+            putTextCmd(face, out, lbl, textLeft, card.center().y, 12.f, FontWeight::Medium, ink, 0, 2,
+                       {textLeft, card.y, availW, card.h});
+        }
+    }
 }
 
 void BrowserToolbar::drawDrag(const ElementContext &c, DrawList &out, Renderer &renderer) {
@@ -3930,7 +4029,30 @@ void BrowserToolbar::drawDrag(const ElementContext &c, DrawList &out, Renderer &
     if (drag_.outside || tabs.size() == 1) {
         detachedPreviewRelative_ = {card.x - mouse_.x, card.y - mouse_.y, card.w, card.h};
     }
+    if ((drag_.outside || tabs.size() == 1) && externalDropHideMorph_ >= 0.99f) return;
+    const size_t r0 = out.popupTarget ? out.popupTarget->uiOverlayRects.size() : out.uiOverlayRects.size();
+    const size_t i0 = out.popupTarget ? out.popupTarget->images.size() : out.images.size();
+    const size_t t0 = out.popupTarget ? out.popupTarget->texts.size() : out.texts.size();
+    if ((drag_.outside || tabs.size() == 1) && externalDropHideMorph_ > 0.f) {
+        const float pm = externalDropHideMorph_ * externalDropHideMorph_ * (3.f - 2.f * externalDropHideMorph_);
+        const float w = lerpf(card.w, std::max(28.f, dragHomeRect_.w - 5.f), pm);
+        const float h = lerpf(card.h, std::max(24.f, dragHomeRect_.h - 6.f), pm);
+        const Vec2 center = card.center();
+        card = {center.x - w * 0.5f, center.y - h * 0.5f, w, h};
+    }
     drawDragCard(c, out, renderer, down_.i, card, morph);
+    if ((drag_.outside || tabs.size() == 1) && externalDropHideMorph_ > 0.f) {
+        const float pm = externalDropHideMorph_ * externalDropHideMorph_ * (3.f - 2.f * externalDropHideMorph_);
+        const float alpha = 1.f - pm;
+        DrawList& layer = out.popupTarget ? *out.popupTarget : out;
+        for (size_t j = r0; j < layer.uiOverlayRects.size(); ++j) {
+            layer.uiOverlayRects[j].fillColor.w *= alpha;
+            layer.uiOverlayRects[j].borderColor.w *= alpha;
+            layer.uiOverlayRects[j].shadowColor.w *= alpha;
+        }
+        for (size_t j = i0; j < layer.images.size(); ++j) layer.images[j].style.opacity *= alpha;
+        for (size_t j = t0; j < layer.texts.size(); ++j) layer.texts[j].color.w *= alpha;
+    }
 }
 
 void BrowserToolbar::drawSingleTabDragPreview(const ElementContext& c, DrawList& out, Renderer& renderer,

@@ -246,8 +246,10 @@ class BrowserToolbar {
     bool dragDetached() const { return dragging_ && drag_.outside; }
     int draggedTab() const { return dragging_ ? down_.i : -1; }
     lg::Rect visualTrackRect() const { return (dragging_ && dragTrack_.w > 0.f) ? dragTrack_ : track_; }
-    void setExternalDrop(int insertionIndex, bool pinned = false);
+    void setExternalDrop(int insertionIndex, bool pinned = false,
+                         const BrowserTab* ghostTab = nullptr, lg::Vec2 pointer = {});
     void clearExternalDrop(bool animateClose = true);
+    void setExternalDropHidden(bool hidden);
     int externalDropIndex() const { return externalDropIndex_; }
     lg::Rect externalDropSlotRect() const;
     lg::Rect detachedPreviewAt(lg::Vec2 pointer) const;
@@ -421,6 +423,12 @@ class BrowserToolbar {
     lg::Rect detachedPreviewRelative_{};
     int externalDropIndex_ = -1;
     bool externalDropPinned_ = false;
+    bool externalDropGhostActive_ = false;
+    BrowserTab externalDropGhostTab_{};
+    lg::Vec2 externalDropPointer_{};
+    float externalDropGhostMorph_ = 0.f;
+    bool externalDropHidden_ = false;
+    float externalDropHideMorph_ = 0.f;
     lg::Rect externalDropSlot_{};
     std::vector<lg::Rect> externalDropSlots_, externalDropTargets_;
     void recomputeExternalDropTargets();

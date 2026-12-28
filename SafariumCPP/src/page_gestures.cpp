@@ -1071,8 +1071,10 @@ void SafariumApp::pageMagnify(const InputEvent& event) {
     ctx.pageConsumesPinchZoom = slot.viewport.consumesPinch;
     // Only compositor zoom has a predictable scale for each input event.
     ctx.nativePinchRouting = !ctx.pageConsumesPinchZoom;
+    const bool wasOvershoot = pinch_.mode() == PagePinchMode::PageOvershoot;
     ctx.currentOvershootScale = overshoot_.value;
     auto result = pinch_.handle(event,ctx,gestureTime());
+    const bool fromOvershoot = wasOvershoot && pinch_.mode() == PagePinchMode::ChromiumZoom;
     if (result.handled && slot.tab && !ctx.nativeInternalPage) {
         const float x = event.x - pane.x, y = event.y - pane.y;
         const bool ended = event.phase == ScrollPhase::Ended || event.phase == ScrollPhase::Cancelled;
@@ -1103,9 +1105,9 @@ void SafariumApp::pageMagnify(const InputEvent& event) {
 #endif
                 toolbarGlassBacking_.beginPinch(slot.frame, bp);
             }
-            // Lightbox images can zoom directly on the compositor without
-            // waiting for the feed's wheel handlers on every sample.
-            const bool direct = slot.viewport.pinchOnImage && overlay;
+            // Lightbox overlays, images, and overshoot-to-zoom reversals can zoom directly
+            // on the compositor without stalling ~250ms for the page's main-thread wheel ACK.
+            const bool direct = overlay || slot.viewport.pinchOnImage || fromOvershoot;
             const auto route = ctx.pageConsumesPinchZoom ? WebPinchRoute::PageHandled :
                 direct ? WebPinchRoute::Direct : WebPinchRoute::WheelFirst;
             if (event.phase == ScrollPhase::Began)
@@ -1116,7 +1118,7 @@ void SafariumApp::pageMagnify(const InputEvent& event) {
                                     std::clamp(1.f + result.forwardMagnification, .5f, 2.f), route);
             }
         }
-        if (ended)
+        if (ended && !pinch_.active())
             slot.tab->sendPinch(WebPinchPhase::End, x, y);
         // The compositor already received the crossing delta. Issuing a
         // second scale change while its end event is in flight can race it.

@@ -179,6 +179,7 @@ static void sxApplyNativeTopInsetRecursive(NSView* root, CGFloat inset) {
 @property (nonatomic, assign) BOOL lastDarkMode;
 @property (nonatomic, assign) BOOL lastHasFixed;
 @property (nonatomic, assign) BOOL lastOverlayOpaque;
+@property (nonatomic, assign) BOOL lastAtRest;
 @property (nonatomic, assign) float lastTopBarH;
 @property (nonatomic, assign) float lastR, lastG, lastB;
 @property (nonatomic, assign) float lastFixedR, lastFixedG, lastFixedB, lastFixedA;
@@ -527,20 +528,20 @@ static CGImageRef sxMakeBlurMaskImage(double h, double solidEnd, double fadeEnd)
     self.slotId = p.slotId;
     const BOOL visualChanged = tabChanged || !_initialized || filterChanged || sizeChanged ||
         _lastDarkMode != p.darkMode || _lastHasFixed != p.hasFixedHeader ||
-        _lastOverlayOpaque != p.overlayOpaque ||
+        _lastOverlayOpaque != p.overlayOpaque || _lastAtRest != p.atRest ||
         std::fabs(_lastR - p.r) > 0.004f || std::fabs(_lastG - p.g) > 0.004f || std::fabs(_lastB - p.b) > 0.004f ||
         (p.hasFixedHeader && (std::fabs(_lastFixedR - p.fixedR) > 0.004f ||
                               std::fabs(_lastFixedG - p.fixedG) > 0.004f ||
                               std::fabs(_lastFixedB - p.fixedB) > 0.004f ||
                               std::fabs(_lastFixedA - p.fixedA) > 0.01f));
 
-    if (!NSEqualRects(self.frame, nextFrame)) {
+    if (!NSEqualRects(self.frame, nextFrame) || self.isHidden) {
         [CATransaction begin];
         [CATransaction setDisableActions:YES];
-        self.frame = nextFrame;
+        if (!NSEqualRects(self.frame, nextFrame)) self.frame = nextFrame;
+        if (self.isHidden) self.hidden = NO;
         [CATransaction commit];
     }
-    if (self.isHidden) self.hidden = NO;
     if (!visualChanged && !wasHidden) return;
 
     // The page switches atomically. A running tint animation belongs to the outgoing tab.
@@ -617,11 +618,14 @@ static CGImageRef sxMakeBlurMaskImage(double h, double solidEnd, double fadeEnd)
             }
         }
     } else {
-        // Default Safari frosted toolbar: uniform 81% light / 84% dark veil over 18pt Gaussian + 1.65 saturate.
-        const float tr = p.darkMode ? (p.r * 0.72f + 0.0784f * 0.28f) : (p.r * 0.90f + 0.9804f * 0.10f);
-        const float tg = p.darkMode ? (p.g * 0.72f + 0.0784f * 0.28f) : (p.g * 0.90f + 0.9804f * 0.10f);
-        const float tb = p.darkMode ? (p.b * 0.72f + 0.0863f * 0.28f) : (p.b * 0.90f + 0.9882f * 0.10f);
-        const float ta = p.darkMode ? 0.84f : 0.81f;
+        // Match Safari 27: exact opaque fill on any docked full-width fixed/sticky header
+        // (including frosted headers like YouTube) or at scrollY=0, and 84% page-canvas
+        // frosted veil over the live blurred scrolling web view otherwise.
+        const bool exactSolid = p.hasFixedHeader || p.atRest;
+        const float tr = p.r;
+        const float tg = p.g;
+        const float tb = p.b;
+        const float ta = exactSolid ? 1.0f : 0.84f;
         for (int i = 0; i < 12; ++i) {
             [locs addObject:@((double)i / 11.0)];
             [cols addObject:makeSRGB(tr, tg, tb, ta)];
@@ -631,7 +635,7 @@ static CGImageRef sxMakeBlurMaskImage(double h, double solidEnd, double fadeEnd)
     if (_backdropLayer) {
         [CATransaction begin];
         [CATransaction setDisableActions:YES];
-        _backdropLayer.hidden = p.overlayOpaque;
+        _backdropLayer.hidden = p.overlayOpaque || (!p.refractive && (p.hasFixedHeader || p.atRest));
         [CATransaction commit];
     }
     if (_fallbackEffectView) {
@@ -672,6 +676,7 @@ static CGImageRef sxMakeBlurMaskImage(double h, double solidEnd, double fadeEnd)
     _lastDarkMode = p.darkMode;
     _lastHasFixed = p.hasFixedHeader;
     _lastOverlayOpaque = p.overlayOpaque;
+    _lastAtRest = p.atRest;
     _lastTopBarH = p.topBarH;
     _lastR = p.r; _lastG = p.g; _lastB = p.b;
     _lastFixedR = p.fixedR; _lastFixedG = p.fixedG; _lastFixedB = p.fixedB; _lastFixedA = p.fixedA;
@@ -1730,13 +1735,27 @@ std::shared_ptr<lg::NativeImageSurface> CefMacSurfacePool::decodeEncodedImageToS
         CIImage* ciImage = nsData ? [CIImage imageWithData:nsData] : nil;
         CGImageRef img = nullptr;
         int sw = 0, sh = 0;
+        const float cropFrac = (viewport.cropTopFraction > 0.0001f && viewport.cropTopFraction < 0.5f)
+            ? viewport.cropTopFraction : 0.0f;
+        int cropTopPx = 0;
         if (ciImage) {
             const CGRect ext = ciImage.extent;
             sw = static_cast<int>(std::lround(ext.size.width));
             sh = static_cast<int>(std::lround(ext.size.height));
+            if (cropFrac > 0.0f && sh > 2) {
+                cropTopPx = std::clamp(static_cast<int>(std::lround(double(sh) * double(cropFrac))), 0, sh - 1);
+                if (cropTopPx > 0) {
+                    const CGRect cropRect = CGRectMake(ext.origin.x, ext.origin.y,
+                                                       ext.size.width, ext.size.height - double(cropTopPx));
+                    ciImage = [[ciImage imageByCroppingToRect:cropRect]
+                        imageByApplyingTransform:CGAffineTransformMakeTranslation(-cropRect.origin.x, -cropRect.origin.y)];
+                    sh -= cropTopPx;
+                }
+            }
         }
         if (sw <= 0 || sh <= 0) {
             ciImage = nil;
+            cropTopPx = 0;
             CFDataRef data = CFDataCreateWithBytesNoCopy(kCFAllocatorDefault, bytes, static_cast<CFIndex>(length), kCFAllocatorNull);
             if (!data) return nullptr;
             NSDictionary* imgOpts = @{
@@ -1751,6 +1770,18 @@ std::shared_ptr<lg::NativeImageSurface> CefMacSurfacePool::decodeEncodedImageToS
             if (!img) return nullptr;
             sw = static_cast<int>(CGImageGetWidth(img));
             sh = static_cast<int>(CGImageGetHeight(img));
+            if (cropFrac > 0.0f && sh > 2) {
+                cropTopPx = std::clamp(static_cast<int>(std::lround(double(sh) * double(cropFrac))), 0, sh - 1);
+                if (cropTopPx > 0) {
+                    CGImageRef cropped = CGImageCreateWithImageInRect(
+                        img, CGRectMake(0, cropTopPx, sw, sh - cropTopPx));
+                    if (cropped) {
+                        CGImageRelease(img);
+                        img = cropped;
+                        sh -= cropTopPx;
+                    }
+                }
+            }
             if (sw <= 0 || sh <= 0) {
                 CGImageRelease(img);
                 return nullptr;
@@ -1834,6 +1865,18 @@ std::shared_ptr<lg::NativeImageSurface> CefMacSurfacePool::decodeEncodedImageToS
                 if (src) {
                     img = CGImageSourceCreateImageAtIndex(src, 0, (__bridge CFDictionaryRef)imgOpts);
                     CFRelease(src);
+                    if (img && cropTopPx > 0) {
+                        const int rawW = static_cast<int>(CGImageGetWidth(img));
+                        const int rawH = static_cast<int>(CGImageGetHeight(img));
+                        if (rawW == sw && rawH > cropTopPx) {
+                            CGImageRef cropped = CGImageCreateWithImageInRect(
+                                img, CGRectMake(0, cropTopPx, rawW, rawH - cropTopPx));
+                            if (cropped) {
+                                CGImageRelease(img);
+                                img = cropped;
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -2100,7 +2143,8 @@ bool downscaleMacNativeSurfaceRGBA(const lg::NativeImageSurface& surface,
 bool decodeMacEncodedImageToBGRA(const uint8_t* bytes,
                                  size_t length,
                                  std::vector<uint8_t>& outBgra,
-                                 CefSurfaceStats& outStats) {
+                                 CefSurfaceStats& outStats,
+                                 float cropTopFraction) {
     outBgra.clear();
     outStats = {};
     if (!bytes || length == 0) return false;
@@ -2119,8 +2163,20 @@ bool decodeMacEncodedImageToBGRA(const uint8_t* bytes,
         CGImageRef img = CGImageSourceCreateThumbnailAtIndex(src, 0, (__bridge CFDictionaryRef)imgOpts);
         CFRelease(src);
         if (!img) return false;
-        const int sw = static_cast<int>(CGImageGetWidth(img));
-        const int sh = static_cast<int>(CGImageGetHeight(img));
+        int sw = static_cast<int>(CGImageGetWidth(img));
+        int sh = static_cast<int>(CGImageGetHeight(img));
+        if (cropTopFraction > 0.0001f && cropTopFraction < 0.5f && sh > 2) {
+            const int cropTopPx = std::clamp(static_cast<int>(std::lround(double(sh) * double(cropTopFraction))), 0, sh - 1);
+            if (cropTopPx > 0) {
+                CGImageRef cropped = CGImageCreateWithImageInRect(
+                    img, CGRectMake(0, cropTopPx, sw, sh - cropTopPx));
+                if (cropped) {
+                    CGImageRelease(img);
+                    img = cropped;
+                    sh -= cropTopPx;
+                }
+            }
+        }
         if (sw <= 0 || sh <= 0) {
             CGImageRelease(img);
             return false;
@@ -2226,7 +2282,9 @@ void setMacNavigationCover(uintptr_t handle, const std::shared_ptr<lg::NativeIma
     if (surface && surface->nativeHandle() && container.window && !container.isHiddenOrHasHiddenAncestor) {
         surface->waitReady();
         CALayer* cover = [CALayer layer];
-        cover.frame = container.layer.bounds;
+        const CGRect b = container.layer.bounds;
+        const CGFloat inset = std::max(0, container.topContentInsetPt);
+        cover.frame = CGRectMake(b.origin.x, b.origin.y + inset, b.size.width, std::max(0.0, b.size.height - inset));
         cover.autoresizingMask = kCALayerWidthSizable | kCALayerHeightSizable;
         cover.zPosition = 1;
         cover.contents = (__bridge id)surface->nativeHandle();
@@ -2322,7 +2380,11 @@ static SXNativeToolbarBackdropView* ensureToolbarBackdropForWindow(NSWindow* win
 }
 
 bool macSupportsNativeTopContentInset() {
-    return false;
+    static const bool enabled = [] {
+        const char* v = std::getenv("SAFARIUM_EXPERIMENTAL_NATIVE_INSET");
+        return v && v[0] == '1';
+    }();
+    return enabled;
 }
 
 void setMacNativeTabTopInset(uintptr_t containerHandle, int topInsetPt) {

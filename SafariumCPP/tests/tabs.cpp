@@ -30,6 +30,7 @@
 #include "vertical_rail.hpp"
 #include "safarium_metrics.hpp"
 #include "sheet_actions.hpp"
+#include "sticky_scroll_opt.hpp"
 #include "tab_drop_window.hpp"
 #include <algorithm>
 #include <cmath>
@@ -60,6 +61,31 @@ int main(int argc, char** argv) {
     auto check = [&](bool good, const char* what) {
         if (!good) { ++failures; std::cerr << what << '\n'; }
     };
+    {
+        safarium::StickyHeaderScrollState s;
+        s.hasNativeChildView = true;
+        s.hasFullWidthOpaqueStickyHeader = true;
+        s.stickyHeaderSettled = true;
+        check(safarium::shouldSkipStickyHeaderScrollRedraw(s), "Settled full-width opaque sticky header skips scroll redraw");
+        auto unstick = s; unstick.hasFullWidthOpaqueStickyHeader = false;
+        check(!safarium::shouldSkipStickyHeaderScrollRedraw(unstick), "Unstuck or non-full-width header resumes scroll redraw");
+        auto transition = s; transition.stickyHeaderSettled = false;
+        check(!safarium::shouldSkipStickyHeaderScrollRedraw(transition), "Stick/unstick transition frame must still redraw once");
+        auto osr = s; osr.hasNativeChildView = false;
+        check(!safarium::shouldSkipStickyHeaderScrollRedraw(osr), "OSR mode never skips scroll redraw");
+        auto pinch = s; pinch.pinching = true;
+        check(!safarium::shouldSkipStickyHeaderScrollRedraw(pinch), "Pinch gesture never skips scroll redraw");
+        auto elastic = s; elastic.elasticActive = true;
+        check(!safarium::shouldSkipStickyHeaderScrollRedraw(elastic), "Elastic overscroll never skips scroll redraw");
+        auto pull = s; pull.pullRefreshActive = true;
+        check(!safarium::shouldSkipStickyHeaderScrollRedraw(pull), "Pull-to-refresh never skips scroll redraw");
+        auto zoom = s; zoom.scaleUnchanged = false;
+        check(!safarium::shouldSkipStickyHeaderScrollRedraw(zoom), "Scale change never skips scroll redraw");
+        auto horiz = s; horiz.xUnchanged = false;
+        check(!safarium::shouldSkipStickyHeaderScrollRedraw(horiz), "Horizontal scroll never skips scroll redraw");
+        auto resize = s; resize.heightUnchanged = false;
+        check(!safarium::shouldSkipStickyHeaderScrollRedraw(resize), "Viewport resize never skips scroll redraw");
+    }
 #ifndef __APPLE__
     // Metal has the equivalent native-surface case in exerciseZoomScrollFlicker.
     for (float dpr : {1.f, 1.25f, 1.5f, 2.f}) {
@@ -3555,6 +3581,36 @@ int main(int argc, char** argv) {
                                 const int activatedId = navMenu.input(ret);
                                 check(activatedId == 14 && !navMenu.isOpen() && activations == 0,
                                       "Keyboard DownArrow + Return activates Reader item id 14 via ContextMenu");
+
+                                // Cross-window external tab drop renders a real Liquid Glass pill on target toolbar.
+                                BrowserToolbar targetBar;
+                                targetBar.tabs = {
+                                    BrowserTab{"Alpha", "https://alpha.example"},
+                                    BrowserTab{"Beta", "https://beta.example"},
+                                };
+                                targetBar.selected = 0;
+                                targetBar.layout(1000.f, 52.f);
+                                BrowserTab ghost{"Dragged Tab", "https://dragged.example"};
+                                targetBar.setExternalDrop(1, false, &ghost, {500.f, 26.f});
+                                check(targetBar.hasActiveAnimation(), "Target toolbar animates external drop ghost morph");
+                                for (int step = 0; step < 12; ++step) targetBar.tick(0.016f);
+                                DrawList dropOut;
+                                ElementContext dropCtx{};
+                                dropCtx.windowActive = true;
+                                dropCtx.optRefract = 1.f;
+                                dropCtx.optBevel = 1.f;
+                                dropCtx.optBlur = 1.f;
+                                Renderer dummyRenderer;
+                                targetBar.draw(dropCtx, dropOut, dummyRenderer);
+                                check(!dropOut.glassOverlay.empty(),
+                                      "Cross-window external drop emits real Liquid Glass pill in target glassOverlay");
+                                bool foundGhostTitle = false;
+                                for (const auto& t : dropOut.texts) {
+                                    if (t.text.find("Dragged") != std::string::npos) foundGhostTitle = true;
+                                }
+                                check(foundGhostTitle, "Cross-window external drop draws dragged tab title on target pill");
+                                targetBar.clearExternalDrop(true);
+                                check(targetBar.externalDropIndex() < 0, "Clearing external drop resets target drop index");
                             }
                         }
                     }

@@ -12,6 +12,7 @@ namespace safarium {
 struct CefCaptureViewport {
     float x = 0, y = 0, scale = 0;
     float fixedHeaderHeight = 0;
+    float cropTopFraction = 0.0f;
 };
 CefCaptureViewport macCaptureViewport(const lg::NativeImageSurface& surface);
 
@@ -84,7 +85,8 @@ bool downscaleMacNativeSurfaceRGBA(const lg::NativeImageSurface& surface,
 bool decodeMacEncodedImageToBGRA(const uint8_t* bytes,
                                  size_t length,
                                  std::vector<uint8_t>& outBgra,
-                                 CefSurfaceStats& outStats);
+                                 CefSurfaceStats& outStats,
+                                 float cropTopFraction = 0.0f);
 
 uintptr_t createMacNativeTabContainer(int widthPt, int heightPt);
 void destroyMacNativeTabContainer(uintptr_t containerHandle);
@@ -110,6 +112,7 @@ struct MacToolbarBackdropParams {
     bool disableHDR = false;
     bool overlayOpaque = false;
     bool reducedMotion = false;
+    bool atRest = false;
 };
 void syncMacNativeToolbarBackdrop(uintptr_t hostWindowNumber, const MacToolbarBackdropParams& params);
 bool syncMacNativePreviewGlass(uintptr_t hostWindowNumber, lg::Rect box, bool dark);

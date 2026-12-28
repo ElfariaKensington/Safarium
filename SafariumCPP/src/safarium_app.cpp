@@ -3123,7 +3123,9 @@ Image SafariumApp::historyImage(const PageSnapshot& snapshot) const {
         CefMacSurfacePool pool;
         CefSurfaceStats stats{};
         const auto& data = *snapshot.encoded;
-        auto surface = pool.decodeEncodedImageToSurface(data.data(), data.size(), false, stats);
+        CefCaptureViewport vp{};
+        vp.cropTopFraction = snapshot.cropTopFraction;
+        auto surface = pool.decodeEncodedImageToSurface(data.data(), data.size(), false, stats, {}, vp);
         if (surface) {
             auto image = Image::fromNativeSurface(stats.width, stats.height, std::move(surface));
             if (fitsHistoryPane(image)) return image;
@@ -3151,9 +3153,11 @@ void SafariumApp::rememberTabPreview(WebTabSlot& slot) {
     const auto& frame = slot.frame;
     Image image;
     std::shared_ptr<const std::vector<uint8_t>> encoded;
+    float cropTopFraction = 0.0f;
     if (auto surface = frame.nativeSurface()) {
 #ifdef __APPLE__
         encoded = macNavigationData(*surface);
+        cropTopFraction = macCaptureViewport(*surface).cropTopFraction;
 #endif
         image = Image::fromNativeSurface(frame.width(), frame.height(), std::move(surface));
     } else {
@@ -3164,7 +3168,7 @@ void SafariumApp::rememberTabPreview(WebTabSlot& slot) {
     if (!image) return;
     std::erase_if(tabPreviews_, [&](auto& s) { return s.slot == slot.slotId; });
     tabPreviews_.push_back({slot.slotId,entry,std::move(image),{},slot.pageBackground,slot.url,
-                          NativePreview::none,std::move(encoded)});
+                          NativePreview::none,std::move(encoded),{},false,cropTopFraction});
     // Keep the newest decoded frames within the existing memory budget.
     // Like the Swift store, keep older compressed entries in memory only.
     size_t pixels = 0, bytes = 0;
@@ -5448,7 +5452,7 @@ WebTabCallbacks SafariumApp::callbacksForTab(uint64_t sid) {
     cbs.initialRefractiveGlass = settingsStore_.data().refractiveGlassToolbar;
 #ifdef __APPLE__
     cbs.initialTopInset = (cbs.preferNativeChild && !webFullscreen_ && macSupportsNativeTopContentInset())
-        ? int(std::lround(webBounds(true).y)) : 0;
+        ? int(std::lround(toolbarBackdropBottom())) : 0;
 #endif
     cbs.onFrameReady = [this] { wakeDisplay(); };
     cbs.onDevToolsAction = [this,sid](const std::string& action) {
@@ -5527,6 +5531,9 @@ WebTabCallbacks SafariumApp::callbacksForTab(uint64_t sid) {
         slot.hasDomFixedHeader = false;
         slot.domFixedHeaderColor = {};
         slot.domFixedOverlay = false;
+        slot.hasFullWidthOpaqueStickyHeader = false;
+        slot.stickyHeaderSettled = false;
+        slot.pendingSettleSnapshotAt = 0.f;
         slot.toolbarDark.reset();
         if (slot.pageIcon) {
             slot.pageIcon = {};
@@ -5925,12 +5932,39 @@ WebTabCallbacks SafariumApp::callbacksForTab(uint64_t sid) {
 #ifdef __APPLE__
         // The native child paints independently of Metal. Feed the toolbar
         // during motion, including the last viewport update when scrolling stops.
+        // Skip per-frame snapshots and UI wakeups while a settled, opaque,
+        // full-width sticky/fixed header covers the top edge.
         if (index == bar_.selected && slot.tab && slot.tab->hasNativeChildView() &&
             !webFullscreen_ && !swipe_.visuals() && !slot.isLoading &&
             (slot.viewport.x != view.x || slot.viewport.y != view.y ||
              slot.viewport.scale != view.scale || slot.viewport.height != view.height)) {
-            slot.tab->requestBackgroundSnapshot();
-            wakeDisplay();
+            const bool nativeLiveBypass = macSupportsNativeTopContentInset() && nativeLiveToolbarActive_;
+            const bool restBoundaryCrossed = nativeLiveBypass &&
+                ((slot.viewport.y <= 0.5f) != (view.y <= 0.5f));
+            StickyHeaderScrollState st;
+            st.hasNativeChildView = true;
+            st.hasFullWidthOpaqueStickyHeader = slot.hasFullWidthOpaqueStickyHeader || nativeLiveBypass;
+            st.stickyHeaderSettled = slot.stickyHeaderSettled || nativeLiveBypass;
+            st.webFullscreen = webFullscreen_;
+            st.swipeVisuals = bool(swipe_.visuals());
+            st.isLoading = slot.isLoading;
+            st.tabOverviewOpen = tabOverviewOpen_ || overviewAnimating_;
+            st.pinching = view.pinching;
+            st.pinchActive = pinch_.active();
+            st.elasticActive = elastic_.isOverscrolling() || elastic_.isElasticInteractionActive();
+            st.pullRefreshActive = pullRefresh_.isActive();
+            st.overshootActive = overshoot_.value < 0.999f || overshoot_.returning;
+            st.scaleUnchanged = std::abs(slot.viewport.scale - view.scale) < 0.001f;
+            st.heightUnchanged = std::abs(slot.viewport.height - view.height) < 0.5f;
+            st.xUnchanged = std::abs(slot.viewport.x - view.x) < 0.5f;
+            if (!shouldSkipStickyHeaderScrollRedraw(st)) {
+                slot.pendingSettleSnapshotAt = 0.f;
+                slot.tab->requestBackgroundSnapshot();
+                wakeDisplay();
+            } else {
+                if (nativeLiveBypass) slot.pendingSettleSnapshotAt = time_ + 0.18f;
+                if (restBoundaryCrossed) wakeDisplay();
+            }
         }
 #endif
         if (index == bar_.selected && !pinch_.active())
@@ -5951,22 +5985,52 @@ WebTabCallbacks SafariumApp::callbacksForTab(uint64_t sid) {
         int index = findTabIndexBySlotId(sid);
         if (index < 0 || webTabs_[index].viewport.hasInnerMetrics) return;
         auto& slot = webTabs_[index];
+        const bool xUnchanged = std::abs(slot.viewport.x - x) < 0.5f;
         slot.scrollX = slot.viewport.x = x;
         slot.viewport.y = y;
-        if (index == bar_.selected) { syncPageScroll(slot,true); wakeDisplay(); }
+        if (index == bar_.selected) {
+            syncPageScroll(slot,true);
+#ifdef __APPLE__
+            const bool nativeLiveBypass = macSupportsNativeTopContentInset() && nativeLiveToolbarActive_;
+#else
+            const bool nativeLiveBypass = false;
+#endif
+            StickyHeaderScrollState st;
+            st.hasNativeChildView = slot.tab && slot.tab->hasNativeChildView();
+            st.hasFullWidthOpaqueStickyHeader = slot.hasFullWidthOpaqueStickyHeader || nativeLiveBypass;
+            st.stickyHeaderSettled = slot.stickyHeaderSettled || nativeLiveBypass;
+            st.webFullscreen = webFullscreen_;
+            st.swipeVisuals = bool(swipe_.visuals());
+            st.isLoading = slot.isLoading;
+            st.tabOverviewOpen = tabOverviewOpen_ || overviewAnimating_;
+            st.pinchActive = pinch_.active();
+            st.elasticActive = elastic_.isOverscrolling() || elastic_.isElasticInteractionActive();
+            st.pullRefreshActive = pullRefresh_.isActive();
+            st.overshootActive = overshoot_.value < 0.999f || overshoot_.returning;
+            st.xUnchanged = xUnchanged;
+            if (!shouldSkipStickyHeaderScrollRedraw(st)) wakeDisplay();
+        }
     };
     cbs.onPageBackground = [this,sid](float r,float g,float b) {
         int index = findTabIndexBySlotId(sid);
         if (index >= 0) { webTabs_[index].pageBackground = Vec4::rgba(r,g,b,1); wakeDisplay(); }
     };
-    cbs.onFixedHeaderColor = [this, sid](bool hasFixed, float r, float g, float b, float a, bool overlay) {
+    cbs.onFixedHeaderColor = [this, sid](bool hasFixed, float r, float g, float b, float a, bool overlay, bool fullWidthOpaqueTop) {
         int index = findTabIndexBySlotId(sid);
         if (index < 0 || index >= int(webTabs_.size())) return;
         auto& slot = webTabs_[index];
         slot.hasDomFixedHeader = hasFixed;
         slot.domFixedHeaderColor = hasFixed ? Vec4::rgba(r, g, b, a) : Vec4{};
         slot.domFixedOverlay = overlay;
-        if (index == bar_.selected) wakeDisplay();
+        slot.hasFullWidthOpaqueStickyHeader = fullWidthOpaqueTop;
+        slot.stickyHeaderSettled = false;
+        if (index == bar_.selected) {
+#ifdef __APPLE__
+            if (slot.tab && slot.tab->hasNativeChildView() && !webFullscreen_ && !swipe_.visuals() && !slot.isLoading)
+                slot.tab->requestBackgroundSnapshot();
+#endif
+            wakeDisplay();
+        }
     };
     cbs.onEdgeContentColor = [this, sid](bool hasEdge, float r, float g, float b) {
         int index = findTabIndexBySlotId(sid);
@@ -6686,20 +6750,22 @@ int SafariumApp::singleTabDropIndex(Vec2 point, bool pinned) const {
     return end;
 }
 
-void SafariumApp::setExternalTabDrop(int index, bool pinned) {
+void SafariumApp::setExternalTabDrop(int index, bool pinned, const BrowserTab* ghostTab, Vec2 localPointer) {
     if (railWidth_ > 0) {
         verticalRail_.setExternalDrop(index);
     } else if (stripHeight_ > 0) {
         separateStrip_.setExternalDrop(index);
     } else {
-        bar_.setExternalDrop(index, pinned);
+        bar_.setExternalDrop(index, pinned, ghostTab, localPointer);
     }
+    wakeDisplay();
 }
 
 void SafariumApp::clearExternalTabDrop(bool animateClose) {
     verticalRail_.clearExternalDrop();
     separateStrip_.clearExternalDrop();
     bar_.clearExternalDrop(animateClose);
+    wakeDisplay();
 }
 
 Rect SafariumApp::externalTabDropSlotRect() const {
@@ -6761,6 +6827,7 @@ void SafariumApp::syncCrossWindowTabDrag() {
 
     if (dragIndex < 0 || dragIndex >= int(bar_.tabs.size())) {
         clearHoveredDropTarget(true);
+        bar_.setExternalDropHidden(false);
         return;
     }
     int targetIndex = -1;
@@ -6770,9 +6837,11 @@ void SafariumApp::syncCrossWindowTabDrag() {
         if (hoveredDropTarget_ && hoveredDropTarget_ != target)
             hoveredDropTarget_->clearExternalTabDrop(true);
         hoveredDropTarget_ = target;
-        target->setExternalTabDrop(targetIndex, pinned);
+        target->setExternalTabDrop(targetIndex, pinned, &bar_.tabs[dragIndex], localPt);
+        bar_.setExternalDropHidden(true);
     } else {
         clearHoveredDropTarget(true);
+        bar_.setExternalDropHidden(false);
     }
 }
 
@@ -9382,7 +9451,7 @@ void SafariumApp::resizeWebTabs() {
     const Rect full = fullWebBounds(true);
     const int targetNativeInset = [&]() {
 #ifdef __APPLE__
-        return (!webFullscreen_ && macSupportsNativeTopContentInset()) ? int(std::lround(web.y)) : 0;
+        return (!webFullscreen_ && macSupportsNativeTopContentInset()) ? int(std::lround(toolbarBackdropBottom())) : 0;
 #else
         return 0;
 #endif
@@ -10118,6 +10187,14 @@ void SafariumApp::tick(float dt) {
         }
     }
 #ifdef __APPLE__
+    if (bar_.selected >= 0 && bar_.selected < int(webTabs_.size())) {
+        auto& activeSlot = webTabs_[bar_.selected];
+        if (activeSlot.pendingSettleSnapshotAt > 0.f && time_ >= activeSlot.pendingSettleSnapshotAt) {
+            activeSlot.pendingSettleSnapshotAt = 0.f;
+            if (activeSlot.tab && activeSlot.tab->hasNativeChildView() && !activeSlot.isLoading)
+                activeSlot.tab->requestBackgroundSnapshot();
+        }
+    }
     if (tabWindowHandle_ != 0) {
         const bool nativeFs = safarium::macWindowIsFullScreen(tabWindowHandle_);
         const bool allowFsToolbar = windowCfg_.macOSNativeWindowButtons && !webFullscreen_;
@@ -13721,6 +13798,9 @@ void SafariumApp::drawWebView(const ElementContext& ctx, DrawList& out, std::opt
         if (webR.x > 0.5f) {
             out.backdropRects.push_back(makeRectCmd(ctx, {0.f, 0.f, webR.x, vpH_}, 0.f, sideColor));
         }
+        if (webR.y > 0.5f && webR.w > 0.5f) {
+            out.backdropRects.push_back(makeRectCmd(ctx, {webR.x, 0.f, webR.w, webR.y}, 0.f, sideColor));
+        }
         if (webR.right() < vpW_ - 0.5f) {
             out.backdropRects.push_back(makeRectCmd(ctx, {webR.right(), 0.f, vpW_ - webR.right(), vpH_}, 0.f, bgColor));
         }
@@ -13894,12 +13974,14 @@ void SafariumApp::drawWebView(const ElementContext& ctx, DrawList& out, std::opt
                 !webFullscreen_ && !swipe_.visuals() && !slot.failure.error();
             const bool useNativeTopInset = nativeChild && !webFullscreen_ && macSupportsNativeTopContentInset();
             if (nativeChild && slot.tab) {
-                const int targetInset = useNativeTopInset ? int(std::lround(webBounds(true).y)) : 0;
+                const int targetInset = useNativeTopInset ? int(std::lround(toolbarBackdropBottom())) : 0;
                 slot.tab->setNativeTopContentInset(targetInset, settingsStore_.data().refractiveGlassToolbar);
             }
             const int nativeTopInset = (useNativeTopInset && slot.tab) ? slot.tab->nativeTopContentInset() : 0;
             const bool useLiveNativeToolbar = useNativeTopInset && drawChrome && !holdReloadCover &&
                 !holdOverviewExitCover && !swipe_.visuals() && !slot.failure.error() &&
+                !findBarOpen_ && !findBarHiding_ && pageBannerBounds().h <= 0.5f &&
+                !zooming &&
                 !tabOverviewOpen_ && !overviewAnimating_ && overviewCardProgress_ <= 0.002f;
 #else
             const bool holdOverviewExitCover = false;
@@ -14227,7 +14309,8 @@ void SafariumApp::drawWebView(const ElementContext& ctx, DrawList& out, std::opt
                 const float rawSeam = webR.y + shiftY;
                 const float seam = nativeChild ? std::min(webR.y, rawSeam) : rawSeam;
                 const float uncovered = seam - visibleRows * .5f;
-                if (!videoColor && !magnified && uncovered > 0.f && (fixedH > 0 || count >= display)) {
+                if (!videoColor && !magnified && uncovered > 0.f && (fixedH > 0 || count >= display) &&
+                    (slot.hasDomFixedHeader || slot.pageBackground.w <= 0.f || overlayActive)) {
                     const auto* origin = (fixedH == 0 && visibleRows) ? rows + (depth - visibleRows) * stride : pixels.data();
                     const int originRows = (fixedH == 0 && visibleRows) ? visibleRows : pixelHeight;
                     chromeColor = documentTopColors(origin, width, originRows, pageBg, 0.f, history.headerColors);
@@ -14276,15 +14359,19 @@ void SafariumApp::drawWebView(const ElementContext& ctx, DrawList& out, std::opt
             } else if (keepEdge) {
                 chromeColor = edgeColor.displayed;
             } else if (!webFullscreen_) {
-                if (useLiveNativeToolbar && !videoColor) {
-                    if (slot.hasDomFixedHeader) {
-                        const float a = std::clamp(slot.domFixedHeaderColor.w, 0.f, 1.f);
-                        chromeColor = Vec4::rgba(
-                            slot.domFixedHeaderColor.x * a + pageBg.x * (1.f - a),
-                            slot.domFixedHeaderColor.y * a + pageBg.y * (1.f - a),
-                            slot.domFixedHeaderColor.z * a + pageBg.z * (1.f - a),
-                            1.f);
-                    } else if (slot.hasDomEdgeColor) {
+                if (slot.hasDomFixedHeader && !videoColor) {
+                    const float a = std::clamp(slot.domFixedHeaderColor.w, 0.f, 1.f);
+                    chromeColor = Vec4::rgba(
+                        slot.domFixedHeaderColor.x * a + pageBg.x * (1.f - a),
+                        slot.domFixedHeaderColor.y * a + pageBg.y * (1.f - a),
+                        slot.domFixedHeaderColor.z * a + pageBg.z * (1.f - a),
+                        1.f);
+                } else if (slot.pageBackground.w > 0.f && !videoColor && !overlayActive) {
+                    // Match Safari 27: only solid fixed/sticky headers color the toolbar;
+                    // gradient headers and ordinary scrolled content keep the page-canvas veil.
+                    chromeColor = pageBg;
+                } else if (useLiveNativeToolbar && !videoColor) {
+                    if (slot.hasDomEdgeColor && !overlayActive) {
                         chromeColor = slot.domEdgeColor;
                     } else {
                         chromeColor = webTopEdgeColor(presentedFrame, pageBg, 0.f, holdReloadCover ? 0 : slotDirtyMinY,
@@ -14329,6 +14416,9 @@ void SafariumApp::drawWebView(const ElementContext& ctx, DrawList& out, std::opt
                 edgeColor.displayed = nativeChild ? chromeColor : pageFill;
                 topColor = chromeColor;
                 out.backdropRects[chromeIndex].fillColor = edgeColor.displayed;
+                if (slot.hasFullWidthOpaqueStickyHeader && !slot.isLoading && !holdReloadCover) {
+                    slot.stickyHeaderSettled = true;
+                }
             }
             // During a bottom bounce the off-screen frame supplies the pixels
             // behind compact refractive glass. Native children own their inset.
@@ -14340,27 +14430,44 @@ void SafariumApp::drawWebView(const ElementContext& ctx, DrawList& out, std::opt
 #ifdef __APPLE__
             if (nativeChild) {
                 const float insetF = float(nativeTopInset);
-                const Rect nativeClip = useNativeTopInset
-                    ? Rect{webR.x, 0.f, webR.w, webR.bottom()}
-                    : frameClip;
                 const float nativeTopY = webR.y - insetF;
-                const float nativeLayoutH = webR.h + insetF;
+                const float nativeLayoutW = slot.lastResizeW > 0 ? float(slot.lastResizeW) : webR.w;
+                const float nativeLayoutH = (slot.lastResizeH > 0 ? float(slot.lastResizeH) : webR.h) + insetF;
                 const Rect nativeDest{
                     webR.x + (overshootAnchor_.x - webR.x) * (1.f - scale),
                     nativeTopY + shiftY + (overshootAnchor_.y - nativeTopY) * (1.f - scale),
-                    webR.w * scale,
+                    nativeLayoutW * scale,
                     nativeLayoutH * scale
                 };
+                Rect nativeClip = useLiveNativeToolbar
+                    ? Rect{webR.x, 0.f, webR.w, webR.bottom()}
+                    : frameClip;
+                const bool clipShiftPunchout = insetF > 0.5f && (!useLiveNativeToolbar || shiftY > 0.25f || scale < 0.999f);
+                if (clipShiftPunchout) {
+                    // Keep the native underlay anchored at frameClip (y = webR.y) with opaque pageBg
+                    // so CoreAnimation vs Metal frame lag during pull-to-refresh or pinch overshoot
+                    // can never expose a transparent seam at the moving content edge.
+                    nativeClip = frameClip;
+                }
                 if (holdReloadCover || holdOverviewExitCover) {
                     // Keep the native CEF child sized and alive behind Metal while
                     // Metal covers the white reload/overview-exit flash with the last good frame.
-                    const Rect layout{nativeDest.x, nativeDest.y, webR.w, nativeLayoutH};
+                    const Rect layout{nativeDest.x, nativeDest.y, nativeLayoutW, nativeLayoutH};
                     slot.tab->syncNativeChildView(tabWindowHandle_, nativeClip, layout,
                                                   nativeClip.w > .5f && nativeClip.h > .5f, pageBg, scale);
                 } else {
                     punchedNative = presentNativePage(*slot.tab, nativeClip, nativeDest,
-                                                      webR.w, nativeLayoutH, scale, pageBg,
-                                                      useLiveNativeToolbar);
+                                                      nativeLayoutW, nativeLayoutH, scale, pageBg,
+                                                      useLiveNativeToolbar && !clipShiftPunchout);
+                    if (punchedNative && clipShiftPunchout) {
+                        const float contentLeft = std::max(frameClip.x, nativeDest.x);
+                        const float contentRight = std::min(frameClip.right(), nativeDest.right());
+                        const float contentTop = std::max(frameClip.y, nativeDest.y + insetF * scale);
+                        const float contentBottom = std::min(frameClip.bottom(), nativeDest.bottom());
+                        out.underlayPunchoutRect = {contentLeft, contentTop,
+                                                    std::max(0.f, contentRight - contentLeft),
+                                                    std::max(0.f, contentBottom - contentTop)};
+                    }
                     if (punchedNative && useLiveNativeToolbar) {
                         nativeLiveToolbarActive_ = true;
                         nativeLiveToolbarOverlay_ = overlayActive;
@@ -14402,7 +14509,7 @@ void SafariumApp::drawWebView(const ElementContext& ctx, DrawList& out, std::opt
                 out.backdropRects.back().fillColor = pageBg;
             }
             const bool useNativeTopInset = !webFullscreen_ && macSupportsNativeTopContentInset();
-            const int targetInset = useNativeTopInset ? int(std::lround(webBounds(true).y)) : 0;
+            const int targetInset = useNativeTopInset ? int(std::lround(toolbarBackdropBottom())) : 0;
             slot.tab->setNativeTopContentInset(targetInset, settingsStore_.data().refractiveGlassToolbar);
             const int nativeTopInset = useNativeTopInset ? slot.tab->nativeTopContentInset() : 0;
             const float insetF = float(nativeTopInset);
@@ -16578,7 +16685,8 @@ void SafariumApp::buildDrawList(DrawList& out, Renderer& renderer) {
     bar_.nativeToolbarBackdrop = useNativeLiveToolbar;
 #ifdef __APPLE__
     if (useNativeLiveToolbar) {
-        const auto& activeSlot = webTabs_[sampleIdx];
+        auto& activeSlot = webTabs_[sampleIdx];
+        if (activeSlot.hasFullWidthOpaqueStickyHeader) activeSlot.stickyHeaderSettled = true;
         const Rect cb = contentBounds();
         const float topBarH = toolbarBackdropBottom();
         MacToolbarBackdropParams params;
@@ -16601,6 +16709,9 @@ void SafariumApp::buildDrawList(DrawList& out, Renderer& renderer) {
         params.disableHDR = toolbarPrefs.disableToolbarGlassHDR;
         params.overlayOpaque = nativeLiveToolbarOverlay_;
         params.reducedMotion = prefersReducedMotion();
+        params.atRest = !activeSlot.readerMode && !activeSlot.hasDomFixedHeader &&
+            !activeSlot.domFixedOverlay && !activeSlot.viewport.viewportOverlay &&
+            activeSlot.pageBackground.w > 0.f && activeSlot.viewport.y <= 0.5f;
         syncMacNativeToolbarBackdrop(tabWindowHandle_, params);
         const Vec4 sideTint = refractiveGlass
             ? (toolbarCtx.darkMode ? Vec4::hex(0x1c1c1e, .10f) : Vec4::hex(0xededf0, .06f))
@@ -16636,8 +16747,22 @@ void SafariumApp::buildDrawList(DrawList& out, Renderer& renderer) {
             if (refractiveGlass) {
                 tint = toolbarCtx.darkMode ? Vec4::hex(0x1c1c1e, .10f) : Vec4::hex(0xededf0, .06f);
             } else {
-                tint = toolbarReflection_.active() ? toolbarReflection_.fill()
-                    : DefaultToolbarReflection::tint(topColor, toolbarCtx.darkMode);
+                const WebTabSlot* webSlot = (sampleIdx >= 0 && sampleIdx < int(webTabs_.size())) ? &webTabs_[sampleIdx] : nullptr;
+                const bool exactOpaqueHeader = webSlot && !webSlot->readerMode && webSlot->hasDomFixedHeader;
+                const bool exactRestCanvas = webSlot && !webSlot->readerMode && !webSlot->hasDomFixedHeader &&
+                    !webSlot->domFixedOverlay && !webSlot->viewport.viewportOverlay &&
+                    webSlot->pageBackground.w > 0.f && webSlot->viewport.y <= 0.5f;
+                const bool scrolledCanvasVeil = webSlot && !webSlot->readerMode && !webSlot->hasDomFixedHeader &&
+                    !webSlot->domFixedOverlay && !webSlot->viewport.viewportOverlay &&
+                    webSlot->pageBackground.w > 0.f && webSlot->viewport.y > 0.5f;
+                if (exactOpaqueHeader || exactRestCanvas) {
+                    tint = Vec4::rgba(topColor.x, topColor.y, topColor.z, 1.0f);
+                } else if (scrolledCanvasVeil) {
+                    tint = Vec4::rgba(topColor.x, topColor.y, topColor.z, 0.84f);
+                } else {
+                    tint = toolbarReflection_.active() ? toolbarReflection_.fill()
+                        : DefaultToolbarReflection::tint(topColor, toolbarCtx.darkMode);
+                }
             }
             drawChrome(tint, barFade);
         } else if (sampleIsStart) {
@@ -16656,6 +16781,21 @@ void SafariumApp::buildDrawList(DrawList& out, Renderer& renderer) {
             const float alpha = refractiveGlass ? .08f : (wallpaper ? .24f : .18f);
             Vec4 tint = (wallpaper && ctx.darkMode) ? Vec4::hex(0x1c1c1e, alpha) : Vec4::hex(0xdfdfe1, alpha);
             drawChrome(tint, fade);
+        }
+    }
+    if (!webFullscreen_ && overviewBlend < 0.995f && !findBarOpen_ && !findBarHiding_) {
+        const Rect cb = contentBounds();
+        const float topBarH = toolbarBackdropBottom();
+        const WebTabSlot* webSlot = (sampleIsWeb && sampleIdx >= 0 && sampleIdx < int(webTabs_.size()))
+            ? &webTabs_[sampleIdx] : nullptr;
+        const bool seamlessWebTop = webSlot && !webSlot->readerMode &&
+            (webSlot->hasDomFixedHeader || webSlot->viewport.y <= 0.5f) &&
+            !bar_.favoritesBarVisible && stripHeight_ <= 0.5f;
+        if (topBarH > 1.f && !seamlessWebTop) {
+            const float lineAlpha = (toolbarCtx.darkMode ? 0.08f : 0.10f) * (1.0f - overviewBlend);
+            const Vec4 lineCol = toolbarCtx.darkMode ? Vec4::hex(0xffffff, lineAlpha)
+                                                     : Vec4::hex(0x000000, lineAlpha);
+            out.uiMainRects.push_back(makeRectCmd(toolbarCtx, {cb.x, topBarH - 0.5f, cb.w, 0.5f}, 0.f, lineCol));
         }
     }
     if (stripHeight_) separateStrip_.draw(toolbarCtx,out,renderer,bar_);

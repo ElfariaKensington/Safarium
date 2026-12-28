@@ -616,6 +616,7 @@ class SXTelemetryV8Handler : public CefV8Handler {
       args->SetDouble(3, arguments[3]->GetDoubleValue());
       args->SetDouble(4, arguments.size() >= 5 ? arguments[4]->GetDoubleValue() : 1.0);
       args->SetBool(5, arguments.size() >= 6 && arguments[5]->GetBoolValue());
+      args->SetBool(6, arguments.size() >= 7 && arguments[6]->GetBoolValue());
       frame_->SendProcessMessage(PID_BROWSER, msg);
       return true;
     }
@@ -3496,20 +3497,23 @@ class SXHelperApp : public CefApp,
         // and reports its RGB color so Safarium can switch the toolbar gradient to that fixed bar color.
         (function installReadOnlyFixedHeaderDetector() {
           let lastKey = '';
+          let lastHasFixed = false;
           let lastPageBgKey = '';
           let lastEdgeKey = '';
           let lastEdgeProbeAt = -Infinity;
           let lastEdgeRGB = null;
-          function notify(hasFixed, rgb, overlay = false) {
+          function notify(hasFixed, rgb, overlay = false, fullWidthOpaqueTop = false, opaqueHeight = 0) {
             const a = (rgb && rgb.length > 3) ? rgb[3] : 1;
-            const key = overlay ? 'overlay' : hasFixed && rgb ? ('1:' + rgb[0] + ',' + rgb[1] + ',' + rgb[2] + ',' + a.toFixed(2)) : '0';
+            const fwKey = fullWidthOpaqueTop ? ('|fw:' + Math.round(opaqueHeight)) : '|fw:0';
+            const key = (overlay ? 'overlay' : hasFixed && rgb ? ('1:' + rgb[0] + ',' + rgb[1] + ',' + rgb[2] + ',' + a.toFixed(2)) : '0') + fwKey;
             if (key === lastKey) return;
             lastKey = key;
+            lastHasFixed = !!(hasFixed && rgb && !overlay);
             if (typeof reportFixedHeader === 'function') {
               if (hasFixed && rgb) {
-                reportFixedHeader(true, rgb[0] / 255, rgb[1] / 255, rgb[2] / 255, a);
+                reportFixedHeader(true, rgb[0] / 255, rgb[1] / 255, rgb[2] / 255, a, false, !!fullWidthOpaqueTop);
               } else {
-                reportFixedHeader(false, 0, 0, 0, 0, overlay);
+                reportFixedHeader(false, 0, 0, 0, 0, overlay, !!fullWidthOpaqueTop);
               }
             }
           }
@@ -3743,6 +3747,68 @@ class SXHelperApp : public CefApp,
             return scanKids(el.children) || (el.shadowRoot ? scanKids(el.shadowRoot.children) : null);
           }
 
+          function isOpaqueGradientImage(bgImg) {
+            if (!bgImg || bgImg === 'none') return false;
+            if (!/^(?:repeating-)?(?:linear|radial|conic)-gradient\(/i.test(bgImg.trim())) return false;
+            if (/\btransparent\b/i.test(bgImg)) return false;
+            const rgbaMatches = bgImg.matchAll(/(?:rgba|hsla)\([^)]*,\s*([\d.]+%?)\s*\)/gi);
+            for (const m of rgbaMatches) {
+              const raw = m[1];
+              const v = raw.endsWith('%') ? parseFloat(raw) / 100 : parseFloat(raw);
+              if (isNaN(v) || v < 0.98) return false;
+            }
+            const slashMatches = bgImg.matchAll(/\/\s*([\d.]+%?)\s*\)/g);
+            for (const m of slashMatches) {
+              const raw = m[1];
+              const v = raw.endsWith('%') ? parseFloat(raw) / 100 : parseFloat(raw);
+              if (isNaN(v) || v < 0.98) return false;
+            }
+            return true;
+          }
+
+          function hasOpaqueFullWidthFillDeep(el, vw, barTop, depth) {
+            if (!el || depth > 5) return false;
+            let cs;
+            try { cs = window.getComputedStyle(el); } catch (_) { return false; }
+            if (!hasUnclippedVisualBox(cs) || !hasSquareTopCorners(cs)) return false;
+            if (parseFloat(cs.opacity || '1') < 0.98) return false;
+            const checkOpaqueStyle = function(st) {
+              if (!st || !hasFullEdgeBackgroundBox(st)) return false;
+              const bf = (st.backdropFilter && st.backdropFilter !== 'none') ||
+                         (st.webkitBackdropFilter && st.webkitBackdropFilter !== 'none');
+              const rgba = parseBgRGBA(st.backgroundColor);
+              if (rgba && bf && rgba[3] >= 0.72) return true;
+              if (bf) return false;
+              if (rgba && rgba[3] >= 0.98) return true;
+              if (isOpaqueGradientImage(st.backgroundImage)) return true;
+              return false;
+            };
+            if (checkOpaqueStyle(cs)) return true;
+            try {
+              const beforeSt = window.getComputedStyle(el, '::before');
+              if (isFullWidthBackdropPseudo(beforeSt, vw) && checkOpaqueStyle(beforeSt)) return true;
+              const afterSt = window.getComputedStyle(el, '::after');
+              if (isFullWidthBackdropPseudo(afterSt, vw) && checkOpaqueStyle(afterSt)) return true;
+            } catch (_) {}
+            const scanKids = function(list) {
+              if (!list) return false;
+              for (let i = 0; i < list.length && i < 16; i++) {
+                const k = list[i];
+                if (!k || k.nodeType !== 1) continue;
+                let kcs;
+                try { kcs = window.getComputedStyle(k); } catch (_) { kcs = null; }
+                const isContents = kcs && kcs.display === 'contents';
+                if (!isContents) {
+                  const kr = k.getBoundingClientRect();
+                  if (kr.left > 1.5 || kr.right < vw - 1.5 || kr.height < 24 || kr.top > barTop + 1.5 || kr.bottom < barTop + 26) continue;
+                }
+                if (hasOpaqueFullWidthFillDeep(k, vw, barTop, depth + 1)) return true;
+              }
+              return false;
+            };
+            return scanKids(el.children) || (el.shadowRoot ? scanKids(el.shadowRoot.children) : false);
+          }
+
           function isQualifyingFixedBar(node, vw, vh, barTop, surface) {
             if (!node || node === document.body || node === document.documentElement) return null;
             const tag = node.tagName;
@@ -3785,6 +3851,10 @@ class SXHelperApp : public CefApp,
               surface.columnNode = node;
               surface.columnRect = rect;
               return rgba;
+            }
+            if (!inset && hasOpaqueFullWidthFillDeep(node, vw, barTop, 0)) {
+              surface.fullWidthOpaqueNodes.add(node);
+              surface.fullWidthOpaqueHeight = Math.max(surface.fullWidthOpaqueHeight, rect.height);
             }
             return extractOpaqueColorDeep(node, vw, barTop, 0);
           }
@@ -3923,16 +3993,18 @@ class SXHelperApp : public CefApp,
               // 3. The bar and any exposed column margins agree across the seam.
               // A full-width bar and its ancestors appear at every probe point.
               // Reuse their layout/style result for this pass only.
-              const surface = { overlay: false };
+              const surface = { overlay: false, fullWidthOpaqueNodes: new Set(), fullWidthOpaqueHeight: 0 };
               let column = null;
               const barColors = new Map();
               const probeMatches = [];
               let failed = outsideViewport;
-              for (let yi = 0; yi < probeYs.length && !failed; yi++) {
-                for (let xi = 0; xi < probeXs.length && !failed; xi++) {
+              let fullWidthOpaqueFailed = outsideViewport;
+              for (let yi = 0; yi < probeYs.length && (!failed || !fullWidthOpaqueFailed); yi++) {
+                for (let xi = 0; xi < probeXs.length && (!failed || !fullWidthOpaqueFailed); xi++) {
                   const stack = [];
                   collectStack(document, probeXs[xi], probeYs[yi], 0, stack, new Set());
                   let hitRGB = null;
+                  let hitFullWidthOpaque = false;
                   const seen = new Set();
                   for (let j = 0; j < stack.length && j < 40; j++) {
                     const topEl = stack[j];
@@ -3940,19 +4012,23 @@ class SXHelperApp : public CefApp,
                     let node = topEl;
                     let foundBar = null;
                     let foundRGB = null;
+                    let foundFullWidthOpaque = false;
                     for (let hop = 0; hop < 16 && node && node !== document.body && node !== document.documentElement; hop++) {
                       if (!seen.has(node)) {
                         seen.add(node);
                         if (!barColors.has(node)) barColors.set(node, isQualifyingFixedBar(node, vw, vh, barTop, surface));
                         const rgba = barColors.get(node);
+                        if (surface.fullWidthOpaqueNodes.has(node)) foundFullWidthOpaque = true;
                         if (rgba) {
                           foundBar = node;
                           foundRGB = rgba;
                           break;
                         }
+                        if (foundFullWidthOpaque) break;
                       }
                       node = node.parentElement || (node.getRootNode && node.getRootNode().host) || null;
                     }
+                    if (foundFullWidthOpaque) hitFullWidthOpaque = true;
                     if (foundBar && foundRGB) {
                       if (hasConflictingTopChildPaint(topEl, foundBar, foundRGB, vw, barTop)) {
                         break;
@@ -3961,6 +4037,7 @@ class SXHelperApp : public CefApp,
                       hitRGB = foundRGB;
                       break;
                     }
+                    if (foundFullWidthOpaque) break;
                     // Front-to-back occlusion guard: only an opaque non-bar surface actually touching the bar's
                     // top seam (`tr.top <= barTop + 2`) occludes the top edge; interior header controls sit lower.
                     const tr = topEl.getBoundingClientRect();
@@ -3988,11 +4065,12 @@ class SXHelperApp : public CefApp,
                   if (!hitRGB && column && (probeXs[xi] < column.left || probeXs[xi] >= column.right)) {
                     hitRGB = solidColorBehindPoint(probeXs[xi], probeYs[yi], null);
                   }
+                  if (!hitFullWidthOpaque) fullWidthOpaqueFailed = true;
                   if (!hitRGB) {
                     failed = true;
-                    break;
+                  } else if (!failed) {
+                    probeMatches.push(hitRGB);
                   }
-                  probeMatches.push(hitRGB);
                 }
               }
 
@@ -4012,8 +4090,9 @@ class SXHelperApp : public CefApp,
 
               const overlay = surface.overlay;
               if (overlay) matchedRGB = null;
-              const wasDocked = lastKey.startsWith('1:');
-              notify(!!matchedRGB, matchedRGB, overlay);
+              const fullWidthOpaqueTop = !outsideViewport && !overlay && !fullWidthOpaqueFailed && surface.fullWidthOpaqueHeight >= 26;
+              const wasDocked = lastHasFixed;
+              notify(!!matchedRGB, matchedRGB, overlay, fullWidthOpaqueTop, surface.fullWidthOpaqueHeight);
 
               // Docking stays responsive, but avoid three more hit tests and a
               // toolbar repaint for each passing card. Refresh immediately on
