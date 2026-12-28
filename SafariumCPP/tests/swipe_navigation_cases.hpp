@@ -206,18 +206,140 @@ inline void runSwipeNavigationTests() {
         check(event.dx == (dx ? dx : dy) && !event.dy, "Shift wheel axis converted twice");
         return swipe.input(event, time);
     };
-    check(shifted(0, 1, 1) && starts.size() == 1 && commits.empty(), "Shift wheel starts animated Back");
-    swipe.tick(.1f);
-    check(swipe.visuals() && swipe.visuals()->progress > 0 && swipe.visuals()->progress < 1,
-          "Shift wheel must show intermediate frames");
-    check(shifted(0, 40, 1.12, true), "Rapid Win32 detent escaped navigation");
-    swipe.tick(.2f);
-    swipe.revealCommittedSnapshot();
-    check(shifted(12, 0, 1.28) && starts.size() == 1 && commits == std::vector<Direction>{Direction::back},
-          "Held Shift wheel navigated twice");
-    check(shifted(-12, 0, 1.55), "AppKit horizontal Shift wheel starts Forward");
-    swipe.tick(.3f);
-    check(commits == std::vector<Direction>{Direction::back, Direction::forward}, "Shift wheel forward commit");
+    for (float sign : {1.f, -1.f}) {
+        const auto direction = sign > 0 ? Direction::back : Direction::forward;
+        for (float delta : {40.f, 1200.f}) {
+            reset();
+            check(shifted(0, delta * sign, 1), "Shift wheel starts tracking history");
+            swipe.tick(.025f);
+            const float opening = swipe.visuals()->progress;
+            swipe.tick(.10f);
+            const auto held = swipe.visuals();
+            check(held && opening > 0 && opening < held->progress && held->progress <= .201f &&
+                  held->direction == direction && commits.empty(), "One wheel step only previews part of the page");
+            swipe.tick(.04f);
+            check(swipe.visuals() && swipe.visuals()->progress < held->progress, "Short wheel gesture eases home");
+            swipe.tick(.2f);
+            check(!swipe.visuals() && commits.empty(), "One accelerated step cannot change history");
+        }
+
+        reset();
+        for (int i = 0; i < 5; ++i) {
+            check(shifted(40 * sign, 0, 2 + i * .10, i == 1), "Shift wheel lost a subsequent step");
+            swipe.tick(.10f);
+            const auto frame = swipe.visuals();
+            check(frame && near(frame->progress, .1f * (i+1)) && starts.size() == 1 && commits.empty(),
+                  "Wheel distance drives a single continuous preview beyond the commit threshold");
+        }
+        check(shifted(-40 * sign, 0, 2.5), "Reverse tick escaped the swipe");
+        swipe.tick(.10f);
+        check(near(swipe.visuals()->progress, .4f), "Turning back retraces the preview");
+        shifted(-40 * sign, 0, 2.6);
+        swipe.tick(.1f);
+        shifted(-40 * sign, 0, 2.7);
+        swipe.tick(.45f);
+        check(!swipe.visuals() && commits.empty(), "Reversing below threshold cancels navigation");
+
+        reset();
+        for (int i = 0; i < 3; ++i) {
+            shifted(0, 40 * sign, 3 + i * .1);
+            swipe.tick(.10f);
+        }
+        swipe.tick(.01f);
+        check(near(swipe.visuals()->progress, .3f) && commits.empty(), "Wheel did not wait for release");
+        swipe.tick(.06f);
+        check(swipe.visuals()->progress > .3f && commits.empty(), "Release must finish from tracked position");
+        swipe.tick(.3f);
+        check(commits == std::vector<Direction>{direction}, "Wheel commits once after the pause");
+        swipe.revealCommittedSnapshot();
+        check(!swipe.visuals(), "Revealing the destination retires wheel visuals");
+        reset();
+        shifted(80 * sign, 0, 4);
+        shifted(80 * sign, 0, 4.01);
+        swipe.tick(.08f);
+        swipe.cancelImmediately();
+        swipe.tick(.6f);
+        check(commits.empty() && !swipe.visuals(), "Interrupted wheel cannot commit later");
+    }
+
+    // A mouse driver can deliver a phase and inertial tail for each
+    // detent, without a Shift flag. Preserve the net distance across them.
+    for (float sign : {1.f, -1.f}) {
+        auto smooth = [&](float dx, Phase phase, double time) {
+            auto event = InputEvent::signal(InputEvent::Scroll);
+            event.dx = dx * sign;
+            event.precise = true;
+            event.phase = phase;
+            return swipe.input(event, time, true);
+        };
+        auto turn = [&](double time, float direction) {
+            for (int frame = 0; frame < 10; ++frame) {
+                check(smooth(direction * 20.f, frame ? Phase::Changed : Phase::Began, time + frame / 120.),
+                      "Smoothed wheel lost an active sample");
+                swipe.tick(1.f / 120);
+            }
+            check(smooth(0, Phase::Ended, time + .085) &&
+                  smooth(70, Phase::MomentumBegan, time + .09), "Driver momentum escaped to the page");
+            swipe.tick(.05f);
+        };
+        reset();
+        turn(1, 1);
+        const auto first = swipe.visuals();
+        check(first && first->progress > .1f && first->progress < .2f, "Smoothed preview lost direct movement");
+        smooth(240, Phase::MomentumChanged, 1.15);
+        swipe.tick(.40f);
+        check(!swipe.visuals() && commits.empty(), "Synthetic momentum or flick committed a single wheel turn");
+
+        reset();
+        turn(2, 1);
+        turn(2.14, 1);
+        turn(2.28, -1);
+        check(starts.size() == 1 && swipe.visuals()->progress < .25f, "Driver phases broke the reverse gesture");
+        swipe.tick(.45f);
+        check(!swipe.visuals() && commits.empty(), "Reversing the smoothed wheel did not cancel");
+
+        reset();
+        turn(3, 1);
+        check(smooth(20, Phase::Began, 3.14) && smooth(10, Phase::Changed, 3.16), "Short second turn lost");
+        smooth(0, Phase::Ended, 3.17);
+        swipe.tick(.049f);
+        const auto held = swipe.visuals();
+        check(held && held->progress > .22f && held->progress < .27f && commits.empty(),
+              "Quarter-width mouse gesture should wait for release");
+        swipe.tick(.002f);
+        const auto release = swipe.visuals();
+        check(release && release->progress > held->progress && release->progress - held->progress < .004f,
+              "Mouse release must continue without snapping to its target");
+        swipe.tick(.04f);
+        check(swipe.visuals()->progress > .32f && commits.empty(), "Mouse preview stalled after release");
+        swipe.tick(.15f);
+        check(commits == std::vector<Direction>{sign > 0 ? Direction::back : Direction::forward},
+              "Quarter-width smoothed wheel gesture did not finish on release");
+
+        reset();
+        turn(3.5, 1);
+        swipe.tick(.04f);
+        const float returning = swipe.visuals()->progress;
+        check(smooth(20, Phase::Began, 3.675) && starts.size() == 1 && near(swipe.visuals()->progress, returning),
+              "Another detent must pick up the returning preview in place");
+        swipe.tick(.02f);
+        check(swipe.visuals()->progress > returning, "Detent lost during return");
+
+        reset();
+        swipe.canScrollHorizontally = [](Direction) { return true; };
+        check(!smooth(10, Phase::Began, 4) && !smooth(8, Phase::MomentumChanged, 4.1),
+              "A horizontal scroller lost its smoothed mouse sequence");
+    }
+    reset();
+    shifted(80, 0, 1);
+    shifted(80, 0, 1.02);
+    swipe.tick(.09f);
+    auto cancelled = InputEvent::signal(InputEvent::Scroll);
+    cancelled.phase = Phase::Cancelled;
+    cancelled.precise = cancelled.shift = cancelled.inferredWheelPhase = true;
+    check(swipe.input(cancelled, 1.11), "Inferred wheel cancellation lost its owner");
+    swipe.tick(.4f);
+    check(commits.empty() && !swipe.visuals(), "Cancelled wheel cannot commit past the threshold");
     reset();
     swipe.canScrollHorizontally = [](Direction) { return true; };
     check(!shifted(0, -42, 2), "Horizontal content lost the Shift wheel");

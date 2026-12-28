@@ -1405,6 +1405,9 @@ private:
         int fixedHeaderPx = 0;
         std::vector<uint8_t> rows;
         lg::Image strip;
+#ifdef __APPLE__
+        std::shared_ptr<MacRGBAStripPool> stripPool;
+#endif
         int fixedLeft = 0, fixedRight = 0;
         ToolbarRows retained;
         lg::Image headerColors;

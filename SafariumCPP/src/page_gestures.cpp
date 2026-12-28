@@ -798,8 +798,14 @@ bool SafariumApp::pageSwipe(const InputEvent& ev) {
     if (!deferredScroll_ && !swipe_.isTrackingOrAnimating() && !swipe_.visuals() && !pane.contains({ev.x,ev.y})) return false;
     swipe_.setStageWidth(pane.w);
     auto& slot = webTabs_[bar_.selected];
-    if (swipe_.input(ev, gestureTime())) {
-        if (isShiftWheel(ev)) finishNativeWheel();
+    // LinearMouse can convert Shift + wheel to phased horizontal input
+    // without the Shift flag. Precision alone also matches trackpads.
+    bool smoothedWheel = false;
+#ifdef __APPLE__
+    smoothedWheel = ev.type == InputEvent::Scroll && ev.precise && SafariumIsSmoothedWheel();
+#endif
+    if (swipe_.input(ev, gestureTime(), smoothedWheel)) {
+        if (isShiftWheel(ev) || smoothedWheel) finishNativeWheel();
         deferredScroll_.reset();
         wakeDisplay();
         return true;

@@ -49,6 +49,24 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
+// Reusable IOSurface-backed RGBA8 Metal texture ring for dynamic scroll strips.
+// Avoids per-frame MTLTexture allocation and CPU texture compression in ImageCache.
+class MacRGBAStripPool {
+public:
+    MacRGBAStripPool();
+    ~MacRGBAStripPool();
+    MacRGBAStripPool(const MacRGBAStripPool&) = delete;
+    MacRGBAStripPool& operator=(const MacRGBAStripPool&) = delete;
+
+    std::shared_ptr<lg::NativeImageSurface> upload(int width, int height,
+                                                   const uint8_t* rgba, size_t stride);
+    void clear();
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
 // Returns true when macOS accelerated IOSurface paint should be enabled.
 bool useMacAcceleratedPaint();
 std::shared_ptr<const std::vector<uint8_t>> macNavigationData(const lg::NativeImageSurface& surface);

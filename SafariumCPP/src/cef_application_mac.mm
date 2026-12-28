@@ -1,4 +1,5 @@
 #import <AppKit/AppKit.h>
+#import <CoreImage/CoreImage.h>
 #import <ImageIO/ImageIO.h>
 #import <IOSurface/IOSurface.h>
 #import <Metal/Metal.h>
@@ -1461,6 +1462,8 @@ struct CefMacSurfacePool::Impl {
     int width = 0;
     int height = 0;
     size_t bytesPerRow = 0;
+    id<MTLCommandQueue> ciQueue = nil;
+    CIContext* ciContext = nil;
 
     void clearSrcCacheLocked() {
         for (auto& e : srcCache) {
@@ -1468,8 +1471,22 @@ struct CefMacSurfacePool::Impl {
         }
         srcCache.clear();
     }
+    CIContext* ensureCIContextLocked(id<MTLDevice> dev) {
+        if (!ciContext && dev) {
+            ciQueue = [dev newCommandQueue];
+            if (ciQueue) {
+                ciContext = [[CIContext contextWithMTLCommandQueue:ciQueue options:@{
+                    kCIContextCacheIntermediates: @NO,
+                    kCIContextPriorityRequestLow: @NO
+                }] retain];
+            }
+        }
+        return ciContext;
+    }
     ~Impl() {
         clearSrcCacheLocked();
+        if (ciContext) { [ciContext release]; ciContext = nil; }
+        if (ciQueue) { [ciQueue release]; ciQueue = nil; }
     }
 };
 
@@ -1707,29 +1724,44 @@ std::shared_ptr<lg::NativeImageSurface> CefMacSurfacePool::decodeEncodedImageToS
         if (!dev) dev = [MTLCreateSystemDefaultDevice() autorelease];
         if (!dev) return nullptr;
 
-        CFDataRef data = CFDataCreateWithBytesNoCopy(kCFAllocatorDefault, bytes, static_cast<CFIndex>(length), kCFAllocatorNull);
-        if (!data) return nullptr;
-        NSDictionary* imgOpts = @{
-            (id)kCGImageSourceShouldCache: @NO,
-            (id)kCGImageSourceShouldCacheImmediately: @NO
-        };
-        CGImageSourceRef src = CGImageSourceCreateWithData(data, (__bridge CFDictionaryRef)imgOpts);
-        CFRelease(data);
-        if (!src) return nullptr;
-        CGImageRef img = CGImageSourceCreateImageAtIndex(src, 0, (__bridge CFDictionaryRef)imgOpts);
-        CFRelease(src);
-        if (!img) return nullptr;
-
-        const int sw = static_cast<int>(CGImageGetWidth(img));
-        const int sh = static_cast<int>(CGImageGetHeight(img));
+        NSData* nsData = [NSData dataWithBytesNoCopy:const_cast<uint8_t*>(bytes)
+                                              length:length
+                                        freeWhenDone:NO];
+        CIImage* ciImage = nsData ? [CIImage imageWithData:nsData] : nil;
+        CGImageRef img = nullptr;
+        int sw = 0, sh = 0;
+        if (ciImage) {
+            const CGRect ext = ciImage.extent;
+            sw = static_cast<int>(std::lround(ext.size.width));
+            sh = static_cast<int>(std::lround(ext.size.height));
+        }
         if (sw <= 0 || sh <= 0) {
-            CGImageRelease(img);
-            return nullptr;
+            ciImage = nil;
+            CFDataRef data = CFDataCreateWithBytesNoCopy(kCFAllocatorDefault, bytes, static_cast<CFIndex>(length), kCFAllocatorNull);
+            if (!data) return nullptr;
+            NSDictionary* imgOpts = @{
+                (id)kCGImageSourceShouldCache: @NO,
+                (id)kCGImageSourceShouldCacheImmediately: @NO
+            };
+            CGImageSourceRef src = CGImageSourceCreateWithData(data, (__bridge CFDictionaryRef)imgOpts);
+            CFRelease(data);
+            if (!src) return nullptr;
+            img = CGImageSourceCreateImageAtIndex(src, 0, (__bridge CFDictionaryRef)imgOpts);
+            CFRelease(src);
+            if (!img) return nullptr;
+            sw = static_cast<int>(CGImageGetWidth(img));
+            sh = static_cast<int>(CGImageGetHeight(img));
+            if (sw <= 0 || sh <= 0) {
+                CGImageRelease(img);
+                return nullptr;
+            }
         }
         const size_t bpr = ((size_t(sw) * 4u) + 63u) & ~size_t(63u);
         std::shared_ptr<MacIOSurfaceFrame> dst;
+        CIContext* ciCtx = nil;
         {
             std::lock_guard<std::mutex> lk(impl_->mu);
+            if (ciImage) ciCtx = impl_->ensureCIContextLocked(dev);
             if (impl_->width != sw || impl_->height != sh || impl_->bytesPerRow != bpr) {
                 impl_->slots.clear();
                 impl_->clearSrcCacheLocked();
@@ -1753,7 +1785,7 @@ std::shared_ptr<lg::NativeImageSurface> CefMacSurfacePool::decodeEncodedImageToS
                 };
                 IOSurfaceRef owned = IOSurfaceCreate((__bridge CFDictionaryRef)props);
                 if (!owned) {
-                    CGImageRelease(img);
+                    if (img) CGImageRelease(img);
                     return nullptr;
                 }
                 MTLTextureDescriptor* dd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
@@ -1764,7 +1796,7 @@ std::shared_ptr<lg::NativeImageSurface> CefMacSurfacePool::decodeEncodedImageToS
                 id<MTLTexture> dstTex = [dev newTextureWithDescriptor:dd iosurface:owned plane:0];
                 if (!dstTex) {
                     CFRelease(owned);
-                    CGImageRelease(img);
+                    if (img) CGImageRelease(img);
                     return nullptr;
                 }
                 dst = std::make_shared<MacIOSurfaceFrame>(owned, dstTex, sw, sh, bpr, onRendererQueue);
@@ -1774,35 +1806,63 @@ std::shared_ptr<lg::NativeImageSurface> CefMacSurfacePool::decodeEncodedImageToS
             }
         }
 
-        if (IOSurfaceLock(dst->surface, 0, nullptr) != kIOReturnSuccess) {
-            CGImageRelease(img);
-            return nullptr;
-        }
-        void* baseAddr = IOSurfaceGetBaseAddress(dst->surface);
-        const size_t surfaceBpr = IOSurfaceGetBytesPerRow(dst->surface);
         CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
         if (!cs) cs = CGColorSpaceCreateDeviceRGB();
-        const CGBitmapInfo bi = static_cast<CGBitmapInfo>(kCGBitmapByteOrder32Little) |
-                                static_cast<CGBitmapInfo>(kCGImageAlphaPremultipliedFirst);
         // Core Animation otherwise interprets this sRGB snapshot in the
         // display color space for one frame before Metal takes over.
         if (auto profile = CGColorSpaceCopyPropertyList(cs)) {
             IOSurfaceSetValue(dst->surface, kIOSurfaceColorSpace, profile);
             CFRelease(profile);
         }
-        CGContextRef ctx = CGBitmapContextCreate(baseAddr, size_t(sw), size_t(sh), 8, surfaceBpr, cs, bi);
-        CGColorSpaceRelease(cs);
-        if (ctx) {
-            CGContextSetBlendMode(ctx, kCGBlendModeCopy);
-            CGContextDrawImage(ctx, CGRectMake(0, 0, sw, sh), img);
-            CGContextRelease(ctx);
+
+        bool decoded = false;
+        IOSurfaceLockOptions lockOpts = 0;
+        if (ciImage && ciCtx) {
+            // Hardware JPEG decode + GPU P3->sRGB color-space conversion directly into IOSurface.
+            [ciCtx render:ciImage toIOSurface:dst->surface bounds:ciImage.extent colorSpace:cs];
+            decoded = true;
+            lockOpts = kIOSurfaceLockReadOnly;
+        } else if (!img) {
+            CFDataRef data = CFDataCreateWithBytesNoCopy(kCFAllocatorDefault, bytes, static_cast<CFIndex>(length), kCFAllocatorNull);
+            if (data) {
+                NSDictionary* imgOpts = @{
+                    (id)kCGImageSourceShouldCache: @NO,
+                    (id)kCGImageSourceShouldCacheImmediately: @NO
+                };
+                CGImageSourceRef src = CGImageSourceCreateWithData(data, (__bridge CFDictionaryRef)imgOpts);
+                CFRelease(data);
+                if (src) {
+                    img = CGImageSourceCreateImageAtIndex(src, 0, (__bridge CFDictionaryRef)imgOpts);
+                    CFRelease(src);
+                }
+            }
         }
-        CGImageRelease(img);
+
+        if (IOSurfaceLock(dst->surface, lockOpts, nullptr) != kIOReturnSuccess) {
+            CGColorSpaceRelease(cs);
+            if (img) CGImageRelease(img);
+            return nullptr;
+        }
+        void* baseAddr = IOSurfaceGetBaseAddress(dst->surface);
+        const size_t surfaceBpr = IOSurfaceGetBytesPerRow(dst->surface);
+        if (!decoded && img) {
+            const CGBitmapInfo bi = static_cast<CGBitmapInfo>(kCGBitmapByteOrder32Little) |
+                                    static_cast<CGBitmapInfo>(kCGImageAlphaPremultipliedFirst);
+            CGContextRef ctx = CGBitmapContextCreate(baseAddr, size_t(sw), size_t(sh), 8, surfaceBpr, cs, bi);
+            if (ctx) {
+                CGContextSetBlendMode(ctx, kCGBlendModeCopy);
+                CGContextDrawImage(ctx, CGRectMake(0, 0, sw, sh), img);
+                CGContextRelease(ctx);
+                decoded = true;
+            }
+        }
+        CGColorSpaceRelease(cs);
+        if (img) CGImageRelease(img);
 
         outStats.width = sw;
         outStats.height = sh;
         const auto* base = static_cast<const uint8_t*>(baseAddr);
-        if (base && ctx) {
+        if (base && decoded) {
             const int stepX = std::max(1, sw / 48);
             const int stepY = std::max(1, sh / 48);
             double sum = 0.0, sumSq = 0.0;
@@ -1848,11 +1908,143 @@ std::shared_ptr<lg::NativeImageSurface> CefMacSurfacePool::decodeEncodedImageToS
                 }
             }
         }
-        IOSurfaceUnlock(dst->surface, 0, nullptr);
+        IOSurfaceUnlock(dst->surface, lockOpts, nullptr);
         dst->setPendingBlit(nil, nullptr, onRendererQueue);
         dst->navigationData = std::move(navigationData);
         dst->captureViewport = viewport;
-        return ctx ? dst : nullptr;
+        return decoded ? dst : nullptr;
+    }
+}
+
+namespace {
+class MacRGBAStripFrame final : public lg::NativeImageSurface {
+public:
+    IOSurfaceRef surface = nullptr;
+    id<MTLTexture> texture = nil;
+    int width = 0;
+    int height = 0;
+    size_t bytesPerRow = 0;
+
+    MacRGBAStripFrame(IOSurfaceRef surf, id<MTLTexture> tex, int w, int h, size_t bpr)
+        : surface(surf), texture(tex), width(w), height(h), bytesPerRow(bpr) {
+        if (surface) CFRetain(surface);
+        if (texture) [texture retain];
+    }
+    ~MacRGBAStripFrame() override {
+        if (texture) [texture release];
+        if (surface) CFRelease(surface);
+    }
+    void* metalTexture() const override { return (__bridge void*)texture; }
+    void* nativeHandle() const override { return surface; }
+    bool serializedOnRendererQueue() const override { return true; }
+    bool readTopRowsRGBA(int maxRows, std::vector<uint8_t>& outRgba) const override {
+        if (!surface || width <= 0 || height <= 0 || maxRows <= 0) return false;
+        const int rows = std::min(maxRows, height);
+        const size_t dstRow = size_t(width) * 4u;
+        outRgba.resize(dstRow * size_t(rows));
+        if (IOSurfaceLock(surface, kIOSurfaceLockReadOnly, nullptr) != kIOReturnSuccess) return false;
+        const auto* base = static_cast<const uint8_t*>(IOSurfaceGetBaseAddress(surface));
+        const size_t srcStride = IOSurfaceGetBytesPerRow(surface);
+        const bool valid = (base != nullptr && srcStride >= dstRow);
+        if (valid) {
+            if (srcStride == dstRow) {
+                std::memcpy(outRgba.data(), base, dstRow * size_t(rows));
+            } else {
+                for (int y = 0; y < rows; ++y)
+                    std::memcpy(outRgba.data() + size_t(y) * dstRow, base + size_t(y) * srcStride, dstRow);
+            }
+        }
+        IOSurfaceUnlock(surface, kIOSurfaceLockReadOnly, nullptr);
+        return valid;
+    }
+    bool readPixelsRGBA(std::vector<uint8_t>& outRgba) const override {
+        return readTopRowsRGBA(height, outRgba);
+    }
+};
+} // namespace
+
+struct MacRGBAStripPool::Impl {
+    std::vector<std::shared_ptr<MacRGBAStripFrame>> slots;
+    size_t cursor = 0;
+    int width = 0;
+    int height = 0;
+};
+
+MacRGBAStripPool::MacRGBAStripPool() : impl_(std::make_unique<Impl>()) {}
+MacRGBAStripPool::~MacRGBAStripPool() = default;
+
+void MacRGBAStripPool::clear() {
+    impl_->slots.clear();
+    impl_->cursor = 0;
+    impl_->width = 0;
+    impl_->height = 0;
+}
+
+std::shared_ptr<lg::NativeImageSurface> MacRGBAStripPool::upload(
+    int width, int height, const uint8_t* rgba, size_t stride) {
+    if (width <= 0 || height <= 0 || !rgba || stride < size_t(width) * 4u) return nullptr;
+    id<MTLDevice> dev = (__bridge id<MTLDevice>)lg::sharedMetalDeviceHandle();
+    if (!dev) return nullptr;
+    @autoreleasepool {
+        if (impl_->width != width || impl_->height != height) {
+            impl_->slots.clear();
+            impl_->cursor = 0;
+            impl_->width = width;
+            impl_->height = height;
+        }
+        std::shared_ptr<MacRGBAStripFrame> dst;
+        for (size_t i = 0; i < impl_->slots.size(); ++i) {
+            const size_t idx = (impl_->cursor + i) % impl_->slots.size();
+            auto& slot = impl_->slots[idx];
+            if (slot && slot.use_count() == 1 && !IOSurfaceIsInUse(slot->surface)) {
+                dst = slot;
+                impl_->cursor = (idx + 1) % impl_->slots.size();
+                break;
+            }
+        }
+        if (!dst) {
+            const size_t bpr = ((size_t(width) * 4u) + 63u) & ~size_t(63u);
+            NSDictionary* props = @{
+                (id)kIOSurfaceWidth: @(width),
+                (id)kIOSurfaceHeight: @(height),
+                (id)kIOSurfaceBytesPerElement: @4,
+                (id)kIOSurfaceBytesPerRow: @(bpr),
+                (id)kIOSurfacePixelFormat: @((uint32_t)'RGBA')
+            };
+            IOSurfaceRef owned = IOSurfaceCreate((__bridge CFDictionaryRef)props);
+            if (!owned) return nullptr;
+            MTLTextureDescriptor* dd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                                                          width:static_cast<NSUInteger>(width)
+                                                                                         height:static_cast<NSUInteger>(height)
+                                                                                      mipmapped:NO];
+            dd.usage = MTLTextureUsageShaderRead;
+            id<MTLTexture> tex = [dev newTextureWithDescriptor:dd iosurface:owned plane:0];
+            if (!tex) {
+                CFRelease(owned);
+                return nullptr;
+            }
+            dst = std::make_shared<MacRGBAStripFrame>(owned, tex, width, height, bpr);
+            [tex release];
+            CFRelease(owned);
+            if (impl_->slots.size() < 3) {
+                impl_->slots.push_back(dst);
+                impl_->cursor = impl_->slots.size() % 3;
+            }
+        }
+        if (IOSurfaceLock(dst->surface, 0, nullptr) != kIOReturnSuccess) return nullptr;
+        auto* dstBase = static_cast<uint8_t*>(IOSurfaceGetBaseAddress(dst->surface));
+        const size_t dstBpr = IOSurfaceGetBytesPerRow(dst->surface);
+        const size_t rowBytes = size_t(width) * 4u;
+        if (dstBase && dstBpr >= rowBytes) {
+            if (dstBpr == stride && stride == rowBytes) {
+                std::memcpy(dstBase, rgba, rowBytes * size_t(height));
+            } else {
+                for (int y = 0; y < height; ++y)
+                    std::memcpy(dstBase + size_t(y) * dstBpr, rgba + size_t(y) * stride, rowBytes);
+            }
+        }
+        IOSurfaceUnlock(dst->surface, 0, nullptr);
+        return dst;
     }
 }
 

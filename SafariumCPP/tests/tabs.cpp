@@ -1206,18 +1206,8 @@ int main(int argc, char** argv) {
         dropBar.tick(0.10f);
         check(!dropBar.isDropReflowActive(), "Cross-window drop settles after 0.38s");
 
-        // 4. Dragged floating preview smoothly morphs back to matching tab pill when hovering another window.
-        dropBar.setExternalDragHover(true, 180.f, 36.f);
-        dropBar.tick(0.05f);
-        const float morphHalf = dropBar.externalDragMorph();
-        check(morphHalf < 0.9f && morphHalf > 0.0f, "Hovering target window morphs preview card smoothly toward tab pill");
-        for (int f = 0; f < 25; ++f) dropBar.tick(0.016f);
-        check(dropBar.externalDragMorph() < 0.02f, "External drag morph settles to tab pill");
-        dropBar.setExternalDragHover(false);
-        for (int f = 0; f < 25; ++f) dropBar.tick(0.016f);
-        check(dropBar.externalDragMorph() > 0.98f, "Leaving target window morphs pill smoothly back to preview card");
-
-        // 5. Compact tabs keep their captured widths until the drop commits.
+        // 4. Hovering another window only opens the destination gap.
+        // A tear-off never emits a glass overlay, even before the first tick.
         BrowserToolbar srcBar;
         srcBar.canGoBack = false;
         srcBar.tabs = {{"A", "https://a.example"}, {"B", "https://b.example"}, {"C", "https://c.example"}};
@@ -1237,8 +1227,42 @@ int main(int argc, char** argv) {
         };
         const Vec2 tab2Center = srcBar.tabRect(2).center();
         sendPtr(InputEvent::MouseDown, tab2Center);
+        sendPtr(InputEvent::MouseMove, {tab2Center.x, tab2Center.y + 9.f});
+        check(!srcBar.dragging(), "Perpendicular pickup flashed a reorder tab");
+        const Vec2 outside{tab2Center.x, srcBar.visualTrackRect().bottom() + 1.f};
+        sendPtr(InputEvent::MouseMove, outside);
+        auto preview = [&](bool full) {
+            ElementContext ctx{};
+            Renderer renderer;
+            DrawList frame, popup;
+            frame.popupTarget = &popup;
+            srcBar.draw(ctx, frame, renderer);
+            check(srcBar.dragDetached() && popup.popupIgnoresMouse && popup.glassOverlay.empty() &&
+                  frame.glassOverlay.empty() && !popup.uiOverlayRects.empty(),
+                  "Detached tab flashed glass in its source or floating canvas");
+            if (full) {
+                const TabDrag defaults;
+                check(std::abs(popup.popupFrame.w - defaults.previewWidth - 24) < .01f &&
+                      std::abs(popup.popupFrame.h - defaults.previewHeight - 24) < .01f,
+                      "Cross-window hover shrank the page preview");
+            }
+        };
+        preview(false);
+        for (int f = 0; f < 40; ++f) {
+            if (f == 3) dropBar.setExternalDrop(1);
+            if (f == 12) sendPtr(InputEvent::MouseMove, {outside.x, outside.y - 2});
+            if (f == 25) dropBar.clearExternalDrop();
+            srcBar.tick(.016f);
+            dropBar.tick(.016f);
+            preview(f >= 10);
+        }
+        sendPtr(InputEvent::MouseMove, tab2Center);
+        srcBar.tick(.25f);
+        check(!srcBar.dragDetached(), "Deliberate reentry resumes reordering");
         sendPtr(InputEvent::MouseMove, {tab2Center.x, tab2Center.y + 80.f});
-        for (int f = 0; f < 20; ++f) srcBar.tick(0.016f);
+        preview(false);
+        srcBar.tick(.2f);
+        preview(true);
         {
             ElementContext c{};
             Renderer renderer;
@@ -2005,6 +2029,18 @@ int main(int argc, char** argv) {
                   raised.glassOverlay.back().fillColor.w == safarium::glassButtonWhiteTint(true).w &&
                   raised.glassOverlay.back().shapes[0].hy > frame.glassOverlay.back().shapes[0].hy,
                   "The lifted glass grows smoothly and follows the dark toolbar");
+            const Vec2 edge = delta.x ? Vec2{start.x, start.y + 20.f} : Vec2{start.x + 30.f, start.y};
+            move.x = edge.x; move.y = edge.y;
+            strip.input(move, toolbar);
+            DrawList detached, popup;
+            detached.popupTarget = &popup;
+            strip.draw(c, detached, renderer, toolbar);
+            check(strip.detached() && detached.glassOverlay.empty() && popup.glassOverlay.empty() &&
+                  popup.popupIgnoresMouse && popup.popupFrame.h > 100,
+                  "Leaving a strip must switch to a full preview without glass");
+            move.x = start.x; move.y = start.y;
+            strip.input(move, toolbar);
+            check(!strip.detached(), "Returning to the strip resumes the reorder");
             strip.input(InputEvent::signal(InputEvent::Cancel), toolbar);
             strip.tick(.45f);
             DrawList settled;
@@ -2806,19 +2842,17 @@ int main(int argc, char** argv) {
                               std::abs(w0 - (preBg6.w - 5.f)) < 2.f,
                               "Background tab drag frame 0 starts at exact narrow width without 1-frame snap");
 
-                        // Mid-transition (0.07s): both shrinking old active tab and blooming dragged pill interpolate smoothly.
-                        crowd.tick(0.07f);
+                        crowd.tick(.07f);
                         const auto vMid = crowd.captureVisualTabRects();
                         const float wMid = liftedCardWidth();
-                        check(vMid[0].w < preActiveW - 15.f && vMid[0].w > preBg6.w + 15.f &&
-                              wMid > (preBg6.w - 5.f) + 15.f && wMid < (preActiveW - 5.f) - 15.f,
-                              "Background tab drag smoothly animates shrinking neighbor and blooming active pill");
-
-                        // Settled (0.25s total): reaches full active pill width.
-                        crowd.tick(0.20f);
+                        crowd.tick(.20f);
                         const float wEnd = liftedCardWidth();
-                        check(std::abs(wEnd - (crowd.tabRect(6).w - 5.f) * 1.12f) < 1.5f,
-                              "Background tab drag settles at active width with the same lift as toolbar buttons");
+                        const auto equal = crowd.captureVisualTabRects();
+                        check(vMid[0].w < preActiveW && vMid[0].w > equal[0].w &&
+                              wMid > w0 && wMid < wEnd, "Pickup eases into equal slots without overshooting");
+                        for (const Rect slot : equal)
+                            check(std::abs(wEnd + 5 - slot.w) < .1f,
+                                  "Lifted tab must match neighboring slots after the glass transform");
 
                         // Drag right across narrow tabs all the way to the rightmost slot (index 13).
                         const float rightEnd = crowd.tabRect(13).right() - 6.f;
@@ -2830,9 +2864,36 @@ int main(int argc, char** argv) {
                         sendCrowd(InputEvent::MouseUp, rightEnd, preBg6.center().y);
                         check(crowd.selected == 13 && crowd.tabs[13].title == "Tab 6",
                               "Crowded tab drag smoothly reorders background tab all the way to rightmost narrow slot");
-                        crowd.tick(0.30f);
+                        check(std::abs(crowd.captureVisualTabRects()[13].w - wEnd - 5) < .1f,
+                              "Release starts at the lifted width");
+                        crowd.tick(.05f);
+                        const float landing = crowd.captureVisualTabRects()[13].w;
+                        check(landing > wEnd + 5 && landing < crowd.tabRect(13).w,
+                              "The active field widens only after release");
+                        crowd.tick(.25f);
 
-                        // Drag another narrow background tab (index 10) all the way left to slot 0.
+                        for (bool reduced : {false, true}) {
+                            crowd.setReducedMotion(reduced);
+                            const auto active = crowd.tabRect(13);
+                            sendCrowd(InputEvent::MouseDown, active.center().x, active.center().y);
+                            sendCrowd(InputEvent::MouseMove, active.center().x - 16, active.center().y);
+                            if (!reduced) {
+                                const float start = liftedCardWidth();
+                                crowd.tick(.05f);
+                                check(liftedCardWidth() < start && liftedCardWidth() > wEnd,
+                                      "Active address width shrinks smoothly on pickup");
+                            }
+                            crowd.tick(.3f);
+                            check(std::abs(liftedCardWidth() - wEnd) < .1f, "Active tab stays at peer width");
+                            crowd.input(InputEvent::signal(InputEvent::Cancel));
+                            if (!reduced) check(std::abs(crowd.captureVisualTabRects()[13].w - wEnd - 5) < .1f,
+                                                "Cancellation starts at the held width");
+                            crowd.tick(.3f);
+                            check(!crowd.dragging() && std::abs(crowd.captureVisualTabRects()[13].w - active.w) < .1f,
+                                  "Cancelling restores the active address width");
+                        }
+                        crowd.setReducedMotion(false);
+                        // Drag another background tab all the way left.
                         const Rect preBg10 = crowd.tabRect(10);
                         const float leftEnd = crowd.tabRect(0).x + 6.f;
                         sendCrowd(InputEvent::MouseDown, preBg10.center().x, preBg10.center().y);
@@ -2844,6 +2905,31 @@ int main(int argc, char** argv) {
                         sendCrowd(InputEvent::MouseUp, leftEnd, preBg10.center().y);
                         check(crowd.selected == 0 && crowd.tabs[0].title == "Tab 11",
                               "Crowded tab drag smoothly reorders narrow background tab all the way to leftmost slot");
+                    }
+
+                    {
+                        BrowserToolbar pinned;
+                        pinned.tabs = {{"First", "https://a.example"}, {"Second", "https://b.example"},
+                                       {"Third", "https://c.example"}, {"Fourth", "https://d.example"}};
+                        pinned.tabs[0].pinned = pinned.tabs[1].pinned = true;
+                        pinned.selected = 0;
+                        pinned.layout(1200, 800);
+                        const auto point = pinned.tabRect(0).center();
+                        auto event = InputEvent::signal(InputEvent::MouseDown);
+                        event.x = point.x; event.y = point.y;
+                        pinned.input(event);
+                        event.type = InputEvent::MouseMove;
+                        event.x = pinned.tabRect(3).center().x;
+                        pinned.input(event);
+                        pinned.tick(.3f);
+                        const auto slots = pinned.captureVisualTabRects();
+                        check(pinned.dragging() && std::abs(slots[0].w - slots[1].w) < .01f &&
+                              slots[0].w <= 36 && slots[2].w > slots[1].w,
+                              "An active pin matches other pins during reorder");
+                        event.type = InputEvent::MouseUp;
+                        pinned.input(event);
+                        check(pinned.selected == 1 && pinned.tabs[1].title == "First",
+                              "A pin cannot be reordered across a group boundary");
                     }
 
                     // 5) OverlayChromeKeeper preserves pre-overlay toolbar color across lightbox open, early OnPaint IPC race,

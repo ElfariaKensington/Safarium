@@ -6761,7 +6761,6 @@ void SafariumApp::syncCrossWindowTabDrag() {
 
     if (dragIndex < 0 || dragIndex >= int(bar_.tabs.size())) {
         clearHoveredDropTarget(true);
-        bar_.setExternalDragHover(false);
         return;
     }
     int targetIndex = -1;
@@ -6772,11 +6771,8 @@ void SafariumApp::syncCrossWindowTabDrag() {
             hoveredDropTarget_->clearExternalTabDrop(true);
         hoveredDropTarget_ = target;
         target->setExternalTabDrop(targetIndex, pinned);
-        const Rect slot = target->externalTabDropSlotRect();
-        bar_.setExternalDragHover(true, slot.w, slot.h > 0.f ? slot.h : 30.f);
     } else {
         clearHoveredDropTarget(true);
-        bar_.setExternalDragHover(false);
     }
 }
 
@@ -6816,7 +6812,6 @@ void SafariumApp::transferTabToWindow(int index, SafariumApp& target, int target
     const Rect sourcePreview = bar_.detachedPreviewAt(localDropPoint);
     target.clearExternalTabDrop(false);
     if (hoveredDropTarget_ == &target) hoveredDropTarget_ = nullptr;
-    bar_.setExternalDragHover(false);
 
     const bool singleTab = bar_.tabs.size() == 1;
     const auto sourcePreCompact = bar_.captureVisualTabRects();
@@ -6904,7 +6899,6 @@ void SafariumApp::dropSingleTab() {
 void SafariumApp::dropDetachedTab(int index) {
     if (index < 0 || index >= int(bar_.tabs.size())) {
         clearHoveredDropTarget(true);
-        bar_.setExternalDragHover(false);
         restoreSingleTabWindow();
         return;
     }
@@ -6916,7 +6910,6 @@ void SafariumApp::dropDetachedTab(int index) {
         return;
     }
     clearHoveredDropTarget(true);
-    bar_.setExternalDragHover(false);
 
     if (singleTab) {
         // No destination tab strip: retire the child preview before moving
@@ -14211,7 +14204,14 @@ void SafariumApp::drawWebView(const ElementContext& ctx, DrawList& out, std::opt
                         extendToolbarEdge(rows, width, depth, count, pixels.data(), left, right, slot.pageBackground,
                                           settingsStore_.data().refractiveGlassToolbar);
                     auto data = std::span<const uint8_t>(rows, depth * stride);
-                    if (!history.strip.update(data, PixelFormat::PremultipliedRGBA8))
+                    bool updatedStrip = false;
+#ifdef __APPLE__
+                    if (!history.stripPool) history.stripPool = std::make_shared<MacRGBAStripPool>();
+                    if (auto surf = history.stripPool->upload(width, depth, rows, stride)) {
+                        updatedStrip = history.strip.updateNativeSurface(width, depth, std::move(surf));
+                    }
+#endif
+                    if (!updatedStrip && !history.strip.update(data, PixelFormat::PremultipliedRGBA8))
                         history.strip = Image::fromPixels(width, depth, data, PixelFormat::PremultipliedRGBA8);
                     if (!fixedH && !settingsStore_.data().refractiveGlassToolbar)
                         toolbarReflection_.stripChanged();

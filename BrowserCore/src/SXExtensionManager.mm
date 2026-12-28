@@ -428,6 +428,36 @@ static BOOL SXUnpackZipDataToDirectory(NSData *zipData, NSString *destDir, NSErr
   return YES;
 }
 
+static NSDictionary<NSString *, NSString *> * _Nullable SXCachedLocaleMessages(NSString *msgPath) {
+  static NSCache<NSString *, id> *cache;
+  static dispatch_once_t once;
+  dispatch_once(&once, ^{ cache = [[NSCache alloc] init]; });
+  NSDate *mtime = [[[NSFileManager defaultManager] attributesOfItemAtPath:msgPath error:nil] fileModificationDate];
+  if (!mtime) return nil;
+  NSString *key = [NSString stringWithFormat:@"%@|%f", msgPath, mtime.timeIntervalSince1970];
+  id cached = [cache objectForKey:key];
+  if (cached) {
+    return [cached isKindOfClass:[NSDictionary class]] ? (NSDictionary<NSString *, NSString *> *)cached : nil;
+  }
+  NSData *data = [NSData dataWithContentsOfFile:msgPath];
+  NSDictionary *dict = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+  if (![dict isKindOfClass:[NSDictionary class]]) {
+    [cache setObject:[NSNull null] forKey:key];
+    return nil;
+  }
+  NSMutableDictionary<NSString *, NSString *> *flat = [NSMutableDictionary dictionaryWithCapacity:dict.count];
+  for (NSString *k in dict) {
+    if (![k isKindOfClass:[NSString class]]) continue;
+    NSDictionary *entry = dict[k];
+    if ([entry isKindOfClass:[NSDictionary class]] &&
+        [entry[@"message"] isKindOfClass:[NSString class]]) {
+      flat[[k lowercaseString]] = entry[@"message"];
+    }
+  }
+  [cache setObject:flat forKey:key];
+  return flat;
+}
+
 static NSString *SXResolveLocalizedMessage(NSString *extDir,
                                            NSDictionary *manifest,
                                            NSString *rawValue) {
@@ -447,27 +477,34 @@ static NSString *SXResolveLocalizedMessage(NSString *extDir,
   for (NSString *loc in locales) {
     NSString *msgPath = [[[extDir stringByAppendingPathComponent:@"_locales"]
         stringByAppendingPathComponent:loc] stringByAppendingPathComponent:@"messages.json"];
-    NSData *data = [NSData dataWithContentsOfFile:msgPath];
-    if (!data) continue;
-    NSDictionary *dict = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
-    if (![dict isKindOfClass:[NSDictionary class]]) continue;
-    for (NSString *k in dict) {
-      if ([[k lowercaseString] isEqualToString:msgKey]) {
-        NSDictionary *entry = dict[k];
-        if ([entry isKindOfClass:[NSDictionary class]] &&
-            [entry[@"message"] isKindOfClass:[NSString class]]) {
-          return entry[@"message"];
-        }
-      }
-    }
+    NSDictionary<NSString *, NSString *> *flat = SXCachedLocaleMessages(msgPath);
+    if (!flat) continue;
+    NSString *resolved = flat[msgKey];
+    if (resolved) return resolved;
   }
   return rawValue;
 }
 
 static NSDictionary * _Nullable SXReadManifestInDirectory(NSString *dir) {
-  NSData *data = [NSData dataWithContentsOfFile:[dir stringByAppendingPathComponent:@"manifest.json"]];
+  static NSCache<NSString *, id> *cache;
+  static dispatch_once_t once;
+  dispatch_once(&once, ^{ cache = [[NSCache alloc] init]; });
+  NSString *manifestPath = [dir stringByAppendingPathComponent:@"manifest.json"];
+  NSDate *mtime = [[[NSFileManager defaultManager] attributesOfItemAtPath:manifestPath error:nil] fileModificationDate];
+  if (!mtime) return nil;
+  NSString *key = [NSString stringWithFormat:@"%@|%f", manifestPath, mtime.timeIntervalSince1970];
+  id cached = [cache objectForKey:key];
+  if (cached) {
+    return [cached isKindOfClass:[NSDictionary class]] ? (NSDictionary *)cached : nil;
+  }
+  NSData *data = [NSData dataWithContentsOfFile:manifestPath];
   NSDictionary *m = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
-  return [m isKindOfClass:[NSDictionary class]] ? m : nil;
+  if ([m isKindOfClass:[NSDictionary class]]) {
+    [cache setObject:m forKey:key];
+    return m;
+  }
+  [cache setObject:[NSNull null] forKey:key];
+  return nil;
 }
 
 /// Chromium ID implied by the manifest's "key" (nil for unsigned packages, whose ID depends on their folder).
@@ -3651,11 +3688,8 @@ static std::string SXQueryParam(const std::string &query, const std::string &key
                                           forTab:(nullable SXBrowserTab *)activeTab {
   NSString *dir = entry[@"path"];
   if (!dir.length) return nil;
-  NSString *manifestPath = [dir stringByAppendingPathComponent:@"manifest.json"];
-  NSData *mdata = [NSData dataWithContentsOfFile:manifestPath];
-  if (!mdata) return nil;
-  NSDictionary *manifest = [NSJSONSerialization JSONObjectWithData:mdata options:0 error:nil];
-  if (![manifest isKindOfClass:[NSDictionary class]]) return nil;
+  NSDictionary *manifest = SXReadManifestInDirectory(dir);
+  if (!manifest) return nil;
 
   NSDictionary *action = manifest[@"action"];
   if (![action isKindOfClass:[NSDictionary class]]) action = manifest[@"browser_action"];

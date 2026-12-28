@@ -3,6 +3,26 @@
 
 namespace safarium {
 
+// A perpendicular pull is a tear-off, not a brief reorder on the way
+// out. Wait for the edge before picking it up. Require a deliberate
+// return inside the source strip before bringing the reorder glass back.
+inline bool startsTabDrag(lg::Rect strip, lg::Vec2 start, lg::Vec2 point, bool vertical, bool single) {
+    const auto delta = point - start;
+    if (delta.lenSq() <= 25.f) return false;
+    if (single || !strip.contains(point)) return true;
+    return vertical ? std::abs(delta.y) >= std::abs(delta.x) : std::abs(delta.x) >= std::abs(delta.y);
+}
+
+inline bool tabOutsideStrip(lg::Rect strip, lg::Vec2 point, bool detached) {
+    return !(detached ? strip.inset(4.f) : strip).contains(point);
+}
+
+// Keep the lift in height and artwork, without widening the tab beyond
+// its peers. The enclosing transform applies the scale to the whole face.
+inline lg::Rect tabLiftBounds(lg::Rect rect, float scale) {
+    return rect.inset((rect.w - rect.w / scale) * .5f, 0.f);
+}
+
 // Scale the entire control and its artwork together. Layout and drag targets
 // stay in logical points even while the glass is lifted.
 class GlassDragLift {

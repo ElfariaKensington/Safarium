@@ -44,7 +44,7 @@ public:
     bool useCompositorOverscrollStart = false;
 
     void setStageWidth(float width);
-    bool input(const lg::InputEvent&, double timestamp);
+    bool input(const lg::InputEvent&, double timestamp, bool smoothedWheel = false);
     bool awaitingDirection() const;
     void handleCompositorHorizontalOverscroll(float accumulatedX, float deltaX, double timestamp);
     void tick(float dt);
@@ -57,7 +57,7 @@ public:
     void waitForPageUpdate();
 
 private:
-    enum class State { idle, tracking, animating };
+    enum class State { idle, tracking, wheelTracking, animating, wheelSettling };
     State state_ = State::idle;
     Direction direction_ = Direction::back;
     float width_ = 0;
@@ -67,13 +67,15 @@ private:
     bool swipeOwnsMomentum_ = false;
     double shiftWheelUntil_ = 0;
     bool shiftWheelNavigating_ = false;
+    float wheelTarget_ = 0, wheelRemaining_ = 0;
     float accumulatedX_ = 0, accumulatedY_ = 0, travel_ = 0;
     bool committing_ = false;
     float animationElapsed_ = 0, animationDuration_ = 0, animationStart_ = 0, animationSlope_ = 0;
     std::optional<Direction> committedDirection_;
     float holdRemaining_ = 0, fadeRemaining_ = 0;
 
-    bool shiftWheel(float dx, double timestamp);
+    bool settling() const { return state_ == State::animating || state_ == State::wheelSettling; }
+    bool shiftWheel(float dx, double timestamp, bool smoothed = false);
     bool canNavigate(Direction direction) const;
     bool horizontalIntent() const;
     bool beginSwipe(Direction direction, float initialDelta, double timestamp);

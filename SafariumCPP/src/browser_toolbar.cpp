@@ -1026,6 +1026,12 @@ void BrowserToolbar::layout(float w, float h) {
         if (j + 1 < visible_ && !pinned(i + 1))
             cursor += pinned(i) ? kTabPinnedGroupGap : kTabInterGap;
     }
+    if (dragging_) {
+        if (down_.i < first_ || down_.i >= first_ + visible_ || int(dragSlots_.size()) != visible_)
+            cancel();
+        else
+            layoutReorderSlots();
+    }
     if (closeOffsets_.size() != tabs.size()) departing_ = -1;
     closeOffsets_.assign(tabs.size(), 0);
     auto button = downloadButton();
@@ -1079,7 +1085,8 @@ int BrowserToolbar::tabAt(Vec2 point) const {
 }
 
 Rect BrowserToolbar::visualTabRect(int index) const {
-    if (dragging_ && index != down_.i && index >= first_ && index - first_ < int(dragSlots_.size())) {
+    if (dragging_ && index >= first_ && index - first_ < int(dragSlots_.size())) {
+        if (index == down_.i) return drag_.frame(dragHomeRect_, track_, origin_, mouse_).inset(-2.5f, -3.f);
         const Rect slot = dragSlots_[index - first_];
         if (slot.w > 0) return slot;
     }
@@ -1140,21 +1147,6 @@ void BrowserToolbar::beginDropReflow(std::vector<Rect> fromSlots, int insertedIn
         dropFromSlots_ = std::move(fromSlots);
         dropElapsed_ = 0;
         dropDuration_ = .27f;
-    }
-}
-
-void BrowserToolbar::setExternalDragHover(bool hovered, float targetPillWidth, float targetPillHeight) {
-    externalTargetHovered_ = hovered;
-    if (hovered) {
-        if (targetPillWidth > 0.f) {
-            externalTargetPillW_ = targetPillWidth;
-            if (externalPillW_ <= 0.f) externalPillW_ = targetPillWidth;
-        }
-        if (targetPillHeight > 0.f) externalTargetPillH_ = targetPillHeight;
-    }
-    if (reducedMotion_) {
-        externalMorph_ = hovered ? 0.f : 1.f;
-        if (externalTargetPillW_ > 0.f) externalPillW_ = externalTargetPillW_;
     }
 }
 
@@ -1513,6 +1505,7 @@ void BrowserToolbar::cancel() {
     standaloneDragCancelled_ = false;
     drag_ = {};
     dragSlots_.clear();
+    reorderSlots_.clear();
     dragStartWidths_.clear();
     dragPreHome_ = {};
     dragTargetHome_ = {};
@@ -1521,9 +1514,6 @@ void BrowserToolbar::cancel() {
     dragDepartingTab_ = -1;
     dragEdgeScrollAccum_ = 0.f;
     dragTrack_ = {};
-    externalTargetHovered_ = false;
-    externalMorph_ = 1.f;
-    externalPillW_ = 0.f;
     target_ = -1;
     hold_ = 0;
     edit_.handleMouseUp();
@@ -2242,7 +2232,7 @@ bool BrowserToolbar::input(const InputEvent &e) {
         int(dragSlots_.size()) == visible_) {
         dropFromSlots_.assign(tabs.size(), {});
         std::copy(dragSlots_.begin(), dragSlots_.end(), dropFromSlots_.begin() + first_);
-        dropFromSlots_[down_.i] = drag_.frame(dragHomeRect_, track_, origin_, mouse_).inset(-2.5f, -3.f);
+        dropFromSlots_[down_.i] = visualTabRect(down_.i);
         dropElapsed_ = 0;
         dropDuration_ = .27f;
         reorderLift_.land(down_.i);
@@ -2476,7 +2466,7 @@ bool BrowserToolbar::input(const InputEvent &e) {
         if (h != down_) cancelPagePress();
         if (down_.part == Part::Editor) edit_.handleMouseDrag(e.x, time_);
         const bool tabPress = down_.part == Part::Tab;
-        const bool tabMoved = tabPress && (mouse_ - origin_).lenSq() > 25;
+        const bool tabMoved = tabPress && startsTabDrag(track_, origin_, mouse_, false, tabs.size() == 1);
         const bool separateAddress = standaloneAddress() && tabs.size() > 1;
         if (separateAddress && tabMoved)
             standaloneDragCancelled_ = true;
@@ -2501,21 +2491,25 @@ bool BrowserToolbar::input(const InputEvent &e) {
                     down_ = pressedTab;
                     mouse_ = curMouse;
                 }
+                if (down_.i < first_ || down_.i >= first_ + visible_) {
+                    cancel();
+                    return true;
+                }
                 origin_ = thresholdOrigin;
                 drag_.rowBreakaway = 0.f;
                 drag_.rowResistance = 1.f;
-                const bool canAnimateMorph = switchingBg && !reducedMotion_ &&
+                const bool canAnimateMorph = !reducedMotion_ &&
                                              first_ == oldFirst && int(preSlots.size()) == visible_ && preHome.w > 0.f;
-                dragPreHome_ = canAnimateMorph ? preHome : tabRect(down_.i);
-                dragTargetHome_ = tabRect(down_.i);
+                dragPreHome_ = preHome.w > 0 ? preHome : tabRect(down_.i);
+                layoutReorderSlots();
                 dragMorphElapsed_ = canAnimateMorph ? 0.f : transition.duration;
-                dragDepartingTab_ = canAnimateMorph ? oldSelected : -1;
+                dragDepartingTab_ = switchingBg && canAnimateMorph ? oldSelected : -1;
                 dragEdgeScrollAccum_ = 0.f;
                 dragHomeRect_ = canAnimateMorph ? dragPreHome_ : dragTargetHome_;
                 dragSlots_.resize(visible_);
                 dragStartWidths_.resize(visible_);
                 for (int j = 0; j < visible_; ++j) {
-                    dragSlots_[j] = canAnimateMorph ? preSlots[j] : visualTabRect(first_ + j);
+                    dragSlots_[j] = canAnimateMorph ? preSlots[j] : reorderSlots_[j];
                     dragStartWidths_[j] = dragSlots_[j].w;
                 }
                 dragTrack_ = track_;
@@ -2550,7 +2544,7 @@ bool BrowserToolbar::input(const InputEvent &e) {
             releaseFrames.resize(tabs.size());
             for (int j = 0; j < visible_; ++j)
                 releaseFrames[first_ + j] = dragSlots_[j];
-            const Rect release = drag_.frame(dragHomeRect_, track_, origin_, mouse_).inset(-2.5f,-3.f);
+            const Rect release = visualTabRect(from);
             releaseFrames.erase(releaseFrames.begin() + from);
             releaseFrames.insert(releaseFrames.begin() + to, release);
         } else if (drag && detached && !reducedMotion_ && int(dragSlots_.size()) == visible_) {
@@ -2588,65 +2582,50 @@ bool BrowserToolbar::input(const InputEvent &e) {
     return false;
 }
 
-void BrowserToolbar::updateDrag() {
-    if (tabs.size() == 1) {
-        drag_.outside = drag_.preview = true;
-        return;
+void BrowserToolbar::layoutReorderSlots() {
+    using namespace safarium::Metrics;
+    // Keep the address layout intact for release. While dragging, all
+    // visible tabs within a group share the space, including the active one.
+    const int from = down_.i - first_;
+    int pins = 0;
+    while (pins < visible_ && tabs[first_ + pins].pinned) ++pins;
+    const int regular = visible_ - pins;
+    const float gaps = (pins && regular ? kTabPinnedGroupGap : 0.f) +
+                       std::max(0, regular - 1) * kTabInterGap;
+    const float span = std::max(0.f, track_.w - gaps);
+    const float pinWidth = pins ? std::min(36.f, span / visible_) : 0.f;
+    const float width = regular ? (span - pins * pinWidth) / regular : 0.f;
+    float x = track_.x + (regular ? 0.f : (span - pins * pinWidth) * .5f);
+    reorderSlots_.resize(visible_);
+    for (int j = 0; j < visible_; ++j) {
+        const float w = j < pins ? pinWidth : width;
+        reorderSlots_[j] = {x, track_.y, w, track_.h};
+        x += w;
+        if (j + 1 >= pins) x += j + 1 == pins ? kTabPinnedGroupGap : kTabInterGap;
     }
-    drag_.update(track_, mouse_);
+    // Keep the same point under the pointer as the lifted tab narrows.
+    dragTargetHome_ = reorderSlots_[from];
+    const float grab = clampf((origin_.x - dragPreHome_.x) / std::max(1.f, dragPreHome_.w), 0.f, 1.f);
+    dragTargetHome_.x = dragPreHome_.x + (dragPreHome_.w - dragTargetHome_.w) * grab;
+}
+
+void BrowserToolbar::updateDrag() {
+    drag_.outside = drag_.preview = tabs.size() == 1 || tabOutsideStrip(track_, mouse_, drag_.outside);
+    if (reducedMotion_) drag_.elapsed = drag_.outside ? 1.f : 0.f;
     if (drag_.outside) return;
     const int from = down_.i - first_;
-    if (from < 0 || from >= visible_ || int(slots_.size()) != visible_) return;
-    const bool dragPinned = tabs[down_.i].pinned;
-    std::vector<int> groupSlots;
-    groupSlots.reserve(visible_);
-    for (int j = 0; j < visible_; ++j) {
-        if (tabs[first_ + j].pinned == dragPinned)
-            groupSlots.push_back(j);
-    }
-    if (groupSlots.size() <= 1) {
-        target_ = down_.i;
-        return;
-    }
-    const float groupStartX = slots_[groupSlots.front()].x;
-    const float groupEndX = slots_[groupSlots.back()].right();
-    const float activeW = dragTargetHome_.w > 0.f ? dragTargetHome_.w : slots_[from].w;
-    std::vector<float> otherWidths;
-    otherWidths.reserve(groupSlots.size() - 1);
-    int currentRank = 0;
-    for (int r = 0; r < int(groupSlots.size()); ++r) {
-        if (first_ + groupSlots[r] == target_) currentRank = r;
-        if (groupSlots[r] != from) otherWidths.push_back(slots_[groupSlots[r]].w);
-    }
-    auto leftForRank = [&](int r) {
-        float cur = groupStartX;
-        for (int p = 0; p < r && p < int(otherWidths.size()); ++p) {
-            cur += otherWidths[p];
-            const bool nextIsInactivePin = dragPinned && (p + 1 < r);
-            if (!nextIsInactivePin)
-                cur += dragPinned ? safarium::Metrics::kTabPinnedGroupGap : safarium::Metrics::kTabInterGap;
-        }
-        return cur;
-    };
-    const float baseLeft = dragTargetHome_.w > 0.f ? dragTargetHome_.x : slots_[from].x;
-    const float desiredLeft = clampf(baseLeft + (mouse_.x - origin_.x),
-                                     groupStartX, std::max(groupStartX, groupEndX - activeW));
-    int newRank = currentRank;
-    while (newRank > 0) {
-        const float prevL = leftForRank(newRank - 1);
-        const float curL = leftForRank(newRank);
-        const float hyst = std::min(3.5f, 0.12f * std::max(1.f, curL - prevL));
-        if (desiredLeft < 0.5f * (prevL + curL) - hyst) --newRank;
-        else break;
-    }
-    while (newRank + 1 < int(groupSlots.size())) {
-        const float curL = leftForRank(newRank);
-        const float nextL = leftForRank(newRank + 1);
-        const float hyst = std::min(3.5f, 0.12f * std::max(1.f, nextL - curL));
-        if (desiredLeft > 0.5f * (curL + nextL) + hyst) ++newRank;
-        else break;
-    }
-    target_ = first_ + groupSlots[newRank];
+    if (from < 0 || from >= visible_ || int(reorderSlots_.size()) != visible_) return;
+
+    const float dx = mouse_.x - origin_.x;
+    auto desired = dragTargetHome_;
+    desired.x += dx;
+    const int current = std::clamp(target_ - first_, 0, visible_ - 1);
+    int to = drag_.targetSlot(reorderSlots_, desired, current, std::min(3.5f, desired.w * .12f));
+    // Redistributing the address width alone must not swap a neighbor.
+    if (std::abs(dx) < desired.w * .35f) to = from;
+    while (to != from && tabs[first_ + to].pinned != tabs[down_.i].pinned)
+        to += to > from ? -1 : 1;
+    target_ = first_ + to;
 }
 
 void BrowserToolbar::dismissTabPreview() {
@@ -2930,8 +2909,6 @@ bool BrowserToolbar::hasActiveAnimation() const {
     if (active_ && !editing_ && down_.part == Part::Empty && hover_.part != Part::Empty &&
         toolTipDelay >= 0.f && dwell_ < toolTipDelay)
         return true;
-    const float targetMorph = externalTargetHovered_ ? 0.f : 1.f;
-    if (std::fabs(externalMorph_ - targetMorph) > .002f) return true;
     if (externalDropIndex_ >= 0 && externalDropSlots_ != externalDropTargets_) return true;
     if (lights.visible && lightGlyphs_ > 1e-4f && lightGlyphs_ < 1.f - 1e-4f) return true;
     for (const auto* g : {&side_, &profile_, &nav_, &extensions, &leftTools_, &tools_, &privacy_}) {
@@ -3105,18 +3082,6 @@ void BrowserToolbar::tick(float dt) {
             cur = {step(cur.x, dst.x), step(cur.y, dst.y), step(cur.w, dst.w), step(cur.h, dst.h)};
         }
     }
-    {
-        const float targetMorph = externalTargetHovered_ ? 0.f : 1.f;
-        if (reducedMotion_) {
-            externalMorph_ = targetMorph;
-            if (externalTargetPillW_ > 0.f) externalPillW_ = externalTargetPillW_;
-        } else {
-            const float follow = 1.f - std::exp(-18.f * std::min(dt, .1f));
-            externalMorph_ = std::abs(externalMorph_ - targetMorph) < .002f ? targetMorph : lerpf(externalMorph_, targetMorph, follow);
-            if (externalTargetPillW_ > 0.f)
-                externalPillW_ = std::abs(externalPillW_ - externalTargetPillW_) < .2f ? externalTargetPillW_ : lerpf(externalPillW_, externalTargetPillW_, follow);
-        }
-    }
     if (!dragging_) return;
     if (reducedMotion_) {
         dragMorphElapsed_ = transition.duration;
@@ -3134,20 +3099,12 @@ void BrowserToolbar::tick(float dt) {
             dragEdgeScrollAccum_ += dt;
             if (dragEdgeScrollAccum_ >= .09f) {
                 dragEdgeScrollAccum_ = 0.f;
-                const Rect oldTarget = tabRect(down_.i);
                 first_ += pullLeft ? -1 : 1;
                 layout(width_, height_);
-                const Rect newTarget = tabRect(down_.i);
-                const float shiftX = newTarget.x - oldTarget.x;
-                dragPreHome_.x += shiftX;
-                dragTargetHome_ = newTarget;
-                origin_.x += shiftX;
-                dragSlots_.resize(visible_);
-                dragStartWidths_.resize(visible_);
-                for (int j = 0; j < visible_; ++j) {
-                    dragSlots_[j] = slots_[j];
-                    dragStartWidths_[j] = slots_[j].w;
-                }
+                if (!dragging_) return;
+                dragSlots_ = reorderSlots_;
+                for (int j = 0; j < visible_; ++j)
+                    dragStartWidths_[j] = reorderSlots_[j].w;
                 dragMorphElapsed_ = transition.duration;
                 updateDrag();
             }
@@ -3158,68 +3115,41 @@ void BrowserToolbar::tick(float dt) {
     dragHomeRect_ = transition.interpolate(dragPreHome_, dragTargetHome_, dragMorphElapsed_);
     const int from = down_.i - first_, to = target_ - first_;
     if (from < 0 || from >= visible_ || to < 0 || to >= visible_ ||
-        dragSlots_.size() != slots_.size()) return;
+        dragSlots_.size() != slots_.size() || reorderSlots_.size() != slots_.size()) return;
     const float morphU = transition.duration > 0.f ? clampf(dragMorphElapsed_ / transition.duration, 0.f, 1.f) : 1.f;
     const float morphT = reducedMotion_ ? 1.f : (transition.curve ? transition.curve(morphU) : morphU);
     for (int j = 0; j < visible_; ++j) {
         if (j == from) continue;
-        const float startW = j < int(dragStartWidths_.size()) ? dragStartWidths_[j] : slots_[j].w;
-        dragSlots_[j].w = lerpf(startW, slots_[j].w, morphT);
-        dragSlots_[j].y = slots_[j].y;
-        dragSlots_[j].h = slots_[j].h;
+        const auto slot = reorderSlots_[j];
+        dragSlots_[j].w = lerpf(dragStartWidths_[j], slot.w, morphT);
+        dragSlots_[j].y = slot.y;
+        dragSlots_[j].h = slot.h;
     }
-    auto isInactivePin = [&](int globalIdx) {
-        return tabs[globalIdx].pinned && globalIdx != selected;
+    // Reflow the same sequence for both modes. A tear-off removes the
+    // placeholder and centers the remaining tabs inside the original track.
+    std::vector<int> order;
+    order.reserve(visible_);
+    for (int j = 0; j < visible_; ++j)
+        if (j != from) order.push_back(j);
+    if (!drag_.outside) order.insert(order.begin() + to, from);
+    auto gapAfter = [&](size_t pos) {
+        if (pos + 1 == order.size() || tabs[first_ + order[pos+1]].pinned) return 0.f;
+        return tabs[first_ + order[pos]].pinned ? Metrics::kTabPinnedGroupGap : Metrics::kTabInterGap;
     };
-    const float follow = reducedMotion_ ? 1.f : (1.f - std::exp(-22.f * dt));
-    float minX = 1e9f, maxRight = -1e9f;
-    if (drag_.outside) {
-        std::vector<int> rem;
-        rem.reserve(visible_);
-        for (int j = 0; j < visible_; ++j)
-            if (j != from) rem.push_back(j);
-        float remSpan = 0.f;
-        for (size_t k = 0; k < rem.size(); ++k) {
-            remSpan += dragSlots_[rem[k]].w;
-            if (k + 1 < rem.size() && !isInactivePin(first_ + rem[k + 1]))
-                remSpan += isInactivePin(first_ + rem[k]) ? safarium::Metrics::kTabPinnedGroupGap
-                                                          : safarium::Metrics::kTabInterGap;
-        }
-        float cursor = track_.x + (track_.w - remSpan) * .5f;
-        for (size_t k = 0; k < rem.size(); ++k) {
-            const int j = rem[k];
-            dragSlots_[j].x = lerpf(dragSlots_[j].x, cursor, follow);
-            minX = std::min(minX, cursor);
-            maxRight = std::max(maxRight, cursor + dragSlots_[j].w);
-            cursor += dragSlots_[j].w;
-            if (k + 1 < rem.size() && !isInactivePin(first_ + rem[k + 1]))
-                cursor += isInactivePin(first_ + j) ? safarium::Metrics::kTabPinnedGroupGap
-                                                    : safarium::Metrics::kTabInterGap;
-        }
-    } else {
-        std::vector<int> seq;
-        seq.reserve(visible_);
-        for (int j = 0; j < visible_; ++j)
-            if (j != from) seq.push_back(j);
-        seq.insert(seq.begin() + std::clamp(to, 0, int(seq.size())), from);
-        float cursor = track_.x;
-        for (int p = 0; p < int(seq.size()); ++p) {
-            const int j = seq[p];
-            const float w = (j == from) ? dragHomeRect_.w : dragSlots_[j].w;
-            if (j != from) {
-                dragSlots_[j].x = lerpf(dragSlots_[j].x, cursor, follow);
-                minX = std::min(minX, cursor);
-                maxRight = std::max(maxRight, cursor + w);
-            }
-            cursor += w;
-            if (p + 1 < int(seq.size()) && !isInactivePin(first_ + seq[p + 1]))
-                cursor += isInactivePin(first_ + j) ? safarium::Metrics::kTabPinnedGroupGap
-                                                    : safarium::Metrics::kTabInterGap;
-        }
+    Rect targetTrack = track_;
+    if (drag_.outside && !order.empty()) {
+        float span = 0;
+        for (size_t p = 0; p < order.size(); ++p)
+            span += dragSlots_[order[p]].w + gapAfter(p);
+        targetTrack = {track_.center().x - span * .5f, track_.y, span, track_.h};
     }
-    const Rect targetTrack = (drag_.outside && minX < maxRight)
-        ? Rect{minX, track_.y, maxRight - minX, track_.h}
-        : track_;
+    const float follow = reducedMotion_ ? 1.f : (1.f - std::exp(-22.f * dt));
+    float cursor = drag_.outside ? targetTrack.x : reorderSlots_.front().x;
+    for (size_t p = 0; p < order.size(); ++p) {
+        const int j = order[p];
+        if (j != from) dragSlots_[j].x = lerpf(dragSlots_[j].x, cursor, follow);
+        cursor += (j == from ? dragHomeRect_.w : dragSlots_[j].w) + gapAfter(p);
+    }
     if (dragTrack_.w <= 0.f) dragTrack_ = track_;
     dragTrack_.x = lerpf(dragTrack_.x, targetTrack.x, follow);
     dragTrack_.y = targetTrack.y;
@@ -3391,7 +3321,7 @@ void BrowserToolbar::drawTab(const ElementContext &c, DrawList &out, Renderer &r
     } else if (!moving && !current && over > .001f) {
         out.uiMainRects.push_back(makeRectCmd(c, r.inset(3, 3), 15, toolbarInk(c, .05f * over)));
     }
-    if (!current && (tab.pinned || r.w < compactTabLabelMinWidth)) {
+    if ((!current || moving) && (tab.pinned || r.w < compactTabLabelMinWidth)) {
         const float size = std::min(16.f, r.w - 2);
         Rect icon{r.center().x - size / 2, cy - size / 2, size, size};
         if (tab.favicon)
@@ -3505,7 +3435,7 @@ void BrowserToolbar::drawTab(const ElementContext &c, DrawList &out, Renderer &r
         return;
     }
     if (moving) over = 1;
-    bool close = !overviewActive && tabs.size() > 1 && !tab.pinned && over > .02f;
+    bool close = !overviewActive && tabs.size() > 1 && !tab.pinned && over > .02f && !(moving && layout.shared);
     bool reload = page && !tab.readerActive && (over > .1f || pageLoading);
     if (page) {
         if (reload) {
@@ -3878,7 +3808,9 @@ void BrowserToolbar::drawTabs(const ElementContext &c, DrawList &out, Renderer &
     }
     if (!dragging_ || down_.i != selected) {
         Rect pill = dragging_ ? dragSlots_[selected - first_].inset(3, 3) : selectionRect();
-        const ScopedPopoverTransform settle(out, {pill.center(), reorderLift_.landingScale(selected), 1.f});
+        const float scale = reorderLift_.landingScale(selected);
+        const ScopedPopoverTransform settle(out, {pill.center(), scale, 1.f});
+        pill = tabLiftBounds(pill, scale);
         const bool compactHover = actionsVisible_ && !editing_ && pill.w < 170;
         auto addressContext = selectedAddressContext(c, editing_);
         if (privateMode) addressContext.darkMode = true;
@@ -3994,17 +3926,7 @@ void BrowserToolbar::drawTabs(const ElementContext &c, DrawList &out, Renderer &
 
 void BrowserToolbar::drawDrag(const ElementContext &c, DrawList &out, Renderer &renderer) {
     Rect card = drag_.frame(dragHomeRect_, track_, origin_, mouse_);
-    float morph = drag_.progress();
-    if (drag_.outside && externalMorph_ < .999f) {
-        morph *= externalMorph_;
-        const float pillW = std::max(56.f, externalPillW_ > 0.f ? externalPillW_ - 5.f : dragHomeRect_.w - 5.f);
-        const float pillH = std::max(26.f, externalTargetPillH_ > 0.f ? externalTargetPillH_ - 6.f : dragHomeRect_.h - 6.f);
-        const float w = lerpf(pillW, drag_.previewWidth, morph);
-        const float h = lerpf(pillH, drag_.previewHeight, morph);
-        const float blend = 1.f - externalMorph_;
-        const Vec2 center{lerpf(card.center().x, mouse_.x, blend), lerpf(card.center().y, mouse_.y, blend)};
-        card = {center.x - w * .5f, center.y - h * .5f, w, h};
-    }
+    const float morph = drag_.progress();
     if (drag_.outside || tabs.size() == 1) {
         detachedPreviewRelative_ = {card.x - mouse_.x, card.y - mouse_.y, card.w, card.h};
     }
@@ -4014,20 +3936,15 @@ void BrowserToolbar::drawDrag(const ElementContext &c, DrawList &out, Renderer &
 void BrowserToolbar::drawSingleTabDragPreview(const ElementContext& c, DrawList& out, Renderer& renderer,
                                                int index, Vec2 pointer) {
     if (index < 0 || index >= int(tabs.size())) return;
-    const float morph = externalMorph_;
-    const float pillW = std::max(56.f, externalPillW_ > 0.f ? externalPillW_ - 5.f : 180.f);
-    const float pillH = std::max(26.f, externalTargetPillH_ > 0.f ? externalTargetPillH_ - 6.f : 30.f);
-    const float w = lerpf(pillW, drag_.previewWidth, morph);
-    const float h = lerpf(pillH, drag_.previewHeight, morph);
+    const float w = drag_.previewWidth, h = drag_.previewHeight;
     detachedPreviewRelative_ = {-w * .5f, -h * .5f, w, h};
-    drawDragCard(c, out, renderer, index, detachedPreviewAt(pointer), morph);
+    drawDragCard(c, out, renderer, index, detachedPreviewAt(pointer), 1.f);
 }
 
 void BrowserToolbar::drawDragCard(const ElementContext& c, DrawList& out, Renderer& renderer,
                                  int index, Rect card, float t) {
-    float width = card.w, height = card.h;
-    bool overflow =
-        out.popupTarget && (tabs.size() == 1 || drag_.outside || externalTargetHovered_ ||
+    const bool overflow =
+        out.popupTarget && (tabs.size() == 1 || drag_.outside || t > 0 ||
                             card.y < 0 || card.bottom() > height_ || card.x < 0 || card.right() > width_);
     DrawList &layer = overflow ? *out.popupTarget : out;
     if (overflow) {
@@ -4035,14 +3952,19 @@ void BrowserToolbar::drawDragCard(const ElementContext& c, DrawList& out, Render
         layer.popupIgnoresMouse = true;
     }
     const bool reordering = dragging_ && !drag_.outside && tabs.size() > 1 && t == 0.f;
-    const ScopedPopoverTransform lift(layer, {card.center(), reordering ? reorderLift_.scale() : 1.f, 1.f});
+    const float scale = dragging_ ? lerpf(reorderLift_.scale(), 1.f, t) : 1.f;
+    const ScopedPopoverTransform lift(layer, {card.center(), scale, 1.f});
+    card = tabLiftBounds(card, scale);
+    const float width = card.w, height = card.h;
     if (reordering) {
         auto face = c;
         if (privateMode && index == selected) face.darkMode = true;
         drawReorderingTabGlass(face, layer, card);
     } else {
-        drawLiftedTab(c, layer, card, t);
-        if (t > 0 && !layer.uiOverlayRects.empty())
+        // The framework selects glass at exactly zero. The first detached
+        // frame can be drawn before tick has advanced the card transition.
+        drawLiftedTab(c, layer, card, std::max(.001f, t));
+        if (!layer.uiOverlayRects.empty())
             layer.uiOverlayRects.back().radius = lerpf(15.f, 0.f, t);
     }
     const float imageAlpha = clampf((t - .25f) * 2, 0, 1);

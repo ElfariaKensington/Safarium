@@ -19,6 +19,7 @@ class ToolbarRows {
         std::vector<uint8_t> pixels;
     };
     std::map<int, Row> rows_;
+    mutable std::vector<uint8_t> scratch_;
     size_t used_ = 0;
     int width_ = 0;
     static constexpr size_t budget = 32u << 20;
@@ -32,18 +33,23 @@ class ToolbarRows {
         std::memset(bytes, 0, mask);
         auto* dst = bytes + mask;
         for (int i = 0; i < groups; ++i) {
-            if (std::memcmp(src, src + 4, (group - 1) * 4) == 0) {
-                bytes[i / 8] |= 1u << (i % 8);
-                std::memcpy(dst, src, 4);
+            uint32_t px[group];
+            std::memcpy(px, src, sizeof(px));
+            const uint32_t p0 = px[0];
+            const uint32_t diff = (px[1] ^ p0) | (px[2] ^ p0) | (px[3] ^ p0) |
+                                  (px[4] ^ p0) | (px[5] ^ p0) | (px[6] ^ p0) | (px[7] ^ p0);
+            if (diff == 0) {
+                bytes[i >> 3] |= uint8_t(1u << (i & 7));
+                std::memcpy(dst, &p0, 4);
                 dst += 4;
             } else {
-                std::memcpy(dst, src, group * 4);
-                dst += group * 4;
+                std::memcpy(dst, px, sizeof(px));
+                dst += sizeof(px);
             }
-            src += group * 4;
+            src += sizeof(px);
         }
-        const int tail = width % group * 4;
-        std::memcpy(dst, src, tail);
+        const int tail = (width % group) * 4;
+        if (tail) std::memcpy(dst, src, tail);
         return size_t(dst - bytes) + tail;
     }
 
@@ -52,8 +58,11 @@ class ToolbarRows {
         const auto* mask = row.pixels.data();
         const auto* src = mask + (groups + 7) / 8;
         for (int i = 0; i < groups; ++i) {
-            if (mask[i / 8] & (1u << (i % 8))) {
-                for (int j = 0; j < group; ++j) std::memcpy(dst + j * 4, src, 4);
+            if (mask[i >> 3] & uint8_t(1u << (i & 7))) {
+                uint32_t p0;
+                std::memcpy(&p0, src, 4);
+                uint32_t px[group] = {p0, p0, p0, p0, p0, p0, p0, p0};
+                std::memcpy(dst, px, sizeof(px));
                 src += 4;
             } else {
                 std::memcpy(dst, src, group * 4);
@@ -61,7 +70,8 @@ class ToolbarRows {
             }
             dst += group * 4;
         }
-        std::memcpy(dst, src, width % group * 4);
+        const int tail = (width % group) * 4;
+        if (tail) std::memcpy(dst, src, tail);
     }
 
 public:
@@ -71,14 +81,21 @@ public:
             used_ = 0;
             width_ = width;
         }
-        std::vector<uint8_t> packed(width * 4 + (width / group + 7) / 8);
-        for (int i = 0; i < count; ++i, src += width * 4) {
-            const auto size = pack(src, width, packed.data());
-            auto& row = rows_[y + i];
+        const size_t need = size_t(width) * 4 + size_t((width / group + 7) / 8);
+        if (scratch_.size() < need) scratch_.resize(need);
+        auto hint = rows_.lower_bound(y);
+        for (int i = 0; i < count; ++i, src += size_t(width) * 4) {
+            const auto size = pack(src, width, scratch_.data());
+            const int key = y + i;
+            if (hint == rows_.end() || hint->first != key) {
+                hint = rows_.emplace_hint(hint, key, Row{});
+            }
+            auto& row = hint->second;
             used_ -= row.pixels.capacity();
             row.x = x;
-            row.pixels.assign(packed.data(), packed.data() + size);
+            row.pixels.assign(scratch_.data(), scratch_.data() + size);
             used_ += row.pixels.capacity();
+            ++hint;
         }
         // Evict the most distant rows first, including map overhead in the
         // bound so a flat page cannot grow the index indefinitely.
@@ -95,12 +112,13 @@ public:
     // replaced content at the old coordinates. Check the overlap if present.
     bool agrees(int y, int x, int width, const uint8_t* page, int height, int left, int right) const {
         if (width != width_ || rows_.empty()) return true;
-        std::vector<uint8_t> line(width * 4);
+        const size_t rowBytes = size_t(width) * 4;
+        if (scratch_.size() < rowBytes) scratch_.resize(rowBytes);
         for (int i = 0; i < std::min(height, 32); i += 4) {
             auto it = rows_.find(y + i);
             if (it == rows_.end() || it->second.x != x) continue;
-            unpack(it->second, width, line.data());
-            if (std::memcmp(line.data() + left * 4, page + (i * width + left) * 4,
+            unpack(it->second, width, scratch_.data());
+            if (std::memcmp(scratch_.data() + left * 4, page + (i * width + left) * 4,
                             (width - left - right) * 4)) return false;
         }
         return true;

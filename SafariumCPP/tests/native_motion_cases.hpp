@@ -85,9 +85,39 @@ inline int exerciseNativePageMotion(SafariumApp& app, lg::Renderer& renderer,
         mouse.dy = back ? 12 : 0;
         mouse.dx = back ? 0 : -12;
         const auto from = title();
+        auto displacement = [&] {
+            DrawList frame;
+            app.buildDrawList(frame, renderer);
+            for (const auto& image : frame.images) {
+                if (image.style.layer != ImageLayer::Backdrop || image.image.height() != 1 ||
+                    image.image.width() != SwipeNavigationController::edgeShadowWidth) continue;
+                return back ? image.frame.right() : 1200.f - image.frame.right();
+            }
+            return 0.f;
+        };
         app.onInput(mouse);
-        if (title() != from) return fail("Shift wheel skipped the history animation");
-        for (int i = 0; i < 5; ++i) { draw(); app.onInput(mouse); }
+        for (int i = 0; i < 10; ++i) draw();
+        const float first = displacement();
+        if (title() != from || first < 80 || first > 150) return fail("One notch did not hold a partial preview");
+        for (int i = 0; i < 35; ++i) draw();
+        if (title() != from || displacement() != 0) return fail("A single notch changed history");
+        float previous = 0;
+        for (int i = 0; i < 4; ++i) {
+            app.onInput(mouse);
+            for (int j = 0; j < 8; ++j) draw();
+            const float distance = displacement();
+            if (title() != from || distance < previous + 70 || distance > previous + 150)
+                return fail("Shift wheel history edge did not follow each notch");
+            previous = distance;
+        }
+        mouse.dx *= -1; mouse.dy *= -1;
+        app.onInput(mouse);
+        for (int j = 0; j < 8; ++j) draw();
+        const float reversed = displacement();
+        if (reversed <= 0 || reversed >= previous - 60 || title() != from)
+            return fail("Turning back did not retract the history preview");
+        std::cout << "Shift wheel " << (back ? "Back" : "Forward") << " travel "
+                  << first << " -> " << previous << " -> " << reversed << std::endl;
         if (!wait([&]{return title() == (back ? "Wheel" : "Next") && !app.isActiveWebLoading() &&
                             draw().w == 1200;}))
             return fail(back ? "Shift wheel Back failed" : "Shift wheel Forward failed");

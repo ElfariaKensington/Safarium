@@ -205,8 +205,7 @@ void SeparateStrip::cancelDrag(int landing) {
 
 void SeparateStrip::updateDrag(BrowserToolbar& toolbar) {
     if (!dragging_ || pressed_ < 0 || pressed_ >= int(toolbar.tabs.size())) return;
-    outside_ = toolbar.tabs.size() == 1 || pointer_.y < track_.y - 18 || pointer_.y > track_.bottom() + 18 ||
-               pointer_.x < track_.x - 28 || pointer_.x > track_.right() + 28;
+    outside_ = toolbar.tabs.size() == 1 || tabOutsideStrip(track_, pointer_, outside_);
     const float width = dragOrigin_.w;
     const float x = clampf(dragOrigin_.x + pointer_.x - pressOrigin_.x, track_.x, std::max(track_.x, track_.right() - width));
     slots_[pressed_] = {x, track_.y, width, track_.h};
@@ -260,7 +259,7 @@ bool SeparateStrip::input(const InputEvent& e, BrowserToolbar& toolbar) {
     if (e.type == E::MouseMove) {
         if (captured_) {
             if (closePressed_ >= 0 || audioPressed_ >= 0) return true;
-            if (!dragging_ && (pointer_ - pressOrigin_).lenSq() > 25) {
+            if (!dragging_ && startsTabDrag(track_, pressOrigin_, pointer_, false, toolbar.tabs.size() == 1)) {
                 if (pressed_ != toolbar.selected && !shift_ && !command_) {
                     const int targetTab = pressed_;
                     const Vec2 curPtr = pointer_;
@@ -488,8 +487,9 @@ void SeparateStrip::draw(const ElementContext& ctx, DrawList& out, Renderer& ren
     const auto selectionStyle = safarium::darkTabSelectionStyle(ctx);
     auto pill = [&](int index, Rect r) {
         if (!valid(r)) return;
-        const ScopedPopoverTransform settle(out, {r.center(), reorderLift_.landingScale(index), 1.f});
-        drawTabSurface(ctx, out, r.inset(2.5f, 3.f), !dragging_ && hovered_ == index, false, false,
+        const float scale = reorderLift_.landingScale(index);
+        const ScopedPopoverTransform settle(out, {r.center(), scale, 1.f});
+        drawTabSurface(ctx, out, tabLiftBounds(r.inset(2.5f, 3.f), scale), !dragging_ && hovered_ == index, false, false,
                        toolbar.tabs[index].address.empty(), selectionStyle, false, false, clip(track_));
     };
     if (!dragging_ || pressed_ != toolbar.selected) pill(toolbar.selected, active);
@@ -506,7 +506,7 @@ void SeparateStrip::draw(const ElementContext& ctx, DrawList& out, Renderer& ren
         } else {
             const auto card = tabRect(pressed_).inset(2.5f, 3.f);
             const ScopedPopoverTransform lift(out, {card.center(), reorderLift_.scale(), 1.f});
-            drawReorderingTabGlass(ctx, out, card);
+            drawReorderingTabGlass(ctx, out, tabLiftBounds(card, reorderLift_.scale()));
             drawSlot(ctx,out,renderer,toolbar,pressed_,true);
         }
     }

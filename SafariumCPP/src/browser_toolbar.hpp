@@ -246,8 +246,6 @@ class BrowserToolbar {
     bool dragDetached() const { return dragging_ && drag_.outside; }
     int draggedTab() const { return dragging_ ? down_.i : -1; }
     lg::Rect visualTrackRect() const { return (dragging_ && dragTrack_.w > 0.f) ? dragTrack_ : track_; }
-    void setExternalDragHover(bool hovered, float targetPillWidth = 0.f, float targetPillHeight = 30.f);
-    float externalDragMorph() const { return externalMorph_; }
     void setExternalDrop(int insertionIndex, bool pinned = false);
     void clearExternalDrop(bool animateClose = true);
     int externalDropIndex() const { return externalDropIndex_; }
@@ -408,7 +406,7 @@ class BrowserToolbar {
     void beginSwitch(int i);
     GlassDragLift reorderLift_;
     lg::TabDrag drag_;
-    std::vector<lg::Rect> dragSlots_;
+    std::vector<lg::Rect> dragSlots_, reorderSlots_;
     std::vector<float> dragStartWidths_;
     std::vector<lg::Rect> detachSlots_;
     lg::Rect dragPreHome_{};
@@ -421,15 +419,13 @@ class BrowserToolbar {
     std::vector<lg::Rect> dropFromSlots_;
     float dropElapsed_ = 0, dropDuration_ = .27f;
     lg::Rect detachedPreviewRelative_{};
-    bool externalTargetHovered_ = false;
-    float externalTargetPillW_ = 0.f, externalTargetPillH_ = 30.f;
-    float externalPillW_ = 0.f, externalMorph_ = 1.f;
     int externalDropIndex_ = -1;
     bool externalDropPinned_ = false;
     lg::Rect externalDropSlot_{};
     std::vector<lg::Rect> externalDropSlots_, externalDropTargets_;
     void recomputeExternalDropTargets();
     lg::Rect visualTabRect(int index) const;
+    void layoutReorderSlots();
     void updateDrag();
     void updateButtonTracking(float dt);
     void drawDrag(const lg::ElementContext &, lg::DrawList &, lg::Renderer &);

@@ -271,9 +271,7 @@ static Rect railTabSurface(Rect row) {
 
 void VerticalRail::updateDrag(BrowserToolbar& toolbar) {
     if (pressed_ < 0 || pressed_ >= count_) return;
-    const bool outside = pointer_.x < bounds_.x - 22 || pointer_.x > bounds_.right() + 26 ||
-                         pointer_.y < bounds_.y - 28 || pointer_.y > bounds_.bottom() + 28;
-    detached_ = count_ == 1 || outside;
+    detached_ = count_ == 1 || tabOutsideStrip(bounds_, pointer_, detached_);
     if (detached_) return;
     const float firstY = viewport_.y + firstRowInset - scroll_;
     const float lastY = firstY + std::max(0, count_ - 1) * rowStride;
@@ -394,7 +392,7 @@ bool VerticalRail::input(const InputEvent& event, BrowserToolbar& toolbar) {
     if (event.type == E::MouseMove) {
         hovered_ = row;
         if (capture_ == Capture::row && pressed_ >= 0) {
-            if (!dragging_ && (pointer_ - pressOrigin_).lenSq() > 25) {
+            if (!dragging_ && startsTabDrag(bounds_, pressOrigin_, pointer_, true, count_ == 1)) {
                 if (pressed_ != toolbar.selected && !modified_) {
                     const int targetTab = pressed_;
                     const Vec2 curPtr = pointer_;

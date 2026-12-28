@@ -9098,6 +9098,16 @@ static int exercisePageTransitions(SafariumApp& app, Renderer& renderer, const f
             ready = !app.isActiveWebLoading() && colors(frame) == std::vector<int>{i} ? ready+1 : 0;
         }
         if (ready < 5) return fail("The test page did not paint");
+        // The page changes from white after pageshow. Its pixels can be
+        // ready before the animated toolbar tint that showWebMenu samples.
+        const bool dark = i == 2;
+        int tintFrames = 0;
+        while (app.activeWebSlotForTesting().darkPage != dark && tintFrames < 60) {
+            draw();
+            ++tintFrames;
+        }
+        std::cout << "Page " << i << " toolbar appearance settled after " << tintFrames << " extra frames\n";
+        if (app.activeWebSlotForTesting().darkPage != dark) return fail("Page appearance did not settle");
         auto menu = InputEvent::signal(InputEvent::ContextMenu);
         menu.x = 440; menu.y = 220;
         app.onInput(menu);

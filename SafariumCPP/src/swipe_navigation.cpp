@@ -9,6 +9,10 @@ namespace {
 using Phase = lg::ScrollPhase;
 constexpr float snapshotTimeout = .90f;
 constexpr float timeoutFade = .08f;
+constexpr float wheelReleaseDelay = .12f;
+constexpr float smoothedReleaseDelay = .05f;
+constexpr float wheelResponse = .035f;
+constexpr float wheelCommitProgress = .25f;
 
 bool momentum(Phase phase) {
     return phase == Phase::MomentumBegan || phase == Phase::MomentumChanged || phase == Phase::MomentumEnded;
@@ -60,6 +64,7 @@ void SwipeNavigationController::cancelImmediately() {
     swipeOwnsMomentum_ = false;
     shiftWheelUntil_ = 0;
     shiftWheelNavigating_ = false;
+    wheelTarget_ = wheelRemaining_ = 0;
     clearTouch();
 }
 
@@ -109,27 +114,73 @@ bool SwipeNavigationController::beginSwipe(Direction direction, float initialDel
     return true;
 }
 
-bool SwipeNavigationController::shiftWheel(float dx, double timestamp) {
-    // Latch the first target for a burst. Reaching the edge of a carousel
-    // or completing a transition must not redirect the remaining ticks.
-    if (!dx) return shiftWheelNavigating_ && timestamp < shiftWheelUntil_;
+bool SwipeNavigationController::shiftWheel(float dx, double timestamp, bool smoothed) {
+    // A mouse has no contact phase. Keep the initial owner (including a
+    // horizontal scroller) until the wheel pauses, and track every detent.
     const bool continuing = timestamp < shiftWheelUntil_;
-    shiftWheelUntil_ = timestamp + .18;
-    if (continuing) return shiftWheelNavigating_;
-    if (state_ != State::idle || committedDirection_) {
-        shiftWheelNavigating_ = true;
-        return true;
+    if (!dx) return state_ == State::wheelTracking || (continuing && shiftWheelNavigating_);
+    // Some drivers insert a short inertial tail between turns. Resume
+    // the same swipe from the displayed position, even during its return.
+    if (state_ == State::wheelSettling) {
+        const float progress = visuals()->progress;
+        rawOffsetX_ = (direction_ == Direction::back ? width_ : -width_) * progress;
+        if (committing_) wheelTarget_ = std::max(wheelTarget_, progress);
+        state_ = State::wheelTracking;
+        committing_ = false;
+        velocityX_ = 0;
     }
-    const auto direction = dx > 0 ? Direction::back : Direction::forward;
-    shiftWheelNavigating_ = false;
-    if (directTouchActive_ || (canScrollHorizontally && canScrollHorizontally(direction)) ||
-        !canNavigate(direction) || !beginSwipe(direction, 0, timestamp)) return false;
-    shiftWheelNavigating_ = true;
-    endSwipe(false, true);
+    const bool tracking = state_ == State::wheelTracking;
+    shiftWheelUntil_ = timestamp + wheelReleaseDelay;
+    if (!tracking) {
+        if (continuing) return shiftWheelNavigating_;
+        if (state_ != State::idle || committedDirection_) {
+            shiftWheelNavigating_ = true;
+            return true;
+        }
+        const auto direction = dx > 0 ? Direction::back : Direction::forward;
+        shiftWheelNavigating_ = false;
+        if (directTouchActive_ || (canScrollHorizontally && canScrollHorizontally(direction)) ||
+            !canNavigate(direction) || !beginSwipe(direction, 0, timestamp)) return false;
+        state_ = State::wheelTracking;
+        shiftWheelNavigating_ = true;
+        wheelTarget_ = 0;
+    }
+
+    // Normalize travel across window sizes. Even an accelerated system
+    // line or page-sized step must not commit the navigation on its own.
+    const float directed = direction_ == Direction::back ? dx : -dx;
+    // A smoothed detent arrives as many accelerated samples. Bound its
+    // speed in pages per second, independently of device refresh rate.
+    const float interval = tracking ? std::clamp(float(timestamp - lastEventTime_), 0.f, .025f) : 1.f / 120.f;
+    const float limit = smoothed ? interval * 2.25f : .20f;
+    const float step = std::clamp(directed / 400.f, -limit, limit);
+    lastEventTime_ = timestamp;
+    wheelTarget_ = std::clamp(wheelTarget_ + step, 0.f, 1.f);
+    wheelRemaining_ = wheelReleaseDelay;
     return true;
 }
 
-bool SwipeNavigationController::input(const lg::InputEvent& event, double timestamp) {
+bool SwipeNavigationController::input(const lg::InputEvent& event, double timestamp, bool smoothedWheel) {
+    if (state_ == State::wheelTracking && event.type == lg::InputEvent::Scroll && event.phase == Phase::Cancelled) {
+        endSwipe(true);
+        return true;
+    }
+    if (smoothedWheel && event.type == lg::InputEvent::Scroll && !event.cmd && !event.ctrl && !event.alt) {
+        // A driver can end contact and synthesize momentum between every
+        // two detents. Only physical input changes the history distance.
+        if (momentum(event.phase) || event.phase == Phase::Ended) {
+            if (state_ == State::wheelTracking)
+                wheelRemaining_ = std::min(wheelRemaining_, smoothedReleaseDelay);
+            return shiftWheelNavigating_;
+        }
+        if (std::abs(event.dx) > std::abs(event.dy) * horizontalDominanceRatio)
+            return shiftWheel(event.dx, timestamp, true);
+        if (event.phase == Phase::Began && state_ == State::idle) {
+            shiftWheelNavigating_ = false;
+            shiftWheelUntil_ = 0;
+        }
+        return false;
+    }
     if (isShiftWheel(event)) return shiftWheel(event.dx, timestamp);
     const bool recognizedSwipe = event.type == lg::InputEvent::Swipe;
     if ((!recognizedSwipe && event.type != lg::InputEvent::Scroll) || !event.precise) return false;
@@ -142,7 +193,12 @@ bool SwipeNavigationController::input(const lg::InputEvent& event, double timest
         directTouchActive_ = true;
         swipeOwnsMomentum_ = false;
     }
-    if (state_ == State::animating) {
+    if (state_ == State::wheelTracking) {
+        if (touchStarted && !event.inferredWheelPhase) endSwipe(true);
+        if (touchEnded) clearTouch();
+        return true;
+    }
+    if (settling()) {
         if (touchStarted) gestureBlocked_ = true;
         if (touchEnded) clearTouch();
         return true;
@@ -232,13 +288,17 @@ float SwipeNavigationController::directedProgress() const {
 void SwipeNavigationController::endSwipe(bool cancelled, bool recognized) {
     const float progress = directedProgress();
     const float directedVelocity = direction_ == Direction::back ? velocityX_ : -velocityX_;
-    committing_ = !cancelled && (recognized || progress >= commitProgressThreshold ||
-        (directedVelocity >= flickCommitVelocity && progress >= flickCommitMinProgress));
-    state_ = State::animating;
+    // Use the exact wheel distance to decide, and the visible position
+    // and velocity to animate. A short, fast detent is never a flick.
+    const bool wheel = state_ == State::wheelTracking;
+    const bool flick = directedVelocity >= flickCommitVelocity && progress >= flickCommitMinProgress;
+    const bool reached = wheel ? wheelTarget_ >= wheelCommitProgress : progress >= commitProgressThreshold || flick;
+    committing_ = !cancelled && (recognized || reached);
+    state_ = wheel && !cancelled ? State::wheelSettling : State::animating;
     animationStart_ = std::clamp(progress, 0.f, 1.f);
     animationElapsed_ = 0;
     animationDuration_ = recognized ? .24f : committing_
-        ? std::clamp((1 - progress) * .18f, .09f, .16f)
+        ? std::clamp((1 - progress) * .18f, wheel ? .016f : .09f, .16f)
         : std::clamp(progress * .20f, .10f, .18f);
     const float distance = (committing_ ? 1.f : 0.f) - animationStart_;
     animationSlope_ = std::abs(distance) > .001f
@@ -258,7 +318,17 @@ void SwipeNavigationController::finalizeCommit() {
 
 void SwipeNavigationController::tick(float dt) {
     dt = std::max(0.f, dt);
-    if (state_ == State::animating) {
+    if (state_ == State::wheelTracking) {
+        const float consumed = std::min(dt, wheelRemaining_);
+        const float target = (direction_ == Direction::back ? 1.f : -1.f) * width_ * wheelTarget_;
+        rawOffsetX_ += (target - rawOffsetX_) * (1.f - std::exp(-consumed / wheelResponse));
+        wheelRemaining_ -= consumed;
+        if (wheelRemaining_ > 0) return;
+        velocityX_ = (target - rawOffsetX_) / wheelResponse;
+        dt -= consumed;
+        endSwipe();
+    }
+    if (settling()) {
         float remaining = std::max(0.f, animationDuration_ - animationElapsed_);
         const float consumed = std::min(dt, remaining);
         animationElapsed_ += consumed;
@@ -294,7 +364,7 @@ std::optional<SwipeVisuals> SwipeNavigationController::visuals() const {
     result.direction = direction_;
     float progress = std::clamp(directedProgress(), 0.f, 1.f);
     float shadow = std::clamp(progress / .03f, 0.f, 1.f);
-    if (state_ == State::animating) {
+    if (settling()) {
         const float u = std::clamp(animationElapsed_ / animationDuration_, 0.f, 1.f);
         const float t = u * u * (3.f - 2.f * u) + animationSlope_ * u * (1.f - u) * (1.f - u);
         const float target = committing_ ? 1.f : 0.f;
