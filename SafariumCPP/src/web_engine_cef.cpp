@@ -3581,8 +3581,10 @@ public:
             const float a = args->GetSize() >= 5 ? channel(4) : 1.0f;
             const bool overlay = args->GetSize() >= 6 && args->GetBool(5);
             const bool fullWidthOpaque = args->GetSize() >= 7 && args->GetBool(6);
+#if defined(__APPLE__)
             fullWidthOpaqueStickyHeader_.store(fullWidthOpaque, std::memory_order_release);
             stickyHeaderSnapshotSettled_.store(false, std::memory_order_release);
+#endif
             if (callbacks_.onFixedHeaderColor) {
                 callbacks_.onFixedHeaderColor(hasFixed, channel(1), channel(2), channel(3), a, overlay, fullWidthOpaque);
             }
