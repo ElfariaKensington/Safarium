@@ -208,6 +208,8 @@ final class ScrollResidualAndMotionTests: HermeticTestCase {
         let ctx = try XCTUnwrap(JSContext())
         ctx.evaluateScript("""
             var now = 0, frames = [], probes = [], timer, zoom = false;
+            var lastKey = '', lastPageBgKey = '', lastEdgeKey = '';
+            const window = { devicePixelRatio: 2 };
             const performance = { now: () => now };
             const sxTopInset = { isScrolling: () => true, noteScroll: () => {} };
             function requestAnimationFrame(f) { frames.push(f); }
@@ -229,7 +231,8 @@ final class ScrollResidualAndMotionTests: HermeticTestCase {
             zoom = false; scheduleProbe(); scheduleScrollProbe(); paint();
         """)
         XCTAssertNil(ctx.exception)
-        XCTAssertEqual(ctx.evaluateScript("probes.join(',')")?.toString(), "true,true,true,false,false")
+        // 3 throttled scroll probes, 1 settle probe, 1 entering-zoom boundary probe, 1 leaving-zoom boundary probe.
+        XCTAssertEqual(ctx.evaluateScript("probes.join(',')")?.toString(), "true,true,true,false,false,false")
     }
 
     func testOpaqueInnerScrollSurfaceIgnoresLightDomCustomElementsLikeYouTube() throws {
