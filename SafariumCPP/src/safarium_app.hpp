@@ -45,6 +45,9 @@
 #include "safarium_metrics.hpp"
 #include "download_flight.hpp"
 #include "web_engine.hpp"
+#ifdef __APPLE__
+#include "cef_surface_mac.hpp"
+#endif
 #include "tab_thumbnail_cache.hpp"
 #include <algorithm>
 #include <chrono>

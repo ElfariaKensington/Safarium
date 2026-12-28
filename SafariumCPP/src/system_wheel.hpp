@@ -7,6 +7,12 @@
 #include "web_scroller_mac.hpp"
 #elif defined(_WIN32)
 #include <windows.h>
+#ifdef near
+#undef near
+#endif
+#ifdef far
+#undef far
+#endif
 #elif defined(__linux__)
 #include <chrono>
 #include <cstdlib>
