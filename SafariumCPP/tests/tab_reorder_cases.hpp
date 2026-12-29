@@ -3,9 +3,10 @@
 #include "browser_toolbar.hpp"
 #include "separate_strip.hpp"
 #include "vertical_rail.hpp"
+#include <functional>
 
 // Exercise the actual input and draw paths before the returning tabs settle.
-inline void checkTabReorderMotion(auto check) {
+inline void checkTabReorderMotion(const std::function<void(bool, const char*)>& check) {
     using namespace lg;
     using namespace safarium;
     using E = InputEvent;
@@ -57,7 +58,7 @@ inline void checkTabReorderMotion(auto check) {
             return (separate ? strip.tabRect(i) : bar.captureVisualTabRects()[i]).center();
         };
         auto hit = [&](Vec2 p) { return vertical ? rail.hit(p) : separate ? strip.tabAt(p) : bar.tabAt(p); };
-        auto render = [&] {
+        auto render = [&]() -> DrawList {
             DrawList dl;
             ElementContext c{};
             c.vpW = 1024;
@@ -102,7 +103,7 @@ inline void checkTabReorderMotion(auto check) {
         send(E::MouseMove, next);
         const int picked = vertical ? rail.draggedTab() : separate ? strip.draggedTab() : bar.draggedTab();
         check(picked == 1, "Picking up the same tab during its return grabbed a neighbor");
-        const auto lifted = render();
+        const DrawList lifted = render();
         check(!lifted.glassOverlay.empty() && lifted.glassOverlay.back().shapes[0].hy > (vertical ? 15.f : separate ? 13.f : 15.f),
               "A second pickup reset the tab's lift");
         send(E::Cancel, next);
@@ -119,7 +120,7 @@ inline void checkTabReorderMotion(auto check) {
         const auto dragC = grabC + (vertical ? Vec2{0, -8} : Vec2{-8, 0});
         send(E::MouseDown, grabC);
         send(E::MouseMove, dragC);
-        const auto interrupted = render();
+        const DrawList interrupted = render();
         check(bar.selected == 2, "A different tab could not be picked up during a return");
         check(std::any_of(interrupted.texts.begin(), interrupted.texts.end(), [](const auto& cmd) {
             return cmd.text == "icon1" && cmd.drawScale > 1.02f;
@@ -161,7 +162,7 @@ inline void checkTabReorderMotion(auto check) {
         check(bar.tabs[bar.selected].title == "B" && hit(landed) == bar.selected,
               "A quick drop lost the returning tab under the pointer");
         if (separate || vertical) {
-            const auto landing = render();
+            const DrawList landing = render();
             check(std::any_of(landing.glassMain.begin(), landing.glassMain.end(), [&](const auto& g) {
                 return g.shapeCount && g.tabContact > 0 && std::abs(g.shapes[0].cx - landed.x) < 1 &&
                        std::abs(g.shapes[0].cy - landed.y) < 1;
