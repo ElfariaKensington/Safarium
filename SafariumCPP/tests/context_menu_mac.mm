@@ -4,13 +4,28 @@
 #import <AppKit/AppKit.h>
 #include <cstdio>
 
+// Exercise the real titlebar tracking loop without actually closing,
+// minimizing or zooming the test host.
+@interface SafariumTestButtonActions : NSObject
+@property(nonatomic) int count;
+@property(nonatomic, weak) NSButton* sender;
+@end
+@implementation SafariumTestButtonActions
+- (void)record:(NSButton*)button {
+    self.sender = button;
+    ++self.count;
+}
+@end
+
 namespace {
-void postMouse(NSWindow* window, NSEventType type, NSPoint point, NSEventModifierFlags flags = 0) {
+NSEvent* mouseEvent(NSWindow* window, NSEventType type, NSPoint point, NSEventModifierFlags flags = 0) {
     NSPoint local = NSMakePoint(point.x, NSHeight(window.contentView.bounds) - point.y);
-    NSEvent* event = [NSEvent mouseEventWithType:type location:local modifierFlags:flags
+    return [NSEvent mouseEventWithType:type location:local modifierFlags:flags
         timestamp:NSProcessInfo.processInfo.systemUptime windowNumber:window.windowNumber
         context:nil eventNumber:0 clickCount:1 pressure:0];
-    [NSApp postEvent:event atStart:NO];
+}
+void postMouse(NSWindow* window, NSEventType type, NSPoint point, NSEventModifierFlags flags = 0) {
+    [NSApp postEvent:mouseEvent(window, type, point, flags) atStart:NO];
 }
 }
 
@@ -79,6 +94,167 @@ bool exerciseMacWindowPlacement(uintptr_t first, uintptr_t second) {
     const bool visible = NSContainsRect(a.screen.visibleFrame, a.frame) && NSEqualRects(saved(), a.frame);
     fallback.onWindowClosed();
     return visible;
+}
+
+// Exercise a real unified titlebar. A Metal-only screenshot cannot detect
+// AppKit painting an opaque button above a correctly shaded disc.
+int exerciseMacWindowButtons(safarium::SafariumApp& app) {
+    @autoreleasepool {
+        lg::Renderer scratch;
+        lg::Renderer& renderer = scratch;
+        __block BOOL initialMouseMoves = NO;
+        __block NSWindow* browser = nil;
+        __block NSWindow* peer = nil;
+        SafariumTestButtonActions* actions = [SafariumTestButtonActions new];
+        __block int phase = 0, result = 1;
+        const double deadline = NSProcessInfo.processInfo.systemUptime + 12;
+        NSTimer* timer = [NSTimer scheduledTimerWithTimeInterval:.12 repeats:YES block:^(NSTimer* timer) {
+            auto finish = ^(const char* error) {
+                if (error) std::fprintf(stderr, "Window buttons failure in phase %d: %s\n", phase, error);
+                else {
+                    std::fprintf(stderr, "Window button checks completed\n");
+                    result = 0;
+                }
+                [timer invalidate];
+                [peer close];
+                lg::requestApplicationQuit();
+            };
+            if (NSProcessInfo.processInfo.systemUptime > deadline) return finish("timeout");
+            if (!browser) {
+                browser = NSApp.keyWindow;
+                if (!browser || !NSApp.active) { browser = nil; return; }
+                app.setNativeWindowHandleForTesting(browser.windowNumber);
+                initialMouseMoves = browser.acceptsMouseMovedEvents;
+                peer = [[NSWindow alloc] initWithContentRect:NSMakeRect(50, 50, 150, 90)
+                    styleMask:NSWindowStyleMaskTitled backing:NSBackingStoreBuffered defer:NO];
+                peer.releasedWhenClosed = NO;
+                peer.alphaValue = 0;
+                [peer makeKeyAndOrderFront:nil];
+                ++phase;
+                return;
+            }
+            if (!NSApp.active) return;
+            const bool background = !browser.isKeyWindow;
+            if (background != app.toolbar().lights.visible || !app.windowConfig().macOSNativeWindowButtons)
+                return finish("incorrect paint or input owner");
+            const auto& lights = app.toolbar().lights;
+            int index = 0;
+            for (auto type : {NSWindowCloseButton, NSWindowMiniaturizeButton, NSWindowZoomButton}) {
+                NSButton* button = [browser standardWindowButton:type];
+                if (!button || button.hidden || !button.enabled || button.alphaValue != 1.0)
+                    return finish("native button hidden, disabled or drawing above Metal");
+                NSPoint center = NSMakePoint(NSMidX(button.frame), NSMidY(button.frame));
+                NSView* parent = button.superview;
+                NSPoint actual = [parent convertPoint:center toView:browser.contentView];
+                const CGFloat x = lights.offsetX + lights.spacing * index++ + lights.diameter * .5;
+                const CGFloat y = lights.offsetY + lights.diameter * .5;
+                if (std::abs(actual.x - x) > 1 || std::abs(actual.y - y) > 1) {
+                    std::fprintf(stderr, "actual %.1f %.1f expected %.1f %.1f\n", actual.x, actual.y, x, y);
+                    return finish("glass and hit targets are misaligned");
+                }
+                // Render the parent so hosted children and their layer masks
+                // are included. A black disc would be opaque at its center.
+                uint8_t rgba[4] = {};
+                auto colors = CGColorSpaceCreateDeviceRGB();
+                CGContextRef pixel = CGBitmapContextCreate(rgba, 1, 1, 8, 4, colors, kCGImageAlphaPremultipliedLast);
+                CGColorSpaceRelease(colors);
+                if (!pixel) return finish("could not sample titlebar");
+                CGContextTranslateCTM(pixel, .5 - center.x, .5 - center.y);
+                [parent.layer renderInContext:pixel];
+                CGContextRelease(pixel);
+                if (background ? rgba[3] != 0 : rgba[3] == 0)
+                    return finish("unexpected native paint at button center");
+                NSView* hit = [parent hitTest:[parent convertPoint:center toView:parent.superview]];
+                if (![hit isDescendantOf:button]) return finish("button lost its native hit target");
+            }
+            struct Sample { CGFloat x, y; bool hovered; };
+            constexpr Sample sweep[] = {
+                {63, 50, false}, {63, 32, true}, {72, 26, true}, {63, 26, true},
+                {49, 26, true}, {36, 26, true}, {26, 26, true}, {150, 26, false},
+                {82, 26, true}, {88, 26, true}, {94, 26, false}, {49, 26, true}
+            };
+            if (phase == 1) {
+                if (!background) return finish("pointer movement activated the browser");
+                if (!browser.acceptsMouseMovedEvents) return finish("missing titlebar tracking");
+                // Check each event synchronously before the next hardware event.
+                for (const auto& [x, y, hovered] : sweep) {
+                    [NSApp sendEvent:mouseEvent(browser, NSEventTypeMouseMoved, NSMakePoint(x, y))];
+                    lg::ElementContext context{};
+                    context.vpW = NSWidth(browser.contentView.bounds);
+                    context.vpH = NSHeight(browser.contentView.bounds);
+                    context.windowActive = false;
+                    lg::DrawList frame;
+                    app.toolbar().draw(context, frame, renderer);
+                    int count = 0;
+                    for (const auto& cmd : frame.uiMainRects) {
+                        const auto mode = cmd.isCircleOrSoft;
+                        if (mode != 10 && (mode < 4 || mode > 7)) continue;
+                        if (mode != (hovered ? 5 + count : 10)) return finish("incorrect glass appearance");
+                        ++count;
+                    }
+                    if (count != 3) return finish("missing or duplicate discs");
+                }
+            } else if (phase == 2) {
+                app.onWindowFullscreenChanged(true);
+                if (lights.visible || [browser standardWindowButton:NSWindowCloseButton].layer.mask)
+                    return finish("fullscreen did not restore native painting");
+                app.onWindowFullscreenChanged(false);
+                if (!lights.visible || ![browser standardWindowButton:NSWindowCloseButton].layer.mask)
+                    return finish("leaving fullscreen did not restore glass");
+                [browser makeKeyAndOrderFront:nil];
+            } else {
+                if (background) return finish("browser did not regain focus");
+                if (browser.acceptsMouseMovedEvents != initialMouseMoves)
+                    return finish("mouse tracking policy was not restored");
+                NSButton* close = [browser standardWindowButton:NSWindowCloseButton];
+                for (int i = 0; i < 12; ++i) {
+                    [peer makeKeyAndOrderFront:nil];
+                    if (!peer.isKeyWindow || !lights.visible || !close.layer.mask)
+                        return finish("lost inactive paint during focus change");
+                    [browser makeKeyAndOrderFront:nil];
+                    if (!browser.isKeyWindow || lights.visible || close.layer.mask ||
+                        browser.acceptsMouseMovedEvents != initialMouseMoves)
+                        return finish("failed to restore active controls");
+                }
+                constexpr NSWindowButton buttons[] = {
+                    NSWindowCloseButton, NSWindowMiniaturizeButton, NSWindowZoomButton
+                };
+                for (int i = 0; i < 6; ++i) {
+                    const bool inactive = i >= 3;
+                    if (inactive) [peer makeKeyAndOrderFront:nil];
+                    else [browser makeKeyAndOrderFront:nil];
+                    if (lights.visible != inactive) return finish("incorrect pre-click appearance");
+                    NSButton* button = [browser standardWindowButton:buttons[i % 3]];
+                    id target = button.target;
+                    SEL action = button.action;
+                    button.target = actions;
+                    button.action = @selector(record:);
+                    const NSPoint point = NSMakePoint(lights.offsetX + lights.spacing * (i % 3) + lights.diameter * .5,
+                                                      lights.offsetY + lights.diameter * .5);
+                    // NSButton tracks the release from inside mouseDown. Put
+                    // the matching release first so another app cannot split
+                    // the synthetic click by taking focus between timer ticks.
+                    [NSApp sendEvent:mouseEvent(browser, NSEventTypeMouseMoved, point)];
+                    NSEvent* press = mouseEvent(browser, NSEventTypeLeftMouseDown, point);
+                    [NSApp postEvent:mouseEvent(browser, NSEventTypeLeftMouseUp, point) atStart:YES];
+                    [NSApp sendEvent:press];
+                    button.target = target;
+                    button.action = action;
+                    if (actions.count != i + 1 || actions.sender != button) {
+                        std::fprintf(stderr, "button=%d background=%d actions=%d appActive=%d key=%d\n",
+                                     i % 3, inactive, actions.count, NSApp.active, browser.keyWindow);
+                        return finish("missing, incorrect or duplicate button action");
+                    }
+                }
+                return finish(nullptr);
+            }
+            ++phase;
+        }];
+        lg::runPlatformApp(app);
+        [timer invalidate];
+        app.closeWebTabs();
+        return result;
+    }
 }
 
 // Run through the actual AppKit window. Calling SafariumApp::onInput directly

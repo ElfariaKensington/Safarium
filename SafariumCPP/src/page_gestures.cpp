@@ -228,6 +228,14 @@ void SafariumApp::revealSwipeIfReady(const WebTabSlot& slot) {
 
 void SafariumApp::syncPageScroll(const WebTabSlot& slot, bool fresh) {
     if (activeTabIsStartPage() || activeTabIsHistoryPage()) return;
+    if (slot.failure.error()) {
+        // The browser paints a one-screen error page. A previous document
+        // can still supply scroll position, zoom and inner scroller metrics.
+        const float height = webBounds().h;
+        elastic_.updateMetrics({.contentHeight = height, .viewportHeight = height,
+                                .synchronousPosition = true}, true, gestureTime());
+        return;
+    }
     const auto& v = slot.viewport;
     if (fresh) pullRefresh_.notifyScrollY(v.y);
     const float zoom = std::max(.25f,zoomPercent_*.01f);
@@ -236,7 +244,19 @@ void SafariumApp::syncPageScroll(const WebTabSlot& slot, bool fresh) {
 }
 
 void SafariumApp::loadingChanged(bool loading) {
-    pullRefresh_.notifyPageLoadingStateChanged(loading,gestureTime());
+    // A navigation that wins the race with a pending capture owns the tab.
+    if (loading && refreshRequest_) {
+        refreshRequest_.reset();
+        pullRefresh_.notifyRefreshTerminated();
+    }
+    pullRefresh_.notifyPageLoadingStateChanged(loading, gestureTime());
+}
+
+void SafariumApp::cancelPendingPull() {
+    refreshScroll_.reset();
+    refreshRequest_.reset();
+    pullRefresh_.notifyRefreshTerminated();
+    pullRefresh_.cancelPendingPull(gestureTime());
 }
 
 void SafariumApp::deliverNativeWheel(Vec2 delta, ScrollPhase phase) {
@@ -254,6 +274,11 @@ void SafariumApp::deliverNativeWheel(Vec2 delta, ScrollPhase phase) {
     if (index < 0) return;
     auto& slot = webTabs_[index];
     if (!slot.tab) return;
+    if (slot.failure.error()) {
+        if (index == bar_.selected && slot.navigationRevision == wheel.navigation)
+            elastic_.handle(event, gestureTime());
+        return;
+    }
     // On off-screen surfaces the shell owns the rubber band. Split each
     // frame at the boundary, keeping momentum out of pull-to-refresh.
     if (!slot.tab->hasNativeChildView() && index == bar_.selected &&
@@ -286,7 +311,7 @@ void SafariumApp::stepNativeWheel(double now) {
         if (bar_.selected < 0 || bar_.selected >= int(webTabs_.size())) return finishNativeWheel();
         const auto& slot = webTabs_[bar_.selected];
         if (wheel.slot != slot.slotId || wheel.navigation != slot.navigationRevision ||
-            !slot.tab || slot.viewportScale > 1.01f) return finishNativeWheel();
+            !slot.tab || (!slot.failure.error() && slot.viewportScale > 1.01f)) return finishNativeWheel();
     }
 
     const auto delta = wheel.glide.step(now);
@@ -311,6 +336,8 @@ void SafariumApp::stepNativeWheel(double now) {
 void SafariumApp::stepScroll() {
     const auto now = gestureTime();
     stepNativeWheel(now);
+    if (refreshRequest_) dispatchPageRefresh(now);
+    if (refreshScroll_) deliverRefreshScroll(now);
 #ifdef __APPLE__
     // Native CEF paints under the preview. Same-document history changes
     // need not emit a load-end, viewport or layer-tree update.
@@ -328,12 +355,12 @@ void SafariumApp::stepScroll() {
     if (bar_.selected >= 0 && bar_.selected < int(webTabs_.size())) {
         auto& current = webTabs_[bar_.selected];
         if (current.reloadHold) {
-            if (time_ - current.reloadHoldStartedAt >= 2.0f || current.failure.error() ||
+            if (time_ - current.reloadHoldStartedAt >= current.coverLifetime() || current.failure.error() ||
                 webFullscreen_ || swipe_.visuals()) {
                 clearReloadHold(current);
             } else if (current.reloadHoldCommitted && time_ >= current.reloadHoldNextCapture &&
                        current.tab && current.tab->hasNativeChildView()) {
-                current.reloadHoldNextCapture = time_ + 0.06f;
+                current.reloadHoldNextCapture = time_ + (current.refreshCover ? .10f : .06f);
                 current.tab->requestBackgroundSnapshot();
             }
         }
@@ -355,6 +382,7 @@ void SafariumApp::stepScroll() {
     pullRefresh_.step(now);
     elastic_.stepAnimation(now);
 #ifdef __APPLE__
+    if (liveText_) updateLiveText();
     if (profile_->nativeLifecycle) {
         const bool validTab = bar_.selected >= 0 && bar_.selected < int(webTabs_.size());
         const bool eligible = validTab && tabWindowHandle_ && !activeTabIsStartPage() && !activeTabIsHistoryPage() &&
@@ -420,76 +448,78 @@ void SafariumApp::startPageScroll(const InputEvent& ev) {
 
 void SafariumApp::pageScroll(const InputEvent& ev, int x, int y, float detentsY) {
     auto& slot = webTabs_[bar_.selected];
-    const auto& v = slot.viewport;
+    const bool failed = slot.failure.error().has_value();
+    auto v = slot.viewport;
+    if (failed) {
+        v = {};
+        v.height = v.contentHeight = webBounds().h;
+    }
+    const bool native = !failed && slot.tab->hasNativeChildView();
+    const bool unzoomed = failed || slot.viewportScale <= 1.01f;
     const auto now = gestureTime();
     // A native Chromium compositor needs a phased pixel sequence to stretch
     // at an edge. Keep targeting and wheel cancellation inside Chromium.
-    const bool animateWheel = (!ev.precise || slot.tab->hasNativeChildView()) &&
+    const bool animateWheel = (!ev.precise || native) &&
         ev.phase == ScrollPhase::Unspecified &&
-        !webFullscreen_ && !pinch_.active() && slot.viewportScale <= 1.01f && !prefersReducedMotion();
+        !webFullscreen_ && !pinch_.active() && unzoomed && !prefersReducedMotion();
     const bool sameStream = nativeWheel_.glide.active() ? !ev.precise : ev.precise && now < nativeWheel_.end;
     if (nativeWheel_.active() && (!animateWheel || !sameStream || nativeWheel_.startPage ||
         nativeWheel_.slot != slot.slotId || nativeWheel_.navigation != slot.navigationRevision))
         finishNativeWheel();
     const bool begins = ev.phase == ScrollPhase::MayBegin || ev.phase == ScrollPhase::Began;
     const bool ends = ev.phase == ScrollPhase::Ended || ev.phase == ScrollPhase::Cancelled || ev.phase == ScrollPhase::MomentumEnded;
-    if (begins || ev.phase == ScrollPhase::Unspecified) syncPageScroll(slot, false);
+    if (failed || begins || ev.phase == ScrollPhase::Unspecified) syncPageScroll(slot, false);
     if (begins) wheelRemainder_ = {};
     elastic_.reducedMotion = prefersReducedMotion();
     float dy = ev.dy;
 #if defined(__APPLE__) || defined(_WIN32)
     const auto cancelTrackpadScroll = [&] {
-        if (ev.precise) slot.tab->sendTrackpadScroll(x, y, 0, 0, ScrollPhase::Cancelled);
+        if (!failed && ev.precise) slot.tab->sendTrackpadScroll(x, y, 0, 0, ScrollPhase::Cancelled);
     };
 #endif
     // While magnified, the visual viewport owns both pan axes. The layout
     // viewport can be at its edge while the image still has room to pan.
-    if (!webFullscreen_ && !pinch_.active() && slot.viewportScale <= 1.01f) {
-        using Kind = PullRefreshResult::Kind;
-        auto isNonRefreshUrl = [](const std::string& u) {
-            return u.starts_with("chrome-extension://") || u.starts_with("safari-web-extension://") ||
-                   u.starts_with("devtools://");
+    if (!webFullscreen_ && !pinch_.active() && unzoomed) {
+        const auto internal = [](std::string_view address) {
+            return address.starts_with("chrome-extension:") || address.starts_with("safari-web-extension:") ||
+                   address.starts_with("devtools:") || address.starts_with("safarium:");
         };
-        const bool isExtensionPage = isNonRefreshUrl(slot.url) ||
-            (bar_.selected >= 0 && bar_.selected < int(bar_.tabs.size()) &&
-             isNonRefreshUrl(bar_.tabs[bar_.selected].address));
-        if (isExtensionPage && pullRefresh_.isActive()) pullRefresh_.resetImmediately();
-        const bool hasScrollMetrics = v.height > 1 && v.contentHeight > 0;
-        // A whole detent can be followed by a precision stream. Regrab
-        // the same elastic surface instead of resetting it for refresh.
-        const bool resumeEdge = ev.inferredWheelPhase && elastic_.isOverscrolling();
-        PullRefreshMetrics metrics{hasScrollMetrics && v.y<=1 && !v.innerUp && !resumeEdge,
-                                   v.y,v.innerUp,hasScrollMetrics,webBounds().h};
-        metrics.reducedMotion = elastic_.reducedMotion;
+        const bool page = v.height > 1 && v.contentHeight > 0 && !internal(slot.url) &&
+                          !internal(bar_.tabs[bar_.selected].address);
+        PullRefreshMetrics edge;
+        edge.reloadable = page;
+        edge.scrollY = v.y;
+        edge.canInnerScrollUp = v.innerUp;
+        edge.atTop = v.y <= 1 && !v.innerUp && !elastic_.isOverscrolling();
+        edge.viewportHeight = webBounds().h;
+        edge.nativeElasticity = native;
+        edge.reducedMotion = elastic_.reducedMotion;
 #ifdef __APPLE__
-        if (ev.phase == ScrollPhase::Began) metrics.smoothedWheel = SafariumIsSmoothedWheel();
-        metrics.nativeElasticity = slot.tab->hasNativeChildView();
+        edge.smoothedWheel = ev.phase == ScrollPhase::Began && SafariumIsSmoothedWheel();
 #endif
-        auto pullEvent = ev;
-        if (!ev.precise && ev.dy && detentsY) {
-            pullEvent.dx *= detentsY / ev.dy;
-            pullEvent.dy = detentsY;
+        auto sample = ev;
+        const bool detent = !ev.precise && detentsY && ev.dy;
+        if (detent) {
+            sample.dx *= detentsY / ev.dy;
+            sample.dy = detentsY;
         }
-        const auto pull = isExtensionPage
-            ? PullRefreshController::ScrollResult{}
-            : pullRefresh_.input(pullEvent, metrics, now);
-        if (pull.kind != Kind::passThrough) {
+        const auto result = pullRefresh_.input(sample, edge, now);
+        using Action = PullRefreshResult::Kind;
+        if (result.kind != Action::passThrough) {
             finishNativeWheel();
-            if (elastic_.isElasticInteractionActive()) elastic_.resetImmediately();
-            if (pull.snapToTop) slot.tab->executeJavaScript("window.scrollTo({top:0,behavior:'instant'})");
-            if (pull.kind != Kind::forwardResidual) {
+            elastic_.resetImmediately();
+            if (result.snapToTop && !failed) slot.tab->scrollToY(0);
+            if (result.kind != Action::forwardResidual) {
 #if defined(__APPLE__) || defined(_WIN32)
-                cancelTrackpadScroll();
+                if (result.kind != Action::consume) cancelTrackpadScroll();
 #endif
+                wakeDisplay();
                 return;
             }
-            dy = pull.deltaY;
-            if (!ev.precise && detentsY) dy *= ev.dy / detentsY;
+            dy = result.deltaY * (detent ? ev.dy / detentsY : 1.f);
         } else if (pullRefresh_.isScrollingDuringRefresh()) {
-            // Keep the wheel target under the pointer as the spinner gap closes.
-            if (elastic_.isElasticInteractionActive()) elastic_.resetImmediately();
-            y = std::max(0, y - int(std::round(pullRefresh_.overscrollOffset())));
-        } else if (animateWheel || slot.tab->hasNativeChildView()) {
+            y = std::max(0, y - int(std::lround(pullRefresh_.overscrollOffset())));
+        } else if (animateWheel || native) {
             // Animated ticks reach the edge engine at presentation time.
             // The native compositor owns its own edge physics.
             if (ev.dx || dy) elastic_.interruptKeyboardScroll();
@@ -506,7 +536,23 @@ void SafariumApp::pageScroll(const InputEvent& ev, int x, int y, float detentsY)
             if (elastic.residualDeltaY) dy = *elastic.residualDeltaY;
         }
     }
-    if (slot.releaseReloadOnScroll && (ev.dx || dy)) releaseNavigationCoverForInput(slot);
+    // Load completion can precede the new compositor's first hit-test data.
+    // Keep the original phases together until the child can accept input.
+    if (native && ev.precise && ev.phase != ScrollPhase::Unspecified) {
+        if (refreshScroll_) deliverRefreshScroll(now);
+        if (!refreshScroll_ && slot.refreshCover && slot.reloadHoldCommitted &&
+            !slot.navigationReady && (ev.dx || dy)) {
+            refreshScroll_ = RefreshScroll{slot.slotId, slot.navigationRevision, now + .16, {}};
+            releaseNavigationCoverForInput(slot);
+            wakeDisplay();
+        }
+        if (refreshScroll_) {
+            if (ev.phase == ScrollPhase::Cancelled) refreshScroll_.reset();
+            else refreshScroll_->packets.push_back({x, y, ev.dx, dy, ev.phase});
+            return;
+        }
+    }
+    if (!failed && slot.releaseReloadOnScroll && (ev.dx || dy)) releaseNavigationCoverForInput(slot);
     if (animateWheel && (ev.dx || dy)) {
         nativeWheel_.slot = slot.slotId;
         nativeWheel_.navigation = slot.navigationRevision;
@@ -522,6 +568,7 @@ void SafariumApp::pageScroll(const InputEvent& ev, int x, int y, float detentsY)
         }
         return;
     }
+    if (failed) return;
 #if defined(__APPLE__) || defined(_WIN32)
     if (ev.precise && !webFullscreen_) {
         // Chromium selects its scroll target at gesture begin and latches it.
@@ -583,23 +630,7 @@ bool SafariumApp::startKeyboardScroll(const InputEvent& ev) {
 }
 
 void SafariumApp::configureGestures() {
-    pullRefresh_.onTriggerRefresh = [this] {
-        if (bar_.selected < 0 || bar_.selected >= int(webTabs_.size())) return false;
-        auto& slot = webTabs_[bar_.selected];
-        if (!slot.tab) return false;
-        if (slot.tab->hasPostData(0)) {
-            const uint64_t sid = slot.slotId;
-            confirmFormResubmission([this, sid] {
-                int idx = findTabIndexBySlotId(sid);
-                if (idx < 0 || idx >= int(webTabs_.size()) || !webTabs_[idx].tab) return;
-                auto& s = webTabs_[idx];
-                if (idx == bar_.selected) bar_.beginImmediateReloadFeedback(s.slotId);
-                reloadWebTab(s);
-            });
-            return false;
-        }
-        return reloadWebTab(slot);
-    };
+    pullRefresh_.onTriggerRefresh = [this] { return requestPageRefresh(gestureTime()); };
     elastic_.onSyntheticScroll = [this](float delta,ScrollPhase phase) {
         if (!keyboardScrollSlot_ && activeTabIsStartPage()) {
             if (delta) startScroll_.scrollTo({0,startScroll_.offset().y-delta});
@@ -763,10 +794,14 @@ void SafariumApp::configureGestures() {
 }
 
 void SafariumApp::resetGestures(bool preserveRefresh) {
+    refreshScroll_.reset();
     startScroll_.input(InputEvent::signal(InputEvent::Cancel));
     dust_.clearAll();
     if (preserveRefresh) pullRefresh_.cancelInteraction(gestureTime());
-    else pullRefresh_.resetImmediately();
+    else {
+        refreshRequest_.reset();
+        pullRefresh_.resetImmediately();
+    }
     elastic_.resetImmediately();
     wheelRemainder_ = {};
     nativeWheel_ = {};
@@ -1050,15 +1085,16 @@ void SafariumApp::pageMagnify(const InputEvent& event) {
         ctx.fullPage = overviewPageRect();
         ctx.cardIndex = pinchCard_ < 0 ? bar_.selected : pinchCard_;
         if (tabOverviewOpen_ && pinchCard_ < 0) {
-            for (int i=0; i<int(visible.size()); ++i)
-                if (grid.cardRect(i).contains({event.x,event.y})) { ctx.cardIndex = visible[i]; break; }
+            const auto hit = hitOverviewCardAt({event.x,event.y}, visible, grid);
+            if (hit.index >= 0) ctx.cardIndex = hit.index;
         }
         auto card = std::find(visible.begin(), visible.end(), ctx.cardIndex);
         if (card == visible.end() && !visible.empty()) {
             card = visible.begin();
             ctx.cardIndex = *card;
         }
-        ctx.card = grid.cardRect(card == visible.end() ? 0 : int(card - visible.begin()));
+        ctx.card = card == visible.end() ? grid.cardRect(0)
+            : overviewVisualCardRect(int(card - visible.begin()), *card, grid);
         ctx.card.y += Metrics::kOverviewCardHeaderH;
         ctx.card.h -= Metrics::kOverviewCardHeaderH;
     }
@@ -1138,7 +1174,9 @@ void SafariumApp::pageMagnify(const InputEvent& event) {
     const auto& update = *result.overview;
     if (update.stage == OverviewPinchUpdate::Stage::Finish) {
         interactiveOverview_ = false;
-        if (!update.keepOpen && !update.opening && update.cardIndex != bar_.selected)
+        // A reversal can begin in the opening direction while the chosen
+        // background card is still expanding. Commit the card on screen.
+        if (!update.keepOpen && update.cardIndex != bar_.selected)
             closeOverviewSelecting(update.cardIndex,update.velocity);
         else {
             overviewSelectionSlot_ = 0;
@@ -1147,14 +1185,14 @@ void SafariumApp::pageMagnify(const InputEvent& event) {
         return;
     }
     if (!interactiveOverview_) {
-        overviewSelectionSlot_ = 0;
+        if (!overviewAnimating_) overviewSelectionSlot_ = 0;
         dismissPopovers();
         bar_.overviewActive = true;
         pinchCard_ = update.cardIndex;
         overviewAnchorDoc_ = ctx.card;
         overviewFullK_ = ctx.fullPage.w / std::max(1.f,ctx.card.w);
         if (update.opening) {
-            if (!tabOverviewOpen_) clearOverviewReturnCache();
+            if (!overviewAnimating_ && !tabOverviewOpen_) clearOverviewReturnCache();
             tabOverviewOpen_ = true;
             ensureOverviewThumbnailsReady();
         } else if (pinchCard_ >= 0 && pinchCard_ < int(bar_.tabs.size()) && !bar_.tabs[pinchCard_].address.empty() &&

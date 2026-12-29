@@ -1,5 +1,6 @@
 #include "../resources/fonts/ui_fonts.hpp"
 #include "page_tool_cases.hpp"
+#include "page_feedback_cases.hpp"
 #include "reader_cases.hpp"
 #include "favicon_cases.hpp"
 #include "app_link_cases.hpp"
@@ -32,6 +33,15 @@ static int checkGestures(SafariumApp& app, lg::Renderer& renderer, const fs::pat
     const bool restoredHistory = std::getenv("SAFARIUM_TEST_RESTORED_HISTORY") != nullptr;
     if (restoredHistory) app.settingsStore().data().restoreSessionOnLaunch = true;
     app.openInitialTabs(restoredHistory);
+    if (std::getenv("SAFARIUM_TEST_PAGE_FEEDBACK")) {
+        return exercisePageFeedback(app, root, [&] {
+            pumpTestPage();
+            app.tick(1.f / 120.f);
+            lg::DrawList frame;
+            app.buildDrawList(frame, renderer);
+            return frame;
+        });
+    }
     lg::DrawList frame;
     auto tick = [&](int count) {
         for (int i = 0; i < count; ++i) {

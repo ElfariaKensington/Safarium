@@ -142,12 +142,14 @@ void logNotifyEvent(const std::string& message){
         std::fprintf(stderr,"[Notify Me] %s",line.c_str());
         std::fflush(stderr);
     }
-#ifdef __APPLE__
-    const char* home=std::getenv("HOME");
-    if(!home||!*home)return;
-    std::filesystem::path logPath=std::filesystem::path(home)/"Library/Logs/Safarium/NotifyMe.log";
-#else
     std::filesystem::path logPath=std::filesystem::path(BrowserSettingsStore::appSupportDir())/"Logs/NotifyMe.log";
+#ifdef __APPLE__
+    // Isolated profiles, including packaged checks, must not write into the user's log.
+    if (const auto* dir = std::getenv("SAFARIUM_PROFILE_DIR"); !dir || !*dir) {
+        const char* home=std::getenv("HOME");
+        if(!home||!*home)return;
+        logPath=std::filesystem::path(home)/"Library/Logs/Safarium/NotifyMe.log";
+    }
 #endif
     std::error_code ec;
     std::filesystem::create_directories(logPath.parent_path(),ec);

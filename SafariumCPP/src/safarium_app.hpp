@@ -88,6 +88,7 @@ struct RecentVisit {
         std::string title;
         std::string url;
         uint64_t slotId = 0;
+        std::string timeAgo;
     };
     std::string url;
     std::string domain;
@@ -211,6 +212,18 @@ struct WebTabSlot {
     bool reloadHold = false;
     bool reloadHoldCommitted = false;
     bool releaseReloadOnScroll = false;
+    struct RefreshCover {
+        lg::Vec4 background{};
+        lg::Vec4 titleBar{};
+        bool video = false;
+        struct Body {
+            float detail = 0;
+            float contrast = 0;
+        } previous;
+        std::optional<float> firstValidPaint;
+    };
+    std::optional<RefreshCover> refreshCover;
+    float coverLifetime() const { return refreshCover ? 3.5f : 2.f; }
 };
 
 #ifdef __APPLE__
@@ -380,7 +393,7 @@ public:
     void openDefaultPage(const std::string& choice, const std::string& sourcePage = {});
     static std::string safariumHomeDir();
     bool loadTabGroup(int groupIdx, bool saveOutgoingThumbnails = true);
-    void saveSession();
+    bool saveSession();
     bool hasTabThumbnail(int index) const { return static_cast<bool>(tabThumbnailImage(index)); }
     void clearThumbnailMemoryCache() { activeThumbnailCache().clearMemory(); }
     void setDarkMode(bool dark, bool snap = false);
@@ -419,12 +432,26 @@ public:
     uintptr_t nativeWindowHandleForTesting() const { return tabWindowHandle_; }
 #if defined(SAFARIUM_HEADLESS_TESTS) || defined(SAFARIUM_DESKTOP_TESTS)
     const WebTabSlot& activeWebSlotForTesting() const { return webTabs_.at(bar_.selected); }
+    lg::Rect webBoundsForTesting() const { return webBounds(); }
 #endif
 #ifdef SAFARIUM_HEADLESS_TESTS
     NotifyService& notificationsForTesting() { return profile_->notifications; }
+    void transferTabForTesting(int index, SafariumApp& target, int at) {
+        transferTabToWindow(index, target, at, {});
+    }
+    void openRecentPagesInGroupForTesting(std::vector<RecentVisit::Page> pages, int group) {
+        RecentDetailState detail;
+        detail.pages = std::move(pages);
+        openRecentDetailInTabGroup(detail, group, false);
+    }
     void openDescribedDraftForTesting(DescribedExtensionDraft draft, std::string id = "test-described") {
         openDescribedDraft(std::move(draft), std::move(id), false);
     }
+#ifdef __APPLE__
+    void prepareMacForceLookUpAtPointForTesting(float winX, float winY, std::function<void(MacLookUpHit)> done) {
+        prepareMacForceLookUpAtPoint(winX, winY, std::move(done));
+    }
+#endif
 #endif
     bool isActiveWebLoading() const;
     int activeWebFrameWidth() const;
@@ -576,10 +603,13 @@ private:
     void syncCrossWindowTabDrag();
     bool blocksContentDrop() const;
     int dropTabAt(lg::Vec2 point) const;
+    void navigateTab(int index, const std::string& urlOrQuery, const std::string& titleHint, bool fromLink);
     void clearHoveredDropTarget(bool animateClose = true);
     void restoreSingleTabWindow();
     void dropSingleTab();
     void dropDetachedTab(int index);
+    bool canTransferTabTo(const SafariumApp& target) const;
+    void reparentTabChildren(uint64_t removed, uint64_t opener);
     SafariumApp* findTabDropTarget(bool pinned, int& outIndex, lg::Vec2& outLocalPoint) const;
     int singleTabDropIndex(lg::Vec2 point, bool pinned) const;
     void setExternalTabDrop(int index, bool pinned, const BrowserTab* ghostTab = nullptr, lg::Vec2 localPointer = {});
@@ -635,7 +665,7 @@ private:
     NotifyBanner notifyBanner_;
     uint64_t notifySlot_ = 0;
     float lastNotifyHeight_ = 0;
-    void showNotifyMe(const NotifyMeTask* task = nullptr);
+    void showNotifyMe();
     void updateNotifications();
     void syncNotifyBanner();
     void configureNotifications();
@@ -647,13 +677,18 @@ private:
     std::string selectedGroupId_;
     TabGroupRecord windowDefault_;
     const TabGroupRecord& tabGroupAt(int index) const;
+    void insertRestoredTab(int index, const TabGroupTab& tab);
+    bool addTabsToGroup(int index, std::span<const TabGroupTab> tabs, bool selectFirstNew);
     TabGroupRecord captureWindowTabs(bool saveThumbnails);
-    void saveCurrentTabGroup(bool saveThumbnails = true);
+    bool saveCurrentTabGroup(bool saveThumbnails = true);
+    void reportStorageFailure(std::string headline);
+    void reportTabGroupSaveFailure() { reportStorageFailure("Couldn’t Save Tabs"); }
     void checkpointSession();
     struct SessionCheckpoint {
         std::string profile, group;
         int selected = -1;
         bool primary = false;
+        double retryAt = 0;
         struct Tab { uint64_t slot; std::string address; bool pinned; };
         std::vector<Tab> tabs;
     } checkpoint_;
@@ -664,7 +699,9 @@ private:
         TabGroupRecord ungrouped;
     };
     std::vector<RestoredWindowSession> pendingRestoredWindows_;
-    void saveSecondaryWindowsSession();
+    bool restoringSecondaryWindows_ = false;
+    double retryWindowRestoreAt_ = 0;
+    bool saveSecondaryWindowsSession();
     void loadSecondaryWindowsSession();
     void restorePendingSecondaryWindows();
     bool privateMode_ = false;
@@ -680,6 +717,10 @@ private:
     BrowserAlert httpWarningAlert_;
     BrowserAlert formResubmitAlert_;
     BrowserAlert appLinkAlert_;
+    BrowserAlert storageAlert_;
+    bool browserPromptOpen() const {
+        return jsAlert_.isOpen() || appLinkAlert_.isOpen() || storageAlert_.isOpen();
+    }
     uint64_t appLinkSlotId_ = 0;
     bool promptForAppLink(const std::string& url, uint64_t source = 0);
     lg::Rect privateLockBadge_, privateLockAction_;
@@ -759,6 +800,8 @@ private:
     lg::TextEditState fileDialogEdit_{};
     bool fileDialogInputFocused_ = false;
 #ifdef __APPLE__
+    void syncWindowButtons(bool fullscreen);
+    bool windowFocused_ = true;
     lg::Image fullscreenExitFrame_;
     uint64_t fullscreenExitSlot_ = 0;
     float fullscreenExitDeadline_ = 0;
@@ -847,6 +890,16 @@ private:
     bool pointerDown_ = false;
     GlassPress glassPress_;
     uint64_t webHoverSlot_ = 0, webLeftPressSlot_ = 0, webMiddlePressSlot_ = 0;
+    std::string hoveredLink_;
+    TimedFloat linkOpacity_;
+    void setHoveredLink(const std::string& url, bool immediate = false);
+    void drawLinkStatus(const lg::ElementContext&, lg::DrawList&, lg::Renderer&);
+#ifdef __APPLE__
+    std::shared_ptr<class LiveTextSession> liveText_;
+    void updateLiveText(bool hover = false);
+    void endLiveText();
+    bool handleLiveTextInput(const lg::InputEvent& event);
+#endif
 
     // Theme
     bool darkMode_ = false;
@@ -863,6 +916,24 @@ private:
     // Tab Overview 120Hz GPU-camera zoom (0.165s open / 0.180s close, kExp=3.8)
     PagePinchCoordinator pinch_;
     PullRefreshController pullRefresh_;
+    struct RefreshRequest {
+        uint64_t slot = 0, document = 0;
+        double deadline = 0;
+        lg::Image image;
+        bool complete = false;
+    };
+    std::shared_ptr<RefreshRequest> refreshRequest_;
+    struct RefreshScroll {
+        struct Packet { int x, y; float dx, dy; lg::ScrollPhase phase; };
+        uint64_t slot, document;
+        double deadline;
+        std::vector<Packet> packets;
+    };
+    std::optional<RefreshScroll> refreshScroll_;
+    bool requestPageRefresh(double now);
+    void dispatchPageRefresh(double now);
+    void deliverRefreshScroll(double now);
+    bool replacementPainted(WebTabSlot& slot) const;
     ElasticScrollEngine elastic_;
     lg::Vec2 glidePoint_{.5f,.5f};
     uint64_t keyboardScrollSlot_ = 0;
@@ -889,6 +960,7 @@ private:
     bool startKeyboardScroll(const lg::InputEvent&);
     void stepScroll();
     void loadingChanged(bool loading);
+    void cancelPendingPull();
     void webGlide(int direction, bool repeat, float x, float y, bool line);
     SwipeNavigationController swipe_;
     std::optional<lg::InputEvent> deferredScroll_;
@@ -900,6 +972,8 @@ private:
     std::optional<float> overviewReleaseVelocity_;
     lg::Rect overviewPageRect() const;
     void closeOverviewSelecting(int index, std::optional<float> velocity = std::nullopt);
+    bool updateOverviewAnchor();
+    void relayoutOverviewTransition();
     void startOverviewTransition(bool open, bool snap, std::optional<float> velocity);
     enum class NativePreview { none, start, history };
     struct PageSnapshot {
@@ -988,7 +1062,12 @@ private:
     struct OverviewGridLayout;
     lg::Rect overviewVisualCardRect(int slot, int tabIdx, const OverviewGridLayout& g) const;
     lg::Rect overviewVisualPlusRect(int plusSlot, const OverviewGridLayout& g) const;
-    int hitOverviewCardAt(lg::Vec2 pt) const;
+    struct OverviewHit {
+        int index = -1;
+        bool close = false, add = false;
+    };
+    OverviewHit hitOverviewCardAt(lg::Vec2 pt) const;
+    OverviewHit hitOverviewCardAt(lg::Vec2 pt, const std::vector<int>& visible, const OverviewGridLayout& grid) const;
     void clearOverviewCloseAnimations();
 
     // Safari-style per-website Download Permission Dialog
@@ -1223,6 +1302,10 @@ private:
     void tickExtensionInstall();
     void confirmExtensionAction(const InstalledExtension&, bool clearStorage);
     bool extensionSettingsInput(const lg::InputEvent&);
+#ifdef __APPLE__
+    bool handleExtensionShortcut(const lg::InputEvent&);
+    bool showNativeExtensionPanel(const InstalledExtension&, lg::Rect cell);
+#endif
     void drawExtensionSettingsPane(const lg::ElementContext&, lg::DrawList&, const lg::ThemeColors&, lg::Rect);
     bool extensionPopupLoading_ = false;
     bool closeExtensionRequested_ = false;
@@ -1302,7 +1385,7 @@ private:
     std::array<StartSection, startSectionCount> startSections() const;
     float editCheckAnim_[startSectionCount]{};
     void beginReloadHold(WebTabSlot& slot, const lg::Image* preview = nullptr);
-    bool reloadWebTab(WebTabSlot& slot, bool ignoreCache = false);
+    bool reloadWebTab(WebTabSlot& slot, bool ignoreCache = false, const lg::Image* refreshFrame = nullptr);
     void releaseNavigationCoverForInput(WebTabSlot& slot);
     void coverNativeReturn(WebTabSlot& slot, const lg::Image& preview);
     void clearReloadHold(WebTabSlot& slot);
@@ -1317,9 +1400,12 @@ private:
     bool showBackgroundImg_ = false;
     int selectedWallpaperIdx_ = 0;
     float wallpaperOffset_ = 0;
+    mutable float privateMessageWidth_ = 0;
+    mutable std::vector<std::string> privateMessageLines_;
     struct StartLayout {
+        lg::Rect privateBanner{};
         float x = 0, width = 0, top = 0, favoritesY = 0, recentY = 0, closedY = 0, privacyY = 0;
-        float readingY = 0, suggestionsY = 0, bottom = 0;
+        float favoritesBottom = 0, readingY = 0, suggestionsY = 0, bottom = 0;
         int suggestionCount = 0;
         int count = 0, closedCount = 0, readingCount = 0;
         bool recent = false, closed = false, privacy = false;
@@ -1338,7 +1424,25 @@ private:
         lg::Vec2 down{}, grab{};
         std::string url;
     } startPress_;
-    struct TileMotion { TimedFloat x, y, lift; };
+    struct TileMotion {
+        TimedFloat x, y, lift;
+        bool raised() const { return lift.initialized && lift.value > .004f; }
+        lg::Rect presented(lg::Rect slot, lg::Vec2 origin, lg::Vec2 unit) const {
+            if (x.initialized) slot.x = origin.x + x.value * unit.x;
+            if (y.initialized) slot.y = origin.y + y.value * unit.y;
+            return slot;
+        }
+    };
+    // The bookmark order changes on release, before the icons reach their
+    // new slots. Hit-test in reverse paint order, starting with lifted tiles.
+    static int hitFavorite(std::span<const TileMotion> motions, int count, const auto& contains) {
+        for (bool raised : {true, false}) {
+            for (int i = count - 1; i >= 0; --i) {
+                if ((i < int(motions.size()) && motions[i].raised()) == raised && contains(i)) return i;
+            }
+        }
+        return -1;
+    }
     std::vector<TileMotion> tileMotion_;
     FavoriteJiggle favoriteJiggle_;
     bool drewFavorites_ = false;
@@ -1351,9 +1455,50 @@ private:
     lg::Rect favoriteClear_{};
     std::string menuUrl_, menuTitle_;
     std::vector<RecentVisit::Page> recentPillMenuPages_;
+    struct RecentDetailState {
+        bool open = false;
+        std::string domain;
+        std::string title;
+        uint32_t brandColor = 0x007AFF;
+        std::vector<RecentVisit::Page> pages;
+        lg::Spring1D progress{0.f, 0.28f, 0.90f};
+        float savedOverviewScrollY = 0.f;
+        float closingScrollY = 0.f;
+        int pressedPart = 0; // 1=back, 2=openAll, 3=more, 4=card
+        int pressedIndex = -1;
+        bool pressedMiddle = false;
+        void cancelPress() { pressedPart = 0; pressedIndex = -1; pressedMiddle = false; }
+        bool active() const { return open || progress.value > 0.002f || progress.moving(); }
+    };
+    RecentDetailState startRecentDetail_{};
+    RecentDetailState addressRecentDetail_{};
+    bool recentDetailMenuOpen_ = false;
+    bool recentDetailMenuFromAddress_ = false;
+    std::vector<std::string> recentDetailMenuGroupIds_;
+    std::string recentDetailMenuDomain_;
+    void openRecentDetail(const RecentVisit& visit, bool inAddressPopover);
+    void closeRecentDetail(bool inAddressPopover, bool instant = false);
+    void refreshRecentDetailPages(RecentDetailState& detail) const;
+    void openRecentDetailMoreMenu(const RecentDetailState& detail, lg::Rect moreBtn, bool inAddressPopover);
+    void openAllRecentDetailPages(const RecentDetailState& detail, bool inAddressPopover);
+    void openRecentDetailInTabGroup(const RecentDetailState& detail, int targetGroupIdx, bool inAddressPopover);
+    void hideRecentTopic(const std::string& domain, bool inAddressPopover);
+    float startRecentDetailContentHeight(float colW) const;
+    float addressRecentDetailHeight() const;
+    void drawRecentDetailView(const lg::ElementContext& ctx, lg::DrawList& out, lg::Renderer& renderer,
+                              const RecentDetailState& detail, lg::Rect area, lg::Vec4 clip,
+                              bool inAddressPopover, bool dark, float darkMix, float startReveal,
+                              const lg::ThemeColors& tc, float alpha, float dx, float scale,
+                              lg::Vec2 scaleOrigin);
+    bool handleRecentDetailInput(const lg::InputEvent& ev, RecentDetailState& detail, lg::Rect area,
+                                 bool inAddressPopover);
+    void transformStartOrPanelLayer(lg::DrawList& out, bool overlay, size_t rectStart, size_t imgStart,
+                                    size_t textStart, float alpha, float dx, float dy, float scale,
+                                    lg::Vec2 origin, lg::Vec4 clip) const;
     int menuIndex_ = -1;
     bool editingAddress_ = false;
     StartLayout startLayout(float offsetY) const;
+    float startOverviewContentHeight(const StartLayout& layout) const;
     float startPageVisualScrollY() const;
     int recentTabs(const RecentVisit& visit, std::vector<RecentVisit::Page>* pages = nullptr) const;
     std::string recentPillLabel(const RecentVisit& visit) const;
@@ -1441,7 +1586,14 @@ private:
     bool hasActiveDownloads(uint64_t slotId) const;
     void closeOrKeepDownloading(WebTabSlot& slot);
     void processDownloadTabs();
-    std::unordered_map<uint32_t, int> cefDownloadIdx_;
+    void transferTabDownloads(uint64_t slot, SafariumApp& target, uint64_t targetSlot);
+    void transferWindowDownloads();
+    WebTabCallbacks downloadCallbacks(uint64_t slot);
+    SafariumApp* downloadOwner(uint64_t sourceWindow);
+    bool sharesDownloadsWith(const SafariumApp& other) const;
+    void bindDownloadActions(DownloadPopover::Entry& entry);
+    void shareDownload(const DownloadPopover::Entry& entry, uint32_t retryOf = 0);
+    void removeDownload(const DownloadPopover::Entry& entry);
     struct DownloadTrack {
         uint64_t sourceSlot = 0;
         int64_t lastBytes = 0;
@@ -1452,11 +1604,11 @@ private:
         bool suppressed = false;
     };
     std::unordered_map<uint32_t, DownloadTrack> cefDownloadTracks_;
-    std::deque<std::pair<std::string, uint32_t>> cefPendingRetries_;
     DownloadButtonFlight downloadFlight_;
     lg::Vec2 lastDownloadClickOrigin_{-1.f, -1.f};
 
     // Content datasets
+    std::string favoritesFolder_ = "Favorites";
     std::vector<FavoriteSite> favorites_;
     std::vector<RecentVisit> recents_;
     std::vector<HistoryStore::FrequentSite> frequentSites_;

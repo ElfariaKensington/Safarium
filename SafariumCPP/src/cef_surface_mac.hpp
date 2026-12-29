@@ -170,6 +170,7 @@ void macUnregisterFullScreenTitlebar(void* token);
 void macRegisterWindowResizeCallback(void* token, std::function<uintptr_t()> windowNumberProvider,
                                      std::function<void()> onResize);
 void macUnregisterWindowResizeCallback(void* token);
+void macSetWindowButtonsTransparent(uintptr_t hostWindowNumber, bool transparent);
 bool macWindowIsFullScreen(uintptr_t hostWindowNumber);
 float macSyncFullScreenTitlebar(uintptr_t hostWindowNumber, bool allowToolbar);
 std::string macEnsureNotificationForegroundDelegate();
@@ -182,6 +183,7 @@ void macShowFontsPanel();
 void macShowColorsPanel();
 bool macTextMenuPref(int kind);
 bool macToggleTextMenuPref(int kind);
+bool macStartFileDragSession(uintptr_t hostWindowNumber, const std::vector<std::string>& filePaths);
 
 #ifdef SAFARIUM_HEADLESS_TESTS
 bool macUnderlayMatchesPageForTesting(uintptr_t windowNumber);
@@ -192,6 +194,7 @@ struct MacTestWindowMetrics {
     bool visible = false;
     bool zoomed = false;
     float x = 0, y = 0, w = 0, h = 0;
+    float alpha = 1.f;
 };
 uintptr_t createMacOffscreenTestWindow(int widthPt, int heightPt);
 void destroyMacOffscreenTestWindow(uintptr_t windowNumber);
@@ -200,6 +203,7 @@ std::string macOffscreenTestWindowTitle(uintptr_t windowNumber);
 MacTestWindowMetrics queryMacTestWindowMetrics(uintptr_t windowNumber);
 bool macProbeMenuAndWindowKeyEquivalent(uintptr_t windowNumber, unsigned short macKeyCode, char asciiChar, bool shift, bool cmd);
 bool macVerifyReopenMenuItemShortcut(std::string& outTitle, std::string& outKeyEq, bool& outHasShiftCmd, bool& outEnabled);
+bool macVerifyNowPlayingArtworkReplacement();
 
 #endif
 

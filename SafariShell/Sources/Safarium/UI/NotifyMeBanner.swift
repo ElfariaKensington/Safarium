@@ -8,12 +8,9 @@ struct NotifyMeBanner: View {
     var toolbarColor: NSColor = .black
     var toolbarIsDark = true
     let task: NotifyMeTask
-    let tasks: [NotifyMeTask]
     let error: String?
     let onDismiss: () -> Void
-    let onSelect: (NotifyMeTask) -> Void
     let onEdit: () -> Void
-    let onDelete: () -> Void
 
     private var subtitle: String {
         if let error { return error }
@@ -67,26 +64,8 @@ struct NotifyMeBanner: View {
 
                 Spacer(minLength: 3)
 
-                if tasks.count > 1 {
-                    Menu("\(tasks.count) Alerts") {
-                        ForEach(tasks) { option in
-                            Button { onSelect(option) } label: {
-                                if option.id == task.id {
-                                    Label(option.summary, systemImage: "checkmark")
-                                } else {
-                                    Text(option.summary)
-                                }
-                            }
-                        }
-                    }
-                    .controlSize(.small)
-                    .fixedSize()
-                }
-
                 PageSetupBannerButton(title: "Edit", prominent: true, disabled: false,
                                       height: 23, horizontalPadding: 12, action: onEdit)
-                PageSetupBannerButton(title: "Delete", prominent: false, disabled: false,
-                                      height: 23, horizontalPadding: 12, action: onDelete)
             }
             .padding(.leading, 5)
             .padding(.trailing, 9)

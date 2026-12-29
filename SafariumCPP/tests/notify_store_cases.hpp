@@ -1,6 +1,7 @@
 #pragma once
 
 #include "browsing_stores.hpp"
+#include "json_lite.hpp"
 #include <cmath>
 #include <filesystem>
 #include <fstream>
@@ -20,6 +21,8 @@ inline void runNotifyStoreTests() {
     const std::string url = "https://notify.example/status";
     NotifyMeStore store;
     check(sameNotifyPage(url + "/?b=1&a=2&utm_campaign=test", url + "?a=2&b=1") &&
+          sameNotifyPage(url + "?a=1&b=2&", url + "?a=1&b=2") &&
+          !sameNotifyPage(url + "?a=1&&b=2", url + "?a=1&b=2") &&
           !sameNotifyPage(url + "#one", url + "#two") &&
           !sameNotifyPage(url + "?q=x&q=y", url + "?q=y&q=x") &&
           !sameNotifyPage(url + "?client=a", url + "?client=b") &&
@@ -27,8 +30,9 @@ inline void runNotifyStoreTests() {
           !sameNotifyPage(url, "https://notify.example:8080/status"),
           "Ignore marketing and parameter ordering without conflating distinct alert pages");
     store.addTask(url, "Legacy");
+    store.addTask(url + "?utm_source=repeat", "Second draft");
     check(store.tasks().size() == 1 && !store.nextDue(anchor + 86400),
-          "Legacy drafts remain visible without scheduling unconfigured checks");
+          "One draft per page remains visible without scheduling unconfigured checks");
     const auto legacyID = store.tasks().front().id;
     NotifyMeStore legacyReload;
     check(legacyReload.tasks().size() == 1 && legacyReload.tasks().front().id == legacyID &&
@@ -48,8 +52,18 @@ inline void runNotifyStoreTests() {
     repeating.previousDigest = before.digest();
     auto saved = store.saveTask(repeating, anchor);
     check(saved && saved->isValid() && saved->scheduleStart == anchor &&
-          saved->nextCheck == anchor + 300 && store.tasksForURL(url).size() == 1,
+          saved->nextCheck == anchor + 300 && store.taskForURL(url),
           "Create repeating notification with anchored cadence");
+    auto conflict = repeating;
+    conflict.url += "/?utm_source=other";
+    conflict.prompt = "Conflicting setup in another window";
+    const auto savedRevision = store.revision();
+    check(!store.saveTask(conflict, anchor + 1) && store.revision() == savedRevision &&
+          store.tasks().size() == 1 && store.tasks()[0].id == saved->id && store.tasks()[0].prompt == repeating.prompt,
+          "A concurrent setup cannot replace a reminder for an equivalent page");
+    conflict.id = saved->id;
+    conflict.url = url + "?item=2";
+    check(!store.saveTask(conflict, anchor + 1), "Editing cannot move an alert onto a different page");
     NotifyMeStore reopened;
     check(reopened.tasks().size() == 1 && reopened.tasks()[0].scheduleStart == anchor &&
           reopened.tasks()[0].nextCheck == anchor + 300 && reopened.tasks()[0].condition == condition,
@@ -107,13 +121,13 @@ inline void runNotifyStoreTests() {
     check(alert && alert->nextCheck == minute && !store.nextDue(minute - 1),
           "Clock created at :53 starts checking at the next minute");
     const std::string search = "https://www.google.com/search?";
-    check(NotifyMeStore().tasksForURL(search + "client=safari&sca_esv=def&channel=test&sxsrf=second&q=time&source=hp&fbs=x&ved=z&ictx=1&biw=1200&bih=800&dpr=2").size() == 1 &&
-          store.tasksForURL(search + "q=time").size() == 1 &&
-          store.tasksForURL(search + "q=time&sei=another-visit").size() == 1 &&
-          store.tasksForURL(search + "q=time&start=10").empty() &&
-          store.tasksForURL(search + "q=timer").empty() &&
-          store.tasksForURL(search + "q=time&tbm=isch").empty() &&
-          store.tasksForURL("https://example.com/search?q=time").empty(),
+    check(NotifyMeStore().taskForURL(search + "client=safari&sca_esv=def&channel=test&sxsrf=second&q=time&source=hp&fbs=x&ved=z&ictx=1&biw=1200&bih=800&dpr=2") &&
+          store.taskForURL(search + "q=time") &&
+          store.taskForURL(search + "q=time&sei=another-visit") &&
+          !store.taskForURL(search + "q=time&start=10") &&
+          !store.taskForURL(search + "q=timer") &&
+          !store.taskForURL(search + "q=time&tbm=isch") &&
+          !store.taskForURL("https://example.com/search?q=time"),
           "Search alerts survive tracking changes without crossing queries, modes or hosts");
     run = store.beginDueCheck(minute);
     matching = store.evaluate(*run, {"10:17:04", "en"});
@@ -181,16 +195,48 @@ inline void runNotifyStoreTests() {
           store.tasks()[0].priorEvidence == external.evidence, "Successful external result updates evidence");
     check(store.removeTask(aiTask->id), "Remove AI metadata task");
 
+    auto otherPage = repeating;
+    otherPage.url += "?item=2";
     auto later = store.saveTask(repeating, anchor + 30);
-    auto first = store.saveTask(repeating, anchor);
+    auto first = store.saveTask(otherPage, anchor);
     run = store.beginDueCheck(anchor + 331);
     check(later && first && run && store.isCurrent(*run) && store.removeTask(first->id) &&
           !store.isCurrent(*run) && !store.finishCheck(*run, fresh, true, anchor + 332),
           "Deleting the earliest overdue alert rejects its in-flight completion");
     run = store.beginDueCheck(anchor + 333);
     check(run && store.finishCheck(*run, fresh, true, anchor + 333) &&
-          NotifyMeStore().tasksForURL(url).size() == 1 && store.tasks().front().wasMatching &&
+          NotifyMeStore().taskForURL(url) && store.tasks().front().wasMatching &&
           store.removeTask(later->id), "Next overdue task proceeds without reviving the deleted one");
+
+    // Previous versions could persist several alerts for a single page.
+    saved = store.saveTask(repeating, anchor);
+    Json data;
+    check(saved && Json::loadFile(path.string(), data) && data.aval.size() == 1, "Create legacy fixture");
+    Json duplicate = data.aval.front();
+    duplicate["id"] = "additional";
+    duplicate["url"] = url + "?utm_source=legacy";
+    duplicate["prompt"] = "Old second alert";
+    data.push(std::move(duplicate));
+    Json draft = Json::object();
+    draft["url"] = url;
+    draft["id"] = "draft";
+    draft["prompt"] = "Unconfigured draft";
+    data.aval.insert(data.aval.begin(), std::move(draft));
+    check(Json::saveFile(path.string(), data) && store.load() && store.tasks().size() == 1 &&
+          store.tasks().front().id == saved->id && store.taskForURL(url),
+          "Load the first configured reminder over drafts and extra reminders");
+    auto separate = store.saveTask(otherPage, anchor + 60);
+    check(separate && Json::loadFile(path.string(), data) && data.aval.size() == 4 &&
+          store.load() && store.tasks().size() == 2, "Unrelated saves preserve dormant legacy rows");
+    run = store.beginDueCheck(anchor + 300);
+    check(run && run->task.id == saved->id && store.finishCheck(*run, {}, false, anchor + 301) &&
+          !store.beginDueCheck(anchor + 302), "Only the displayed reminder may run for this page");
+    check(store.removeTask(saved->id) && store.load() && store.tasks().size() == 1 &&
+          store.tasks().front().id == separate->id && !store.taskForURL(url) &&
+          store.removeTask(separate->id), "Delete retires legacy copies and keeps other pages intact");
+    saved = store.saveTask(repeating, anchor);
+    check(saved && store.load() && Json::loadFile(path.string(), data) && data.aval.size() == 1 &&
+          store.removeTask(saved->id), "Starting over does not recover old copies");
 
     // A corrupt profile is not overwritten by an attempted edit.
     std::ofstream(path, std::ios::trunc) << "[corrupt";

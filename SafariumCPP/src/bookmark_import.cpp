@@ -247,6 +247,9 @@ std::vector<BookmarkRecord> parseHTML(const std::string& text) {
     const auto folded = lower(text);
     ImportCollector out;
     size_t pos = 0;
+    // Netscape exports place a folder heading immediately before its child list.
+    size_t listDepth = 0, readingDepth = 0;
+    bool nextReadingList = false;
     while ((pos = folded.find('<', pos)) != std::string::npos) {
         if (folded.compare(pos, 4, "<!--") == 0) {
             auto end = folded.find("-->", pos + 4);
@@ -254,7 +257,10 @@ std::vector<BookmarkRecord> parseHTML(const std::string& text) {
             pos = end + 3;
             continue;
         }
-        const size_t nameStart = ++pos;
+        ++pos;
+        const bool closing = pos < folded.size() && folded[pos] == '/';
+        if (closing) ++pos;
+        const size_t nameStart = pos;
         while (pos < folded.size() && nameChar(folded[pos])) ++pos;
         const auto name = folded.substr(nameStart, pos - nameStart);
         if (name.empty()) continue;
@@ -269,6 +275,25 @@ std::vector<BookmarkRecord> parseHTML(const std::string& text) {
         }
         if (pos == text.size()) break;
         const auto attrEnd = pos++;
+        if (name == "dl") {
+            if (closing) {
+                if (readingDepth == listDepth) readingDepth = 0;
+                if (listDepth) --listDepth;
+            } else {
+                ++listDepth;
+                if (nextReadingList && !readingDepth) readingDepth = listDepth;
+            }
+            nextReadingList = false;
+            continue;
+        }
+        if (closing) continue;
+        if (name == "h3") {
+            auto end = folded.find('<', pos);
+            nextReadingList = end != std::string::npos && folded.compare(end, 5, "</h3>") == 0 &&
+                lower(trim(decodeHTML(std::string_view(text).substr(pos, end - pos)))) == "reading list";
+            continue;
+        }
+        if (name == "dt" || name == "a") nextReadingList = false;
         if (name == "script" || name == "style") {
             auto end = folded.find("</" + name, pos);
             if (end == std::string::npos) break;
@@ -279,7 +304,7 @@ std::vector<BookmarkRecord> parseHTML(const std::string& text) {
         auto close = folded.find('<', pos);
         if (close == std::string::npos || folded.compare(close, 4, "</a>") != 0) continue;
         auto href = hrefAttribute(std::string_view(text).substr(attrStart, attrEnd - attrStart));
-        out.add(decodeHTML(std::string_view(text).substr(pos, close - pos)), decodeHTML(href), false);
+        out.add(decodeHTML(std::string_view(text).substr(pos, close - pos)), decodeHTML(href), readingDepth != 0);
         pos = close + 4;
     }
     return std::move(out.result);

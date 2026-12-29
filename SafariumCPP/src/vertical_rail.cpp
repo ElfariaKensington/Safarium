@@ -54,6 +54,7 @@ void VerticalRail::layout(Rect bounds, BrowserToolbar& toolbar) {
     viewport_ = {bounds.x, top, bounds.w, std::max(0.f, bounds.bottom() - top)};
     windowHeight_ = std::max(windowHeight_, bounds.bottom());
     bool changedModel = count_ != int(toolbar.tabs.size());
+    if (changedModel || changedBounds) reorderLift_.reset();
     std::vector<uint64_t> ids;
     if (tabIdentity) {
         ids.reserve(toolbar.tabs.size());
@@ -64,9 +65,24 @@ void VerticalRail::layout(Rect bounds, BrowserToolbar& toolbar) {
     count_ = int(toolbar.tabs.size());
     previewAllowed_ = previewEnabled_ && toolbar.active() && toolbar.showTabPreviews &&
                       !toolbar.editing() && !toolbar.menuOpen() && !toolbar.customizing;
+    const int prevSelected = selected_;
     if (!previewAllowed_ || selected_ != toolbar.selected || changedModel || changedBounds) {
         hovered_ = -1;
         dismissPreview();
+    }
+    if (!changedModel && !changedBounds && !dragging_ && prevSelected >= 0 && prevSelected != toolbar.selected &&
+        toolbar.selected >= 0 && toolbar.selected < count_) {
+        if (!reduced_) {
+            switchPillFrom_ = currentSelectedSurface(prevSelected);
+            switchActive_ = switchPillFrom_.w > 0.f && switchPillFrom_.h > 0.f;
+            switchElapsed_ = 0.f;
+        } else {
+            switchActive_ = false;
+            switchElapsed_ = kSwitchDuration;
+        }
+    } else if (changedModel || changedBounds) {
+        switchActive_ = false;
+        switchElapsed_ = kSwitchDuration;
     }
     selected_ = toolbar.selected;
     if (changedModel || changedBounds) {
@@ -76,7 +92,8 @@ void VerticalRail::layout(Rect bounds, BrowserToolbar& toolbar) {
     }
     maxScroll_ = std::max(0.0f, 20.0f + rowStride * (count_ + (externalDropIndex_ >= 0 ? 1 : 0)) - viewport_.h);
     scroll_ = clampf(scroll_, 0, maxScroll_);
-    if (changedModel || changedBounds || rows_.size() != static_cast<size_t>(count_)) rebuildRows(false);
+    if (changedModel || changedBounds || rows_.size() != static_cast<size_t>(count_) ||
+        (reduced_ && rowAnimation_ < rowAnimationDuration_)) rebuildRows(false);
 }
 
 void VerticalRail::rebuildRows(bool animate) {
@@ -112,6 +129,7 @@ void VerticalRail::setExternalDrop(int insertionIndex) {
     if (viewport_.w <= 0 || viewport_.h <= 0 || count_ <= 0) return;
     const int clamped = std::clamp(insertionIndex, 0, count_);
     if (externalDropIndex_ == clamped) return;
+    reorderLift_.reset();
     externalDropIndex_ = clamped;
     maxScroll_ = std::max(0.0f, 20.0f + rowStride * (count_ + 1) - viewport_.h);
     rebuildRows(true);
@@ -130,8 +148,9 @@ Rect VerticalRail::externalDropSlotRect() const {
 }
 
 void VerticalRail::beginDropReflow(std::vector<float> fromVisualY, int insertedIndex, float incomingStartY) {
-    if (rows_.empty()) return;
+    if (rows_.empty() || reduced_) return;
     if (insertedIndex >= 0 && insertedIndex < int(rows_.size()) && fromVisualY.size() + 1 == rows_.size()) {
+        reorderLift_.reset();
         visualY_.resize(rows_.size());
         for (int i = 0; i < int(rows_.size()); ++i) {
             if (i < insertedIndex) visualY_[i] = fromVisualY[i];
@@ -156,10 +175,25 @@ Rect VerticalRail::tabRect(int index) const {
     return row;
 }
 
+Rect VerticalRail::visualRow(int index) const {
+    if (index < 0 || index >= int(rows_.size())) return {};
+    auto row = rows_[index];
+    if (dragging_ && index == pressed_) {
+        if (detached_) return {};
+        row.y = dragY_;
+    } else if (index < int(visualY_.size())) row.y = visualY_[index];
+    if (row.bottom() <= viewport_.y || row.y >= viewport_.bottom()) return {};
+    return row;
+}
+
 int VerticalRail::hit(Vec2 point) const {
     if (!viewport_.contains(point)) return -1;
-    for (int i = 0; i < int(rows_.size()); ++i)
-        if (rows_[i].contains(point)) return i;
+    auto covers = [&](int index) { return visualRow(index).contains(point); };
+    if (dragging_ && covers(pressed_)) return pressed_;
+    const int front = reorderLift_.landingWhere(covers, dragging_ ? -1 : selected_);
+    if (front >= 0) return front;
+    for (int i = int(rows_.size()) - 1; i >= 0; --i)
+        if (visualRow(i).contains(point)) return i;
     return -1;
 }
 
@@ -187,7 +221,7 @@ void VerticalRail::setPreviewEnabled(bool enabled) {
 }
 
 Rect VerticalRail::previewTarget(int index) const {
-    const auto row = tabRect(index);
+    const auto row = visualRow(index);
     if (row.w <= 0) return {};
     const float w = std::min(276.0f, windowWidth_ - 20);
     const float h = std::min(224.0f, windowHeight_ - 20);
@@ -205,7 +239,7 @@ void VerticalRail::updatePreview(float dt) {
         if (capture_ != Capture::preview && capture_ != Capture::previewClose) dismissPreview();
         return;
     }
-    if (previewTab_ >= 0 && (tabRect(previewTab_).w <= 0 || previewTab_ >= count_)) dismissPreview();
+    if (previewTab_ >= 0 && (visualRow(previewTab_).w <= 0 || previewTab_ >= count_)) dismissPreview();
     int candidate = hit(pointer_);
     if (candidate != suppressedPreview_) suppressedPreview_ = -1;
     if (candidate == suppressedPreview_) candidate = -1;
@@ -250,9 +284,29 @@ void VerticalRail::updatePreview(float dt) {
     }
 }
 
+static Rect railTabSurface(Rect row);
+
+Rect VerticalRail::currentSelectedSurface(int selectedIndex) const {
+    if (selectedIndex < 0 || selectedIndex >= int(rows_.size())) return {};
+    const Rect target = railTabSurface(visualRow(selectedIndex));
+    if (!switchActive_ || switchElapsed_ >= kSwitchDuration || switchPillFrom_.w <= 0.f) return target;
+    constexpr float wt = 28.5f * 0.25f;
+    const float denom = 1.f - (1.f + wt) * std::exp(-wt);
+    const float x = wt * clampf(switchElapsed_ / kSwitchDuration, 0.f, 1.f);
+    const float t = clampf((1.f - (1.f + x) * std::exp(-x)) / denom, 0.f, 1.f);
+    return {lerpf(switchPillFrom_.x, target.x, t), lerpf(switchPillFrom_.y, target.y, t),
+            lerpf(switchPillFrom_.w, target.w, t), lerpf(switchPillFrom_.h, target.h, t)};
+}
+
 void VerticalRail::tick(float dt) {
-    reorderLift_.tick(dt);
     if (viewport_.w <= 0 || viewport_.h <= 0) return;
+    if (reduced_) {
+        switchActive_ = false;
+        switchElapsed_ = kSwitchDuration;
+    } else if (switchActive_) {
+        switchElapsed_ = std::min(kSwitchDuration, switchElapsed_ + dt);
+        if (switchElapsed_ >= kSwitchDuration) switchActive_ = false;
+    }
     if (rowAnimation_ < rowAnimationDuration_) {
         rowAnimation_ = std::min(rowAnimationDuration_, rowAnimation_ + dt);
         const float x = rowAnimation_ / rowAnimationDuration_;
@@ -261,6 +315,7 @@ void VerticalRail::tick(float dt) {
         for (size_t i = 0; i < rows_.size(); ++i)
             visualY_[i] = lerpf(animationOriginY_[i], rows_[i].y, t);
     }
+    reorderLift_.tick(dt, dragging_ || rowAnimation_ < rowAnimationDuration_);
     updatePreview(dt);
 }
 
@@ -372,9 +427,7 @@ bool VerticalRail::input(const InputEvent& event, BrowserToolbar& toolbar) {
         if (row < 0) return false;
         if (event.type == E::MouseDown && row < int(toolbar.tabs.size()) &&
             toolbar.tabs[row].pageIndicator && !isStart(toolbar.tabs[row])) {
-            Rect rowR = rows_[row];
-            if (row < int(visualY_.size())) rowR.y = visualY_[row];
-            const Rect circle = railTabSurface(rowR);
+            const Rect circle = railTabSurface(visualRow(row));
             const Rect badgeR{circle.right() - 14.f, circle.bottom() - 14.f, 16.f, 16.f};
             if (badgeR.contains(pointer_)) {
                 if (toolbar.onAction) toolbar.onAction(BrowserToolbar::Action::Audio, row);
@@ -384,7 +437,7 @@ bool VerticalRail::input(const InputEvent& event, BrowserToolbar& toolbar) {
         capture_ = event.type == E::MiddleMouseDown ? Capture::middle : Capture::row;
         pressed_ = row;
         pressOrigin_ = pointer_;
-        dragStartY_ = dragY_ = rows_[row].y;
+        dragStartY_ = dragY_ = visualRow(row).y;
         range_ = event.shift;
         modified_ = range_ || event.cmd || event.ctrl;
         return true;
@@ -401,14 +454,14 @@ bool VerticalRail::input(const InputEvent& event, BrowserToolbar& toolbar) {
                     const Vec2 thresholdOrigin = dist > 5.f ? (pressOrigin_ + delta * (5.f / dist)) : pressOrigin_;
                     toolbar.select(targetTab);
                     layout(bounds_, toolbar);
-                    rebuildRows(false);
                     capture_ = Capture::row;
                     pressed_ = targetTab;
                     pointer_ = curPtr;
                     pressOrigin_ = thresholdOrigin;
-                    dragStartY_ = dragY_ = rows_[targetTab].y;
+                    dragStartY_ = dragY_ = visualRow(targetTab).y;
                 }
-                reorderLift_.begin(reduced_);
+                switchActive_ = false;
+                reorderLift_.begin(reduced_, pressed_);
                 dragging_ = true;
                 dismissPreview();
                 dragOrder_.resize(count_);
@@ -437,7 +490,7 @@ bool VerticalRail::input(const InputEvent& event, BrowserToolbar& toolbar) {
         std::vector<float> from;
         if (dragging_ && !commitDetach && !reduced_ && dragOrder_.size() == visualY_.size()) {
             for (int i : dragOrder_) from.push_back(i == index ? dragY_ : visualY_[i]);
-            reorderLift_.land(to);
+            reorderLift_.land(to, index);
         }
         const bool wasDragging = dragging_;
         const bool closePreview = inPreview && closePreviewRect().contains(pointer_);
@@ -446,6 +499,9 @@ bool VerticalRail::input(const InputEvent& event, BrowserToolbar& toolbar) {
         if (index < 0 || index >= int(toolbar.tabs.size())) { rebuildRows(false); return true; }
         if (wasDragging) {
             if (to != index) toolbar.moveTab(index, to);
+            // The selected tab changed index, not identity.
+            selected_ = toolbar.selected;
+            switchActive_ = false;
             if (commitDetach && toolbar.onTabDetach) {
                 toolbar.onTabDetach(to, pointer_);
                 if (rowAnimation_ >= rowAnimationDuration_) {
@@ -492,13 +548,16 @@ void VerticalRail::drawRow(const ElementContext& c, DrawList& out, const Browser
     const Vec4 clip = clipRect(viewport_);
     const int tier = elevated ? 2 : 1;
     const float scale = elevated ? reorderLift_.scale() : reorderLift_.landingScale(index);
-    const ScopedPopoverTransform lift(out, {circle.center(), scale, 1.f});
+    const int landing = !dragging_ && rowAnimation_ < rowAnimationDuration_ ? toolbar.selected : -1;
+    const auto exposed = elevated ? Rect{} :
+        reorderLift_.landingClip(index, row, [this](int n) { return visualRow(n); }, landing, true);
+    const ScopedPopoverTransform lift(out, {circle.center(), scale, 1.f}, exposed);
     if (elevated) {
         drawReorderingTabGlass(c, out, circle);
-    } else if (pressed || (index == toolbar.selected && !toolbar.multiSelection().contains(index))) {
+    } else if (pressed || (index == toolbar.selected && !toolbar.multiSelection().contains(index) && !switchActive_)) {
         drawTabSurface(c, out, circle, !dragging_ && index == hovered_, false, false,
                        isStart(tab), safarium::darkTabSelectionStyle(c), false, elevated, clip);
-    } else {
+    } else if (fill.w > 0.f || stroke > 0.f) {
         auto& rects = elevated ? out.uiOverlayRects : out.uiMainRects;
         rects.push_back(makeRectCmd(c, circle, 15, fill, border, stroke, {}, 0, 0, clip));
     }
@@ -558,16 +617,21 @@ void VerticalRail::draw(const ElementContext& c, DrawList& out, Renderer& render
     if (viewport_.w <= 0 || viewport_.h <= 0) return;
     windowWidth_ = c.vpW;
     windowHeight_ = c.vpH;
+    if (switchActive_ && (!dragging_ || pressed_ != toolbar.selected) &&
+        toolbar.selected >= 0 && toolbar.selected < count_ && !toolbar.multiSelection().contains(toolbar.selected)) {
+        const Rect sliding = currentSelectedSurface(toolbar.selected);
+        if (sliding.w > 0.f && sliding.h > 0.f) {
+            drawTabSurface(c, out, sliding, false, false, false,
+                           isStart(toolbar.tabs[toolbar.selected]), safarium::darkTabSelectionStyle(c),
+                           false, false, clipRect(viewport_));
+        }
+    }
     for (int i = 0; i < count_ && i < int(rows_.size()); ++i) {
         if (dragging_ && i == pressed_) continue;
-        Rect row = rows_[i];
-        if (i < int(visualY_.size())) row.y = visualY_[i];
-        drawRow(c, out, toolbar, i, row, false);
+        drawRow(c, out, toolbar, i, visualRow(i), false);
     }
     if (dragging_ && pressed_ >= 0 && pressed_ < int(rows_.size()) && !detached_) {
-        Rect row = rows_[pressed_];
-        row.y = dragY_;
-        drawRow(c, out, toolbar, pressed_, row, true);
+        drawRow(c, out, toolbar, pressed_, visualRow(pressed_), true);
     }
     if (dragging_ && detached_)
         toolbar.drawSingleTabDragPreview(c, out, renderer, pressed_, pointer_);

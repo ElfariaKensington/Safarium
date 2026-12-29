@@ -208,6 +208,38 @@ inline void runSwipeNavigationTests() {
     };
     for (float sign : {1.f, -1.f}) {
         const auto direction = sign > 0 ? Direction::back : Direction::forward;
+        for (float detent : {-20.f, 20.f}) {
+            reset();
+            shifted(80 * sign, 0, 1);
+            swipe.tick(.195f);
+            const auto returning = swipe.visuals();
+            check(returning && returning->shadowOpacity > 0 && returning->shadowOpacity < .5f,
+                  "Expected a partially faded wheel preview");
+            check(shifted(detent * sign, 0, 1.195), "Interrupted return lost the wheel");
+            const auto resumed = swipe.visuals();
+            check(resumed && near(returning->shadowX, resumed->shadowX) &&
+                  near(returning->shadowOpacity, resumed->shadowOpacity),
+                  "Resuming a wheel preview flashed the page shadow");
+            swipe.tick(1.f / 120);
+            const auto next = swipe.visuals();
+            check(next && (next->progress - returning->progress) * detent > 0 &&
+                  (next->shadowOpacity - returning->shadowOpacity) * detent > 0,
+                  "Wheel reversal moved the page or shadow in the opposite direction");
+            swipe.tick(.5f);
+            check(starts.size() == 1 && (detent > 0 ? commits.size() == 1 : commits.empty() && !swipe.visuals()),
+                  "Interrupting a wheel return lost its history owner");
+        }
+        reset();
+        shifted(80 * sign, 0, 1);
+        swipe.tick(.08f);
+        scroll(0, 0, 1.08, Phase::Began);
+        swipe.tick(.2f);
+        scroll(90 * sign, 0, 1.28, Phase::Changed);
+        check(starts.size() == 1 && commits.empty() && !swipe.visuals(),
+              "A touch that interrupted a wheel gesture started a swipe halfway through the contact");
+        scroll(0, 0, 1.29, Phase::Ended);
+        check(scroll(90 * sign, 0, 1.30, Phase::Began) && starts.size() == 2,
+              "A new touch could not start a swipe after interrupting wheel tracking");
         for (float delta : {40.f, 1200.f}) {
             reset();
             check(shifted(0, delta * sign, 1), "Shift wheel starts tracking history");

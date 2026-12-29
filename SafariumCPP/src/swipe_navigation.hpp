@@ -68,6 +68,7 @@ private:
     double shiftWheelUntil_ = 0;
     bool shiftWheelNavigating_ = false;
     float wheelTarget_ = 0, wheelRemaining_ = 0;
+    float shadowRamp_ = 0;
     float accumulatedX_ = 0, accumulatedY_ = 0, travel_ = 0;
     bool committing_ = false;
     float animationElapsed_ = 0, animationDuration_ = 0, animationStart_ = 0, animationSlope_ = 0;

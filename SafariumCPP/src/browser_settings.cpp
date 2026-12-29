@@ -390,6 +390,9 @@ bool BrowserSettingsStore::load() {
     data_.privateSearchEngine = readEngine("privateSearchEngine", SearchEngineId::DuckDuckGo);
     readBool("samePrivateSearch", data_.samePrivateSearch);
     readBool("includeSearchSuggestions", data_.includeSearchSuggestions);
+    // Preserve the selection made before the layout was named GoldenGate.
+    readBool("safariSuggestionLayout", data_.goldenGateSuggestionLayout);
+    readBool("goldenGateSuggestionLayout", data_.goldenGateSuggestionLayout);
     readBool("showFavoritesInSearch", data_.showFavoritesInSearch);
     readBool("preloadTopHit", data_.preloadTopHit);
     readBool("quickWebsiteSearch", data_.quickWebsiteSearch);
@@ -445,6 +448,15 @@ bool BrowserSettingsStore::load() {
     readBool("showFullWebsiteAddress", data_.showFullWebsiteAddress);
     readBool("showColorInCompactTabBar", data_.showColorInCompactTabBar);
     readBool("showRecentlyViewed", data_.showRecentlyViewed);
+    data_.hiddenRecentTopics.clear();
+    if (root.has("hiddenRecentTopics") && root.get("hiddenRecentTopics").isArray()) {
+        for (const auto& item : root.get("hiddenRecentTopics").aval) {
+            if (!item.isString()) continue;
+            const auto host = normalizeHost(item.sval);
+            if (!host.empty() && std::find(data_.hiddenRecentTopics.begin(), data_.hiddenRecentTopics.end(), host) == data_.hiddenRecentTopics.end())
+                data_.hiddenRecentTopics.push_back(host);
+        }
+    }
     readBool("showBackgroundImage", data_.showBackgroundImage);
     readStr("customWallpaperPath", data_.customWallpaperPath);
     readBool("showFavoritesInStartPage", data_.showFavoritesInStartPage);
@@ -535,6 +547,7 @@ bool BrowserSettingsStore::save() const {
     root["privateSearchEngine"] = Json(static_cast<int>(data_.privateSearchEngine));
     root["searchEngine"] = Json(static_cast<int>(data_.searchEngine));
     root["includeSearchSuggestions"] = Json(data_.includeSearchSuggestions);
+    root["goldenGateSuggestionLayout"] = Json(data_.goldenGateSuggestionLayout);
     root["showFavoritesInSearch"] = Json(data_.showFavoritesInSearch);
     root["preloadTopHit"] = Json(data_.preloadTopHit);
     root["quickWebsiteSearch"] = Json(data_.quickWebsiteSearch);
@@ -590,6 +603,8 @@ bool BrowserSettingsStore::save() const {
     root["showFullWebsiteAddress"] = Json(data_.showFullWebsiteAddress);
     root["showColorInCompactTabBar"] = Json(data_.showColorInCompactTabBar);
     root["showRecentlyViewed"] = Json(data_.showRecentlyViewed);
+    root["hiddenRecentTopics"] = Json::array();
+    for (const auto& host : data_.hiddenRecentTopics) root["hiddenRecentTopics"].push(Json(host));
     root["showBackgroundImage"] = Json(data_.showBackgroundImage);
     root["customWallpaperPath"] = Json(data_.customWallpaperPath);
     root["showFavoritesInStartPage"] = Json(data_.showFavoritesInStartPage);

@@ -120,11 +120,15 @@ void PageTranslator::clearCache(const std::string& targetLang) {
         impl_->cacheOrder.clear();
         return;
     }
-    const std::string needle = std::string("\x1F") + normalizeTranslateLanguageCode(targetLang) + "\x1F";
-    for (auto it = impl_->cache.begin(); it != impl_->cache.end(); ) {
-        if (it->first.find(needle) != std::string::npos) it = impl_->cache.erase(it);
-        else ++it;
-    }
+    const std::string target = normalizeTranslateLanguageCode(targetLang) + '\x1F';
+    // Remove the eviction entry with its value. Only match the language
+    // field, since page text can contain the same separator sequence.
+    std::erase_if(impl_->cacheOrder, [&](const std::string& key) {
+        const auto sep = key.find('\x1F');
+        if (sep == std::string::npos || key.compare(sep + 1, target.size(), target) != 0) return false;
+        impl_->cache.erase(key);
+        return true;
+    });
 }
 
 void PageTranslator::cancelAll() {
@@ -225,12 +229,13 @@ void PageTranslator::translateBatch(const std::string& sourceLang,
         req->SetPostData(postData);
 
         auto reqSlot = std::make_shared<CefRefPtr<CefURLRequest>>();
+        // Keep the caller's callback alive here too in case Create fails.
         CefRefPtr<TranslateURLClient> client = new TranslateURLClient(
             [weakImpl, gen, reqSlot, effSource, normTarget,
              merged = std::move(merged),
              missingIdx = std::move(missingIdx),
              missingTexts = std::move(missingTexts),
-             onDone = std::move(onDone)](bool ok, int httpStatus, std::string respBody) mutable {
+             onDone](bool ok, int httpStatus, std::string respBody) mutable {
                 auto strongDone = weakImpl.lock();
                 if (!strongDone) return;
                 {

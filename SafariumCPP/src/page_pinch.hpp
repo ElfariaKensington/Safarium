@@ -66,6 +66,7 @@ public:
     PagePinchMode mode() const { return mode_; }
     bool active() const { return mode_ != PagePinchMode::Idle; }
     void reset();
+    std::optional<OverviewPinchUpdate> resizeOverview(lg::Rect page, lg::Rect card);
     PagePinchResult handle(const lg::InputEvent&, const PagePinchContext&, double nowSeconds);
 
     static float rubberBand(float overflow, float dimension);

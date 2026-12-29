@@ -201,19 +201,54 @@ final class VisualSnapshotTests: HermeticTestCase {
         }
     }
 
-    func testNotifyMeSheetFitsItsContent() {
-        for editing in [false, true] {
+    func testNotifyMeSheetFitsItsContent() throws {
+        let reminder = NotifyMeTask(
+            id: UUID(), url: URL(string: "https://example.com/tickets")!, prompt: "Watch ticket sales",
+            summary: "Tickets available", target: .init(selector: "main", tag: "main", context: ""),
+            condition: .init(operation: .contains, text: "Available", number: nil),
+            schedule: .init(interval: 1, unit: .hours, hour: 0, minute: 0),
+            scheduleStart: .now, nextCheck: .now.addingTimeInterval(3600), previousDigest: "", wasMatching: false
+        )
+        let layouts: [(NotifyMeTask?, Bool)] = [(nil, false), (nil, true), (reminder, false), (reminder, true)]
+        for (task, editing) in layouts {
+            var deleted: [UUID] = []
+            var closed = 0
             let view = NSHostingView(rootView: NotifyMeView(
-                task: nil, editingSchedule: editing,
-                onCancel: {}, onDone: {}, onSave: { _, _ in }
+                task: task, editingSchedule: editing,
+                onCancel: { XCTFail("Unexpected cancellation") }, onDone: { closed += 1 },
+                onDelete: { deleted.append($0.id) },
+                onSave: { _, _ in }
             ))
-            view.appearance = NSAppearance(named: .aqua)
-            view.frame = NSRect(origin: .zero, size: view.fittingSize)
-            view.layoutSubtreeIfNeeded()
+            let window = host(view, size: view.fittingSize, dark: false)
+            defer { window.close() }
+            // AppKit dispatches pointer events to SwiftUI in an ordered window.
+            window.alphaValue = 0
+            window.orderBack(nil)
             RunLoop.main.run(until: Date().addingTimeInterval(0.3))
             view.layoutSubtreeIfNeeded()
-            save(image(of: view), "notify-me-\(editing ? "schedule" : "collapsed")")
+            let prefix = task == nil ? "notify-me" : "notify-me-saved"
+            save(image(of: view), "\(prefix)-\(editing ? "schedule" : "collapsed")")
+            XCTAssertTrue(allFramesValid(view).isEmpty)
             XCTAssertGreaterThan(view.fittingSize.height, 300)
+            // The destructive button sits 22 pt from the bottom and left.
+            // The same point must be inert while creating a new alert.
+            func send(_ type: NSEvent.EventType, x: CGFloat = 58) throws {
+                let event = try XCTUnwrap(NSEvent.mouseEvent(with: type, location: NSPoint(x: x, y: 36),
+                    modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                    windowNumber: window.windowNumber, context: nil, eventNumber: 1, clickCount: 1, pressure: 1))
+                window.sendEvent(event)
+            }
+            try send(.leftMouseDown)
+            try send(.leftMouseDragged, x: 125)
+            try send(.leftMouseUp, x: 125)
+            spinRunLoop(0.1)
+            XCTAssertTrue(deleted.isEmpty)
+            XCTAssertEqual(closed, 0)
+            try send(.leftMouseDown)
+            try send(.leftMouseUp)
+            spinRunLoop(0.1)
+            XCTAssertEqual(deleted, task.map { [$0.id] } ?? [])
+            XCTAssertEqual(closed, task == nil ? 0 : 1)
         }
     }
 }

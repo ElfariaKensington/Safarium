@@ -266,8 +266,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
     private var notifyMeBannerHeight: NSLayoutConstraint?
     private var notifyMeBannerURL: URL?
     private var isNotifyMeBannerDismissed = false
-    private var displayedNotifyMeTasks: [NotifyMeTask] = []
-    private var selectedNotifyMeTaskID: UUID?
+    private var displayedNotifyMeTask: NotifyMeTask?
     private var notifyMeModal: NSWindow?
     private var notifyMePage: (tabID: String, url: URL)?
 
@@ -3259,6 +3258,12 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
     }
 
     private func navigateActiveTab(to url: URL) {
+        guard let id = activeTab?.tabID else { return }
+        navigateTab(id, to: url)
+    }
+
+    private func navigateTab(_ id: String, to url: URL) {
+        guard tabs.contains(where: { $0.tabID == id }) else { return }
         if SXBrowserTab.promptForExternalURL(url, in: window) { return }
         if url.scheme?.lowercased() == "http",
            BrowserSettings.shared.warnBeforeHTTP,
@@ -3273,22 +3278,36 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             alert.addButton(withTitle: "Continue Over HTTP")
             alert.addButton(withTitle: "Cancel")
             alert.beginSheetModal(for: win) { [weak self] resp in
-                guard let self else { return }
+                guard let self, self.tabs.contains(where: { $0.tabID == id }) else { return }
                 if resp == .alertFirstButtonReturn {
                     var comps = URLComponents(url: url, resolvingAgainstBaseURL: false)
                     comps?.scheme = "https"
                     if let upgraded = comps?.url {
-                        self.performActiveTabNavigation(to: upgraded)
+                        self.performTabNavigation(id, to: upgraded)
                     }
                 } else if resp == .alertSecondButtonReturn {
                     self.allowedHTTPHosts.insert(host)
                     self.engine.allowInsecureHTTP(forHost: host)
-                    self.performActiveTabNavigation(to: url)
+                    self.performTabNavigation(id, to: url)
                 }
             }
             return
         }
-        performActiveTabNavigation(to: url)
+        performTabNavigation(id, to: url)
+    }
+
+    private func performTabNavigation(_ id: String, to url: URL) {
+        if activeTab?.tabID == id {
+            performActiveTabNavigation(to: url)
+            return
+        }
+        // A tab drop can finish while a different tab owns the visible view.
+        // Keep its transitions, address field and first responder intact.
+        guard let tab = tabs.first(where: { $0.tabID == id }) else { return }
+        visuallyReadyTabIDs.remove(id)
+        tabLoadErrors.removeValue(forKey: id)
+        reloadingErrorTabIDs.remove(id)
+        tab.loadURL(url)
     }
 
     private func performActiveTabNavigation(to url: URL) {
@@ -5302,16 +5321,16 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
     }
 
     func openURL(_ url: URL, inTabID targetTabID: String?, newTab: Bool = false, activateNewTab: Bool? = nil) {
-        if newTab || tabs.isEmpty {
+        if let targetTabID {
+            guard tabs.contains(where: { $0.tabID == targetTabID }) else { return }
+            if newTab {
+                createNewTab(url: url, activate: false)
+            } else {
+                navigateTab(targetTabID, to: url)
+            }
+        } else if newTab || tabs.isEmpty {
             let shouldActivate = tabs.isEmpty || (activateNewTab ?? true)
             createNewTab(url: url, activate: shouldActivate)
-            return
-        }
-        if let targetTabID, let idx = tabs.firstIndex(where: { $0.tabID == targetTabID }) {
-            if idx != activeTabIndex {
-                selectTab(at: idx)
-            }
-            navigateActiveTab(to: url)
         } else {
             navigateActiveTab(to: url)
         }
@@ -6857,13 +6876,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             self?.showDescribeExtension()
         }
         pageMenuPopover.onNotifyMe = { [weak self] in
-            guard let self else { return }
-            if self.isNotifyMeBannerDismissed {
-                self.isNotifyMeBannerDismissed = false
-                self.renderNotifyMeBanner()
-            } else {
-                self.showNotifyMe()
-            }
+            self?.showNotifyMe()
         }
         pageMenuPopover.onHideDistractingItems = { [weak self] in
             self?.startDistractionControl()
@@ -6894,7 +6907,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
                 isDistractionControlAvailable: isDistractionAvailable,
                 canDescribeExtension: !isPrivate && engine.isRealChromium,
                 canNotifyMe: !isPrivate && engine.isRealChromium && NotifyMeTask.pageURL(tab?.currentURL) != nil,
-                isNotifyMeBannerDismissed: isNotifyMeBannerDismissed
+                hasNotifyMeTask: displayedNotifyMeTask != nil && notifyMeBannerURL == tab?.currentURL
             )
         )
     }
@@ -8234,7 +8247,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
 
     private func updateSetupBannerLayout() {
         let describedVisible = pendingDescribedExtension != nil && !isHTMLFullscreenActive
-        let notifyVisible = !isNotifyMeBannerDismissed && !displayedNotifyMeTasks.isEmpty && !isHTMLFullscreenActive
+        let notifyVisible = !isNotifyMeBannerDismissed && displayedNotifyMeTask != nil && !isHTMLFullscreenActive
         let problemVisible = (pageProblemBanner.kind != nil) && !isHTMLFullscreenActive
         let describedHeight: CGFloat = describedVisible ? 58 : 0
         let notifyHeight: CGFloat = notifyVisible ? NotifyMeBanner.height : 0
@@ -8258,10 +8271,15 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         syncAndRedrawTabsAfterLayoutChange()
     }
 
-    private func showNotifyMe(editing task: NotifyMeTask? = nil) {
+    private func showNotifyMe(expectedID: UUID? = nil) {
         guard !isPrivate, engine.isRealChromium, let window, window.attachedSheet == nil,
-              notifyMeModal == nil, let tab = activeTab, let url = NotifyMeTask.pageURL(tab.currentURL),
-              task == nil || task?.url == url else { return }
+              notifyMeModal == nil, let tab = activeTab, let url = NotifyMeTask.pageURL(tab.currentURL) else { return }
+        let task = NotifyMeService.shared.task(for: url)
+        if let expectedID, task?.id != expectedID { return }
+        if isNotifyMeBannerDismissed {
+            isNotifyMeBannerDismissed = false
+            updateSetupBannerLayout()
+        }
         pageMenuPopover.close()
         dismissAddressBarPopover(animated: false)
         extensionPopoverController.close()
@@ -8269,18 +8287,21 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             task: task,
             onCancel: { [weak self] in self?.closeNotifyMe() },
             onDone: { [weak self] in self?.closeNotifyMe() },
+            onDelete: { [weak self, weak tab] reminder in
+                guard let tab, self?.activeTab === tab, tab.currentURL == url, self?.notifyMePage?.url == url,
+                      self?.notifyMePage?.tabID == tab.tabID else { throw NotifyMePage.targetNotFound }
+                try NotifyMeService.shared.delete(reminder)
+            },
             onSave: { [weak self, weak tab] prompt, schedule in
                 guard let tab, self?.activeTab === tab, tab.currentURL == url else {
                     throw NotifyMePage.targetNotFound
                 }
-                let saved = try await NotifyMeService.shared.save(
+                _ = try await NotifyMeService.shared.save(
                     prompt: prompt, schedule: schedule, on: tab, url: url, editing: task,
                     authorizeAI: { [weak self] destination in
                         await self?.requestNotifyMeAIConsent(for: url, destination: destination) ?? false
                     }
                 )
-                self?.selectedNotifyMeTaskID = saved.id
-                self?.renderNotifyMeBanner()
             }
         )
         // Same window sheet as Describe an Extension (slides out of the toolbar and back). The sheet follows the
@@ -8352,36 +8373,24 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         guard forceRender || notifyMeBannerURL != url else { return }
         if notifyMeBannerURL != url { isNotifyMeBannerDismissed = false }
         notifyMeBannerURL = url
-        displayedNotifyMeTasks = NotifyMeService.shared.tasks(for: url)
-        if displayedNotifyMeTasks.isEmpty { isNotifyMeBannerDismissed = false }
+        displayedNotifyMeTask = NotifyMeService.shared.task(for: url)
+        if displayedNotifyMeTask == nil { isNotifyMeBannerDismissed = false }
         renderNotifyMeBanner()
     }
 
-    private func renderNotifyMeBanner(error: String? = nil) {
+    private func renderNotifyMeBanner() {
         notifyMeBanner.subviews.forEach { $0.removeFromSuperview() }
         notifyMeBannerHost = nil
-        if let task = displayedNotifyMeTasks.first(where: { $0.id == selectedNotifyMeTaskID }) ?? displayedNotifyMeTasks.last {
-            selectedNotifyMeTaskID = task.id
+        if let task = displayedNotifyMeTask {
             let needsApproval = task.aiDestination.map { $0 != NotifyMeAIDestination.configured.destination } ?? false
             let alertError = needsApproval ? NotifyMePage.providerChanged.localizedDescription : NotifyMeService.shared.permissionError
             let host = NSHostingView(rootView: NotifyMeBanner(
-                task: task, tasks: displayedNotifyMeTasks, error: error ?? alertError,
+                task: task, error: alertError,
                 onDismiss: { [weak self] in
                     self?.isNotifyMeBannerDismissed = true
                     self?.updateSetupBannerLayout()
                 },
-                onSelect: { [weak self] selection in
-                    self?.selectedNotifyMeTaskID = selection.id
-                    self?.renderNotifyMeBanner()
-                },
-                onEdit: { [weak self] in self?.showNotifyMe(editing: task) },
-                onDelete: { [weak self] in
-                    do {
-                        try NotifyMeService.shared.delete(task)
-                    } catch {
-                        self?.renderNotifyMeBanner(error: error.localizedDescription)
-                    }
-                }
+                onEdit: { [weak self] in self?.showNotifyMe(expectedID: task.id) }
             ))
             applyNotifyMeBannerTheme(chromeController.currentTheme, to: host)
             notifyMeBannerHost = host
@@ -9244,7 +9253,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             openInitialTabsIfNeeded()
         }
         engine.setForegroundTab(activeTab)
-        if !isNotifyMeBannerDismissed && displayedNotifyMeTasks.contains(where: { $0.aiDestination != nil }) {
+        if !isNotifyMeBannerDismissed && displayedNotifyMeTask?.aiDestination != nil {
             renderNotifyMeBanner()
         }
         privateAutoLockTimer?.invalidate()
@@ -11953,10 +11962,8 @@ final class SeparateTabStripView: NSView, NSSpringLoadingDestination {
     }
 
     func springLoadingActivated(_ activated: Bool, draggingInfo: NSDraggingInfo) {
-        let targetID = springLoadTargetTabID
+        // Keep the native drop highlight without activating the hovered tab.
         clearSpringLoadState()
-        guard activated, let targetID else { return }
-        onSelectTab?(targetID)
     }
 
     func springLoadingExited(_ draggingInfo: NSDraggingInfo) {
@@ -13028,10 +13035,8 @@ final class VerticalTabRailView: NSView, NSSpringLoadingDestination {
     }
 
     func springLoadingActivated(_ activated: Bool, draggingInfo: NSDraggingInfo) {
-        let targetID = springLoadTargetTabID
+        // Keep the native drop highlight without activating the hovered tab.
         clearSpringLoadState()
-        guard activated, let targetID else { return }
-        onSelectTab?(targetID)
     }
 
     func springLoadingExited(_ draggingInfo: NSDraggingInfo) {

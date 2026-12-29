@@ -123,6 +123,27 @@ inline void runPagePinchTests() {
     check(result.overview && result.overview->keepOpen && matching(result.overview->frame, ctx.card) &&
           !pinch.active(), "Lifting after a reversal settles back to the original card");
 
+    // A split magnify sequence must not finish a live two-finger gesture.
+    contacts(2);
+    step(ScrollPhase::Began, 0);
+    step(ScrollPhase::Changed, .01f);
+    result = step(ScrollPhase::Changed, .40f);
+    const float held = result.overview.value().backdrop;
+    result = step(ScrollPhase::Cancelled, 0);
+    check(pinch.active() && !result.overview, "Cancelling a magnify segment released a held card");
+    const Rect smallerPage{0,52,960,608}, smallerCard{330,136,288,186};
+    const auto resized = pinch.resizeOverview(smallerPage, smallerCard);
+    check(resized && near(resized->backdrop, held) && resized->cardIndex == 2,
+          "Resizing changed the held card or its progress");
+    result = step(ScrollPhase::Began, 0, .08);
+    check(result.overview && matching(result.overview->frame, resized->frame),
+          "A new magnify segment used stale page geometry");
+    step(ScrollPhase::Ended, 0, .08);
+    result = contacts(0);
+    check(!pinch.active() && result.overview && result.overview->stage == Stage::Finish &&
+          matching(result.overview->frame, result.overview->keepOpen ? smallerCard : smallerPage),
+          "The physical release did not land on the resized endpoint");
+
     ctx.overviewTransitioning = true;
     ctx.overviewOpenTarget = false;
     ctx.currentZoomRect = stretched;
@@ -132,6 +153,20 @@ inline void runPagePinchTests() {
     result = step(ScrollPhase::Ended, 0, .080);
     check(result.overview && !result.overview->keepOpen && near(result.overview->velocity, 0),
           "A paused stretched page returns to full size without stale velocity");
+    // While the second card is expanding, the previous tab may still be
+    // the selected one. Neither direction may zoom that document.
+    ctx.nativePinchRouting = true;
+    ctx.pageScale = 1.4f;
+    for (float direction : {.025f, -.025f}) {
+        result = step(ScrollPhase::Began, 0);
+        check(!result.forwardToPage, "Overview regrab primed the previous tab");
+        result = step(ScrollPhase::Changed, direction);
+        check(!result.forwardToPage && result.overview && matching(result.overview->frame, stretched) &&
+              result.overview->cardIndex == 2, "Regrabbing the expanding card zoomed the previous tab");
+        step(ScrollPhase::Ended, 0, .08);
+    }
+    ctx.pageScale = 1.f;
+    ctx.nativePinchRouting = false;
     ctx.overviewTransitioning = false;
     ctx.overviewPresented = ctx.overviewOpenTarget = false;
 

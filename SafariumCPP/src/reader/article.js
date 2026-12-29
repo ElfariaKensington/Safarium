@@ -33,7 +33,7 @@ function extractArticle(root) {
         /(?:^|[\s_-])(?:footer|cta|call-to-action|(?:offer|promo)[_-][\w-]*(?:claim|redeem))(?:$|[\s_-])/i.test(node.className) &&
         node.querySelector('a') && !node.querySelector('p,blockquote,figure,pre,table')) return true;
     const cs = getComputedStyle(node);
-    return cs.display === 'none' || cs.visibility === 'hidden' || cs.opacity === '0';
+    return cs.display === 'none' || cs.visibility === 'hidden' || cs.visibility === 'collapse' || cs.opacity === '0';
   }
   function safeLink(node) {
     if (!node.hasAttribute('href') || !/^(https?:|mailto:|tel:)$/.test(node.protocol)) return null;
@@ -53,7 +53,10 @@ function extractArticle(root) {
     return img;
   }
   function inline(source, target, marker) {
-    for (const node of source.childNodes) {
+    inlineNodes(source.childNodes, target, marker);
+  }
+  function inlineNodes(nodes, target, marker) {
+    for (const node of nodes) {
       if (node === marker) continue;
       if (node.nodeType === Node.TEXT_NODE) {
         target.append(node.data);
@@ -101,11 +104,28 @@ function extractArticle(root) {
     return result;
   }
   const blocks = 'h1,h2,h3,h4,h5,h6,p,blockquote,ul,ol,pre,figure,img,details,table,hr';
+  const containers = blocks + ',div,section';
   let count = 0;
   function collect(source, target) {
-    for (const node of source.children) {
+    let prose;
+    for (const node of source.childNodes) {
       if (count >= 500) return;
-      if (node === title || omitted(node) || node.localName === 'summary') continue;
+      const text = node.nodeType === Node.TEXT_NODE;
+      if (!text && (node.nodeType !== Node.ELEMENT_NODE || node === title ||
+                    node.localName === 'summary' || omitted(node))) continue;
+      // A disclosure may mix bare text, inline emphasis and block children.
+      // Group each run of inline content without losing its place in the answer.
+      if (source.localName === 'details' && (text || (!node.matches(containers) && !node.querySelector(containers)))) {
+        if (!prose) prose = element('p');
+        inlineNodes([node], prose);
+        if (!prose.parentNode && (prose.textContent.trim() || prose.querySelector('img'))) {
+          target.append(prose);
+          ++count;
+        }
+        continue;
+      }
+      if (text) continue;
+      prose = null;
       let tag = node.localName;
       if (tag === 'header' || tag === 'h1') continue;
       let block;
@@ -114,9 +134,7 @@ function extractArticle(root) {
       else if (tag === 'details') {
         block = element('details');
         const label = node.querySelector(':scope > summary');
-        if (label && label.querySelector('h1,h2,h3,h4,h5,h6')) {
-          collect(label, block);
-        } else if (label) {
+        if (label && !omitted(label)) {
           const summary = element('summary');
           // Comment headings can include inline scripts and hidden controls.
           // Filter their descendants before flattening the disclosure label.
@@ -129,12 +147,12 @@ function extractArticle(root) {
         if (!block.querySelector(':not(summary)')) continue;
       } else if (tag === 'figure') {
         const nodeImg = node.querySelector('img');
-        const img = nodeImg && image(nodeImg);
+        const img = nodeImg && !omitted(nodeImg) && image(nodeImg);
         if (!img) continue;
         block = element('figure');
         block.append(img);
         const caption = node.querySelector('figcaption');
-        if (caption) {
+        if (caption && !omitted(caption)) {
           const label = element('figcaption');
           inline(caption, label);
           block.append(label);
@@ -142,16 +160,22 @@ function extractArticle(root) {
       } else if (tag === 'table') {
         block = element('table');
         for (const row of node.rows) {
+          // HTMLTableElement.rows includes rows in hidden table sections.
+          if (omitted(row) || (row.parentElement !== node && omitted(row.parentElement))) continue;
           const tr = block.insertRow();
           for (const cell of row.cells) {
+            if (omitted(cell)) continue;
             const td = element(cell.localName);
+            if (cell.colSpan !== 1) td.colSpan = cell.colSpan;
+            if (cell.rowSpan !== 1) td.rowSpan = cell.rowSpan;
             inline(cell, td);
             tr.append(td);
           }
+          if (!tr.cells.length) tr.remove();
         }
       } else {
         if (!node.matches(blocks)) {
-          if (node.querySelector(blocks + ',div,section')) {
+          if (node.querySelector(containers)) {
             collect(node, target);
             continue;
           }

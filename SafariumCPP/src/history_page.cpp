@@ -143,11 +143,17 @@ void SafariumApp::removeHistorySelection(const std::vector<std::string>& ids) {
         }
     }
     std::vector<std::string> urls(selected.begin(),selected.end());
-    if(!urls.empty()&&activeHistoryStore().removeURLs(urls)) {
-        activeSuggestionUsage().removeURLs(urls);
-        savedPagesChanged();
+    if (urls.empty()) return;
+    auto& history = activeHistoryStore();
+    if (!history.removeURLs(urls, &activeSuggestionUsage())) {
+        if (std::any_of(history.entries().begin(), history.entries().end(),
+                        [&](const auto& entry) { return selected.contains(entry.url); }))
+            reportStorageFailure("Couldn’t Delete History");
         syncHistoryOutline();
+        return;
     }
+    savedPagesChanged();
+    syncHistoryOutline();
 }
 
 void SafariumApp::openHistoryContextMenu(const std::string& id,Vec2 point) {
@@ -315,13 +321,21 @@ void SafariumApp::confirmClearHistory() {
     auto& history = runtime ? runtime->history : profile_->history;
     auto& usage = runtime ? runtime->suggestionUsage : profile_->suggestionUsage;
     const auto cutoff=HistoryStore::cutoffForRange(static_cast<ClearHistoryRange>(clearHistoryRangeIdx_));
-    history.clearSince(cutoff);
+    if (history.clearSince(cutoff, &usage) < 0) {
+        AlertOptions error;
+        error.headline = "Couldn’t Clear History";
+        error.informativeText = "Safarium couldn’t save the updated history or suggestions. Check available disk space and folder permissions, then try again.";
+        error.actions = {{1, "OK", AlertActionRole::Default}};
+        clearHistoryHelpAlert_.present(std::move(error), [](AlertResult) {});
+        return;
+    }
     (runtime ? runtime->thumbnailCache : profile_->thumbnailCache).clearHistoryPreviews();
     if(cutoff<=0) {
-        usage.clearAll();
+        if (!settingsStore_.data().hiddenRecentTopics.empty()) {
+            settingsStore_.data().hiddenRecentTopics.clear();
+            settingsStore_.save();
+        }
         sx::privacy::SXPrivacyEngine::Shared().ResetNormalHTTPState();
-    } else {
-        usage.removeEntries(cutoff);
     }
     privacyEngine_.clearReport(cutoff);
     savedPagesChanged();

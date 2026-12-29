@@ -9,13 +9,15 @@ function element(tag, id) {
 // The page may have replaced the article while the old sheet was closing.
 const candidate = findReaderCandidate();
 if (!candidate.available || !candidate.root) return false;
+const extracted = extractArticle(candidate.root);
+if (!extracted.body.textContent.trim()) return false;
 const existing = window.__safariumReader;
 if (existing?.overlay.isConnected) {
-  existing.show(prefs);
+  existing.show(prefs, extracted, getComputedStyle(candidate.root).direction);
   return true;
 }
-const {article, heading, body} = extractArticle(candidate.root);
-if (!body.textContent.trim()) return false;
+const article = extracted.article;
+let {heading, body} = extracted;
 
 const surround = {white: '#e6e6e6', sepia: '#ece1cb', gray: '#3a3a3d', black: '#08080a'};
 const fonts = {
@@ -170,8 +172,22 @@ function complete(event) {
   if (overlay.classList.contains('sr-exiting')) destroy();
   else overlay.dataset.srState = 'open';
 }
-function show(options) {
+function show(options, next, direction) {
   stopTransition();
+  // Reuse the transitioning sheet, but never carry a summary over to a
+  // replacement article in the same document.
+  if (next) {
+    if (!heading.isEqualNode(next.heading) || !body.isEqualNode(next.body)) {
+      ++serial;
+      renderSummary('ready');
+      scroller.scrollTop = 0;
+    }
+    heading = next.heading;
+    body = next.body;
+    article.replaceChildren(...next.article.childNodes);
+    article.insertBefore(summary, body);
+    sheet.dir = direction;
+  }
   prefs = options;
   applyPrefs();
   const fade = reduced();

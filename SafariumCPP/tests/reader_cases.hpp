@@ -116,6 +116,17 @@ inline int exerciseReader(SafariumApp& app, lg::Renderer& renderer, const std::s
     app.navigateActiveTab(root + "/reader");
     if (!wait([&]{return !app.isActiveWebLoading() && app.isReaderModeAvailable();}, 10s))
         return fail("Reader did not become available");
+    if (!evaluate(R"JS((()=>{
+        document.querySelector('article').insertAdjacentHTML('beforeend',
+          '<details open><summary><h3>Survey</h3></summary>Twelve <em>pools</em> observed.' +
+          '<p>Three were empty.</p>One more at dusk.</details>' +
+          '<details><summary>Day two</summary><span>A starfish returned.</span></details>' +
+          '<table><tbody hidden><tr><td>Hidden content A</td></tr></tbody><tbody>' +
+          '<tr hidden><td>Hidden content B</td></tr><tr><th colspan="2">Counts</th></tr>' +
+          '<tr><td rowspan="2">Fish</td><td>3</td><td style="display:none">Hidden content C</td></tr>' +
+          '<tr><td>5</td></tr></tbody></table>');
+        return true;
+    })())JS", false).asBool()) return fail("Could not add disclosure and table fixtures");
     if (!pressShowReader()) return fail("Show Reader press, drag-off or release failed");
     if (!opened()) return fail("Article did not open");
     auto layout = evaluate(R"JS((()=>{
@@ -129,7 +140,7 @@ inline int exerciseReader(SafariumApp& app, lg::Renderer& renderer, const std::s
     if (layout.aval.size() != 10 || layout.aval[0].asInt() != 788 || layout.aval[1].asInt() != 22 ||
         layout.aval[2].asInt() != 648 || layout.aval[3].sval != "18px" || layout.aval[4].sval != "29px" ||
         layout.aval[5].sval != "36px" || layout.aval[6].sval != "rgb(26, 26, 26)" ||
-        layout.aval[7].asInt() != 58 || layout.aval[8].sval != "Look closely" || layout.aval[9].asInt() != 1)
+        layout.aval[7].asInt() != 58 || layout.aval[8].sval != "Look closely" || layout.aval[9].asInt() != 3)
         return fail("Site styling, numbering or geometry leaked into Reader");
     if (!evaluate(R"JS((()=>{
         const thread=window.__safariumReader.article.querySelector('details');
@@ -137,6 +148,17 @@ inline int exerciseReader(SafariumApp& app, lg::Renderer& renderer, const std::s
                thread.querySelector('p').textContent==='A crab hid beneath the rocks.' &&
                thread.querySelector('pre').textContent==='const count = 2;';
     })())JS").asBool()) return fail("Reader leaked scripts or lost visible comment text");
+    if (!evaluate(R"JS((()=>{
+        const a=window.__safariumReader.article, [,survey,day]=a.querySelectorAll('details');
+        const table=a.querySelector('table');
+        return survey.open && survey.querySelector('summary').textContent==='Survey' &&
+            [...survey.querySelectorAll('p')].map(p=>p.textContent).join('|')===
+                'Twelve pools observed.|Three were empty.|One more at dusk.' &&
+            survey.querySelector('em').textContent==='pools' && !day.open &&
+            day.querySelector('p').textContent==='A starfish returned.' &&
+            table.textContent==='CountsFish35' && table.rows.length===3 &&
+            table.querySelector('th').colSpan===2 && table.querySelector('td').rowSpan===2;
+    })())JS").asBool()) return fail("Reader lost disclosure contents, table spans or hidden-cell filtering");
     if (!evaluate("!window.__safariumReader && !document.querySelector('#safarium-reader-scroll').shadowRoot",
                   false).asBool()) return fail("The site can see Reader internals");
     app.setDarkMode(true, true);
@@ -162,6 +184,18 @@ inline int exerciseReader(SafariumApp& app, lg::Renderer& renderer, const std::s
         return fail("Summary was replaced or parsed as markup");
     if (!click() || !wait([&]{return evaluate("window.__safariumReader.article.querySelector('[role=status]').hidden").asBool();}, 2s))
         return fail("Summary did not collapse");
+    // A same-document replacement can race with the sheet's exit animation.
+    if (!evaluate("document.querySelector('article h1').textContent='Tides in winter'; true", false).asBool() ||
+        app.toggleReaderMode() || !app.toggleReaderMode() || !opened() ||
+        !evaluate(R"JS((()=>{
+            const a=window.__safariumReader.article;
+            return document.querySelectorAll('#safarium-reader-overlay').length===1 &&
+                a.querySelector('h1').textContent==='Tides in winter' &&
+                a.querySelector('button span').textContent==='Summarize' &&
+                !a.querySelector('[role=status]').textContent;
+        })())JS").asBool()) return fail("A quick Reader reopen retained a stale article or its summary");
+    if (!evaluate("document.querySelector('article h1').textContent='Exploring a tide pool'; true", false).asBool())
+        return fail("Could not restore the original article title");
     auto removed = [&]{
         return evaluate("!document.querySelector('#safarium-reader-overlay') && "
                         "document.documentElement.style.overflowY==='auto' && "

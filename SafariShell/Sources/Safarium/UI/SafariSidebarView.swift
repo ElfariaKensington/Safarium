@@ -180,10 +180,8 @@ final class SafariSidebarView: NSView, NSSearchFieldDelegate, NSSpringLoadingDes
     }
 
     func springLoadingActivated(_ activated: Bool, draggingInfo: NSDraggingInfo) {
-        let targetID = springLoadTargetTabID
+        // Keep the native drop highlight without activating the hovered tab.
         clearSpringLoadState()
-        guard activated, let targetID else { return }
-        onSelectTab?(targetID)
     }
 
     func springLoadingExited(_ draggingInfo: NSDraggingInfo) {

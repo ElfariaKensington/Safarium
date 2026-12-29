@@ -14,12 +14,14 @@ class PageFailureState {
 public:
     static constexpr float kBannerHeight = 36;
     static constexpr int kRepeatedRendererCrash = 990001;
+    static lg::Vec4 background() { return lg::Vec4::hex(0xf6f6f6); }
 
     const std::optional<WebPageLoadError>& error() const { return error_; }
     void fail(const WebPageLoadError& error);
     void clearError();
     bool retrying() const { return retrying_; }
     void beginRetry() { retrying_ = error_.has_value(); }
+    void cancelRetry() { retrying_ = false; }
     void finishRetry();
     void rendererTerminated(WebRenderTermination reason, const std::string& url);
     bool takeRecovery();
@@ -28,7 +30,7 @@ public:
     float bannerHeight() const;
 
     void drawError(const lg::ElementContext&, lg::DrawList&, lg::Renderer&,
-                   lg::Rect bounds, const std::string& appName = "Safarium") const;
+                   lg::Rect bounds, const std::string& appName = "Safarium", float offset = 0) const;
     void drawBanner(const lg::ElementContext&, lg::DrawList&, lg::Renderer&, lg::Rect bounds);
     PageBannerAction bannerInput(const lg::InputEvent&, lg::Rect bounds);
 

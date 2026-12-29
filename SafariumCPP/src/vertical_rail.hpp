@@ -28,7 +28,9 @@ public:
     int externalDropIndex() const { return externalDropIndex_; }
     lg::Rect externalDropSlotRect() const;
     std::vector<float> currentVisualY() const { return visualY_; }
-    bool isAnimatingRows() const { return rowAnimation_ < rowAnimationDuration_; }
+    bool isAnimatingRows() const {
+        return rowAnimation_ < rowAnimationDuration_ || (switchActive_ && switchElapsed_ < kSwitchDuration);
+    }
     void beginDropReflow(std::vector<float> fromVisualY, int insertedIndex = -1, float incomingStartY = -1.f);
 
     // Optional host-provided stable tab identity for guarding captured input across model changes.
@@ -55,6 +57,12 @@ private:
     float dragStartY_ = 0, dragY_ = 0;
     float pendingTime_ = 0, exitTime_ = 0, glideTime_ = .15f;
     float windowWidth_ = 1200, windowHeight_ = 800;
+    bool switchActive_ = false;
+    lg::Rect switchPillFrom_{};
+    float switchElapsed_ = 0.25f;
+    static constexpr float kSwitchDuration = 0.25f;
+    lg::Rect visualRow(int index) const;
+    lg::Rect currentSelectedSurface(int selectedIndex) const;
 
     void rebuildRows(bool animate);
     void clearCapture();

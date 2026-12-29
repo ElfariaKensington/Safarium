@@ -3,7 +3,9 @@
 #include "browser_settings.hpp"
 #include "notify_plan.hpp"
 #include <cstdint>
+#include <functional>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -26,6 +28,8 @@ enum class ClearHistoryRange {
     AllHistory
 };
 
+class SuggestionUsageStore;
+
 class HistoryStore {
 public:
     explicit HistoryStore(const std::string& storageDir = "");
@@ -37,10 +41,11 @@ public:
     bool updateTitle(const std::string& url, const std::string& title);
     bool mergeImported(const std::vector<HistoryEntry>& imported);
     bool removeUrl(const std::string& url);
-    bool removeURLs(const std::vector<std::string>& urls);
+    bool removeURLs(const std::vector<std::string>& urls, SuggestionUsageStore* usage = nullptr);
     uint64_t revision() const { return revision_; }
     static double cutoffForRange(ClearHistoryRange range);
-    int clearSince(double cutoff);
+    // Number removed, or -1 if saving failed and the history is unchanged.
+    int clearSince(double cutoff, SuggestionUsageStore* usage = nullptr);
 
     const std::vector<HistoryEntry>& entries() const { return entries_; }
     std::vector<HistoryEntry> search(const std::string& query, size_t maxResults = 200) const;
@@ -50,9 +55,10 @@ public:
         double lastVisit = 0;
     };
     std::vector<FrequentSite> frequentSites(size_t limit = 6) const;
-    static std::string formatRelativeTime(double unixSeconds);
+    static std::string formatRelativeTime(double unixSeconds, bool spellOut = false);
 
 private:
+    bool commitRemoval(std::vector<HistoryEntry> remaining, const std::function<bool()>& saveSuggestions);
     std::string filePath_;
     std::vector<HistoryEntry> entries_;
     uint64_t revision_ = 0;
@@ -66,6 +72,9 @@ struct BookmarkRecord {
     double addedUnix = 0.0;
     bool builtIn = false;
     std::string description;
+    bool inFolder(std::string_view name) const {
+        return folder == name || (folder.empty() && name == "Favorites");
+    }
 };
 
 class BookmarksStore {
@@ -81,11 +90,11 @@ public:
                         const std::string& newUrl, const std::string& newFolder = "");
     bool updateDescription(const std::string& url, const std::string& description);
     bool removeBookmark(const std::string& url, const std::string& folder = "");
-    // The Start Page indexes the ordered Favorites and legacy empty-folder records.
-    bool moveFavorite(int from, int to, const std::string& expectedUrl);
+    // Indices are relative to the Favorites folder displayed in this window.
+    bool moveFavorite(int from, int to, const std::string& expectedUrl, std::string_view folder = "Favorites");
     bool editFavorite(int index, const std::string& expectedUrl,
-                      const std::string& title, const std::string& url);
-    bool deleteFavorite(int index, const std::string& expectedUrl);
+                      const std::string& title, const std::string& url, std::string_view folder = "Favorites");
+    bool deleteFavorite(int index, const std::string& expectedUrl, std::string_view folder = "Favorites");
     bool mergeImported(const std::vector<BookmarkRecord>& imported);
     std::string netscapeHTML() const;
     bool isBookmarked(const std::string& url) const;
@@ -98,7 +107,7 @@ public:
 private:
     std::string filePath_;
     std::vector<BookmarkRecord> items_;
-    std::vector<size_t> favoriteIndices() const;
+    std::vector<size_t> favoriteIndices(std::string_view folder) const;
     void seedDefaultsIfEmpty();
 };
 
@@ -117,6 +126,8 @@ struct OmniboxSuggestion {
     std::string url;
     double score = 0.0;
     uint64_t slotId = 0;
+    std::string pageTitle;
+    double lastVisit = 0;
 };
 
 struct OpenTabSuggestion {
@@ -144,9 +155,9 @@ public:
     void recordSearchSelection(const std::string& query, const std::string& searchQuery, bool isPrivate, double weight = 1, double now = -1);
     void recordPassiveVisit(const std::string& url, const std::string& title, bool isPrivate, double now = -1);
     void updateStoredTitle(const std::string& url, const std::string& title, bool isPrivate);
-    void removeURLs(const std::vector<std::string>& urls);
-    void removeEntries(double cutoff);
-    void clearAll();
+    bool removeURLs(const std::vector<std::string>& urls, const std::vector<HistoryEntry>& remainingHistory = {});
+    bool removeEntries(double cutoff);
+    bool clearAll();
     Boost learnedBoost(const std::string& query, const std::string& url, double now = -1) const;
     bool prefersSearchIntent(const std::string& query, double now = -1) const;
     std::vector<Entry> learnedURLCandidates(const std::string& query, double now = -1) const;
@@ -159,6 +170,7 @@ private:
     using Bucket = std::unordered_map<std::string, Entry>;
     using PrefixBuckets = std::unordered_map<std::string, Bucket>;
     friend class SuggestionEngine;
+    std::vector<Entry> rankedSearches(const std::string& query, double now, size_t limit) const;
     struct PrefixMatches;
     bool prefersSearchPrefix(const std::string& prefix, double now) const;
     Boost learnedBoost(const PrefixMatches& matches, const std::string& url, const std::string& host, double now) const;
@@ -168,7 +180,8 @@ private:
     PrefixBuckets prefixURLStats_, prefixSearchStats_;
     std::unordered_map<std::string, Intent> intentStats_;
     void load();
-    void save() const;
+    bool save() const;
+    bool saveRemoval(SuggestionUsageStore&& previous);
     void prune(double now);
     void bumpIntent(const std::string& prefix, bool url, double weight, double now);
     static void bump(Bucket& bucket, const std::string& key, double weight,
@@ -185,7 +198,7 @@ public:
         size_t maxResults = 9,
         bool isPrivate = false,
         const std::vector<OpenTabSuggestion>& openTabs = {},
-        const SuggestionUsageStore* usage = nullptr);
+        const SuggestionUsageStore* usage = nullptr, size_t learnedSearchLimit = 4);
 };
 
 class DistractionControlStore {
@@ -286,6 +299,7 @@ struct NotifyMeTask {
     std::optional<std::string> pendingNotice;
 
     bool isValid() const;
+    bool sameConfiguration(const NotifyMeTask& other) const;
     std::optional<NotifyCheckResult> evaluation(const NotifySample& sample) const;
 };
 
@@ -303,10 +317,10 @@ public:
 
     uint64_t revision() const { return revision_; }
     const std::vector<NotifyMeTask>& tasks() const { return tasks_; }
-    std::vector<NotifyMeTask> tasksForURL(const std::string& url) const;
+    const NotifyMeTask* taskForURL(const std::string& url) const;
     void addTask(const std::string& url, const std::string& prompt);
     std::optional<NotifyMeTask> saveTask(NotifyMeTask task, double now);
-    bool removeTask(const std::string& id);
+    bool removeTask(std::string id);
     std::optional<NotifyMeTask> nextDue(double now) const;
     std::optional<NotifyRun> beginDueCheck(double now);
     bool isCurrent(const NotifyRun& run) const;
@@ -320,6 +334,9 @@ public:
 private:
     std::string filePath_;
     std::vector<NotifyMeTask> tasks_;
+    // Keep older duplicates out of the scheduler. Retain them on unrelated
+    // writes only while their original page reminder still exists.
+    std::unordered_map<std::string, std::vector<NotifyMeTask>> legacyDuplicates_;
     bool storageError_ = false;
     uint64_t revision_ = 0, nextToken_ = 1;
     std::optional<NotifyRun> inFlight_;
@@ -362,9 +379,10 @@ public:
 
     const std::vector<TabGroupRecord>& groups() const { return groups_; }
     int activeIndex() const { return activeIndex_; }
-    void setActiveIndex(int idx);
-    int createGroup(const std::string& name, const std::vector<TabGroupTab>& initialTabs = {});
-    void updateGroupTabs(int idx, const std::vector<TabGroupTab>& tabs, int selectedIdx);
+    int indexForId(const std::string& id) const;
+    bool setActiveIndex(int idx);
+    int createGroup(const std::string& name, const std::vector<TabGroupTab>& initialTabs = {}, int selectedIdx = 0);
+    bool updateGroupTabs(int idx, std::vector<TabGroupTab> tabs, int selectedIdx);
     bool removeGroup(int idx);
 
 private:

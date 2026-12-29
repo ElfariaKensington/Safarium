@@ -8,6 +8,9 @@ final class NotifyMeService: NSObject, UNUserNotificationCenterDelegate {
 
     private let storageURL: URL
     private var tasks: [NotifyMeTask] = []
+    // Older releases allowed several reminders on a page. Keep their data on
+    // disk while the first reminder exists, but never schedule them separately.
+    private var legacyDuplicates: [UUID: [NotifyMeTask]] = [:]
     private var storageError: Error?
     private weak var engine: BrowserEngine?
     private var timer: Timer?
@@ -41,8 +44,8 @@ final class NotifyMeService: NSObject, UNUserNotificationCenterDelegate {
         "Allow \(BrowserSettings.shared.effectiveAppDisplayName) notifications in System Settings → Notifications."
     }
 
-    override init() {
-        storageURL = URL.applicationSupportDirectory.appending(path: "Safarium/NotifyMe.json")
+    init(storageURL: URL = URL.applicationSupportDirectory.appending(path: "Safarium/NotifyMe.json")) {
+        self.storageURL = storageURL
         super.init()
         do {
             let data = try Data(contentsOf: storageURL)
@@ -50,7 +53,16 @@ final class NotifyMeService: NSObject, UNUserNotificationCenterDelegate {
             guard saved.allSatisfy(\.isValid), Set(saved.map(\.id)).count == saved.count else {
                 throw CocoaError(.fileReadCorruptFile)
             }
-            tasks = saved
+            var firstByPage: [NotifyMeTask.PageKey: UUID] = [:]
+            for task in saved {
+                let page = NotifyMeTask.PageKey(task.url)
+                if let first = firstByPage[page] {
+                    legacyDuplicates[first, default: []].append(task)
+                } else {
+                    firstByPage[page] = task.id
+                    tasks.append(task)
+                }
+            }
         } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
             // A new profile has no scheduled notifications.
         } catch {
@@ -80,14 +92,31 @@ final class NotifyMeService: NSObject, UNUserNotificationCenterDelegate {
         checkingTab = nil
     }
 
-    func tasks(for url: URL?) -> [NotifyMeTask] {
-        guard let url = NotifyMeTask.pageURL(url) else { return [] }
-        return tasks.filter { $0.url == url }
+    func task(for url: URL?) -> NotifyMeTask? {
+        guard let url = NotifyMeTask.pageURL(url) else { return nil }
+        let page = NotifyMeTask.PageKey(url)
+        return tasks.first { NotifyMeTask.PageKey($0.url) == page }
+    }
+
+    // Another window can change the reminder during analysis. A background
+    // check can also advance the cadence without invalidating the editor.
+    private func currentTask(for url: URL, editing existing: NotifyMeTask?) throws -> NotifyMeTask? {
+        let current = task(for: url)
+        guard current?.id == existing?.id, current?.url == existing?.url,
+              current?.prompt == existing?.prompt, current?.schedule == existing?.schedule,
+              current?.summary == existing?.summary, current?.condition == existing?.condition,
+              current?.target == existing?.target,
+              current?.aiDestination == existing?.aiDestination else {
+            throw DescribedExtensionError.message("The reminder for this page changed. Reopen Notify Me and try again.")
+        }
+        return current
     }
 
     func save(prompt: String, schedule: NotifyMeSchedule, on tab: BrowserTabEngine, url: URL,
               editing existing: NotifyMeTask?,
               authorizeAI: (NotifyMeAIDestination) async -> Bool) async throws -> NotifyMeTask {
+        guard NotifyMeTask.pageURL(url) != nil, tab.currentURL == url else { throw NotifyMePage.targetNotFound }
+        _ = try currentTask(for: url, editing: existing)
         guard schedule.isValid else {
             throw DescribedExtensionError.message("Choose a valid interval and time, then try again.")
         }
@@ -131,10 +160,7 @@ final class NotifyMeService: NSObject, UNUserNotificationCenterDelegate {
             throw DescribedExtensionError.message("This page changed during setup. Return to the page and try again.")
         }
 
-        let current = tasks.first { $0.id == editID }
-        if editID != nil && current == nil {
-            throw DescribedExtensionError.message("This notification was deleted in another window.")
-        }
+        let current = try currentTask(for: url, editing: existing)
         let samePrompt = current?.prompt == prompt
         let sameSchedule = current?.schedule == schedule
         let now = Date.now
@@ -164,6 +190,7 @@ final class NotifyMeService: NSObject, UNUserNotificationCenterDelegate {
     }
 
     func delete(_ task: NotifyMeTask) throws {
+        _ = try currentTask(for: task.url, editing: task)
         try store(tasks.filter { $0.id != task.id })
         if checkingTaskID == task.id { checkTask?.cancel() }
         NotificationCenter.default.post(name: Self.tasksDidChange, object: self)
@@ -174,8 +201,13 @@ final class NotifyMeService: NSObject, UNUserNotificationCenterDelegate {
         do {
             if let storageError { throw storageError }
             try FileManager.default.createDirectory(at: storageURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try JSONEncoder().encode(updated).write(to: storageURL, options: .atomic)
+            let saved = updated.flatMap { [$0] + (legacyDuplicates[$0.id] ?? []) }
+            try JSONEncoder().encode(saved).write(to: storageURL, options: .atomic)
             tasks = updated
+            if !legacyDuplicates.isEmpty {
+                let kept = Set(updated.map(\.id))
+                legacyDuplicates = legacyDuplicates.filter { kept.contains($0.key) }
+            }
         } catch {
             NSLog("[Notify Me] Could not save notifications: %@", error.localizedDescription)
             throw DescribedExtensionError.message("Safari couldn’t save your notifications. Check that Safari can write to its profile and try again.")

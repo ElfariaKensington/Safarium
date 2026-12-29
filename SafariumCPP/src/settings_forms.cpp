@@ -115,7 +115,7 @@ void SafariumApp::openImportAccessSettings() {
 
 void SafariumApp::configureSettingsForms() {
     for (auto* popup : {&settingsStartupPopup_, &settingsNewWinPopup_, &settingsNewTabPopup_,
-                        &settingsDownloadsPopup_, &settingsSearchPopup_, &settingsPrivateSearchPopup_,
+                        &settingsDownloadsPopup_, &settingsSearchPopup_, &settingsPrivateSearchPopup_, &settingsUI_.suggestionLayoutPopup,
                         &settingsUI_.removeHistoryPopup, &settingsUI_.removeDownloadsPopup,
                         &settingsUI_.appIconPopup, &settingsUI_.appNamePopup,
                         &settingsUI_.styleSheetPopup, &settingsUI_.defaultEncodingPopup,
@@ -217,6 +217,13 @@ void SafariumApp::configureSettingsForms() {
     };
     settingsPrivateSearchPopup_.onChange = [this](int id) {
         settingsStore_.data().privateSearchEngine = static_cast<SearchEngineId>(id - 1);
+        settingsStore_.save();
+    };
+
+    settingsUI_.suggestionLayoutPopup.addItem("Default", 1);
+    settingsUI_.suggestionLayoutPopup.addItem("GoldenGate", 2);
+    settingsUI_.suggestionLayoutPopup.onChange = [this](int id) {
+        settingsStore_.data().goldenGateSuggestionLayout = id == 2;
         settingsStore_.save();
     };
 
@@ -595,6 +602,9 @@ void SafariumApp::layoutSettingsForms(Rect sheet) {
         settingsUI_.searchSuggestionsCheck.frame = formControl(sheet, 228.f, checkW, 20.f);
         settingsUI_.showFavoritesInSearchCheck.frame = formControl(sheet, 294.f, checkW, 20.f);
 
+        auto& layout = settingsUI_.suggestionLayoutPopup;
+        layout.frame = formControl(sheet, 328.f, settingsPopupContentWidth(layout, rendererRef_, 96.f, maxSearchPopupW));
+        layout.setValue(prefs.goldenGateSuggestionLayout ? 2 : 1);
         settingsSearchPopup_.setValue(static_cast<int>(prefs.searchEngine) + 1);
         settingsPrivateSearchPopup_.setValue(static_cast<int>(prefs.privateSearchEngine) + 1);
         settingsPrivateSearchPopup_.setEnabled(!prefs.samePrivateSearch);
@@ -726,7 +736,7 @@ bool SafariumApp::settingsFormsInput(const InputEvent& event, const ElementConte
         if (settingsUI_.setHomepageBtn.input(event)) return true;
         if (settingsUI_.openSafeFilesCheck.input(event)) return true;
     } else if (settingsTab_ == 1) {
-        if (handlePopups({&settingsSearchPopup_, &settingsPrivateSearchPopup_})) return true;
+        if (handlePopups({&settingsSearchPopup_, &settingsPrivateSearchPopup_, &settingsUI_.suggestionLayoutPopup})) return true;
         if (settingsUI_.samePrivateSearchCheck.input(event)) return true;
         if (settingsUI_.searchSuggestionsCheck.input(event)) return true;
         if (settingsUI_.showFavoritesInSearchCheck.input(event)) return true;
@@ -821,6 +831,7 @@ void SafariumApp::drawSettingsForms(const ElementContext& ctx, DrawList& out, co
         label(130.f, "Search engine:");
         label(198.f, "Private Browsing search engine:");
         label(238.f, "Smart Search field:");
+        label(340.f, "Suggestion layout:");
 
         settingsUI_.samePrivateSearchCheck.draw(ctx, out);
         settingsUI_.searchSuggestionsCheck.draw(ctx, out);
@@ -828,7 +839,7 @@ void SafariumApp::drawSettingsForms(const ElementContext& ctx, DrawList& out, co
                            "Private Browsing uses on-device information to provide search suggestions. No data is shared with the service provider.");
         settingsUI_.showFavoritesInSearchCheck.draw(ctx, out);
 
-        drawPopupsOrdered({&settingsSearchPopup_, &settingsPrivateSearchPopup_});
+        drawPopupsOrdered({&settingsSearchPopup_, &settingsPrivateSearchPopup_, &settingsUI_.suggestionLayoutPopup});
     } else if (settingsTab_ == 2) {
         label(126.f, "Website tracking:");
         label(160.f, "Protection level:");

@@ -77,3 +77,11 @@ Neither browser shell requests device access at launch. Website prompts and feat
 The C++ browser was relaunched from the build bundle with executable SHA-256 8636de7f9ffe8cd29881a654aa7008275e535344b5538a62f099a1a1ac70ddbe. The designated requirement matched across three builds. Both packaging paths use scripts/macos-signing.sh and the local Apple Development selector under ~/Library/Application Support/SafariumBuild. A missing pinned certificate stops packaging. Actual persistence of OS grants across launches remains unverified.
 
 The V19 worker bridge defers activation events until it knows a real tab ID. An isolated Bitwarden worker probe previously threw synchronously on negative IDs and now received two replies. In the signed-in normal window, both Reddit fields showed an empty menu before the update. The username field offered the expected match after restart. The second field was not rechecked. No login was submitted. The bare D theme toggle was reproduced and removed. Four targeted CTest groups including the private start page regression and 140 Swift tests passed.
+
+## Desktop extension commands
+
+The macOS C++ host resolves manifest keys and saved overrides in `extension_settings.cpp`. It checks the active window, profile, enabled state and private permission before consuming a shortcut. A popup action uses the existing toolbar anchor or the selected tab for a hidden item. Keyboard repeat does not invoke the command twice.
+
+For other actions, `extension_runtime_mac.mm` supplies the active CEF tab and queues a command for the matching extension. The V20 bridge in `SXExtensionManager.mm` tracks command and action listeners. Its in-memory queue holds up to 32 entries per extension for one second. Changing the tab or document discards pending commands. The worker checks the tab sequence before dispatch.
+
+Use `SafariumExtensionDetailTests` and `SafariumExtensionTests` for binding and dispatch checks. In an isolated profile, check the popup and the autofill command separately. Check that entering a suggestion from the field still permits a click after the worker has been idle for at least 30 seconds. A signed-out popup or a synthetic suggestion only exercises that part of the path. Confirm vault-backed filling separately with a test account.

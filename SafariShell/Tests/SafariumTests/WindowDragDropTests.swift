@@ -2,6 +2,33 @@ import XCTest
 import AppKit
 @testable import Safarium
 
+@MainActor
+private final class TabDropInfo: NSObject, NSDraggingInfo {
+    let draggingDestinationWindow: NSWindow?
+    let draggingPasteboard: NSPasteboard
+    var draggingLocation = NSPoint.zero
+    let draggingSourceOperationMask: NSDragOperation = .copy
+    let draggedImageLocation = NSPoint.zero
+    nonisolated var draggedImage: NSImage? { nil }
+    var draggingSource: Any? { nil }
+    let draggingSequenceNumber = 1
+    var draggingFormation: NSDraggingFormation = .none
+    var animatesToDestination = false
+    var numberOfValidItemsForDrop = 1
+    var springLoadingHighlight: NSSpringLoadingHighlight = .standard
+
+    init(window: NSWindow, board: NSPasteboard) {
+        draggingDestinationWindow = window
+        draggingPasteboard = board
+    }
+
+    func slideDraggedImage(to screenPoint: NSPoint) {}
+    func resetSpringLoading() {}
+    func enumerateDraggingItems(options: NSDraggingItemEnumerationOptions = [], for view: NSView?,
+                                classes: [AnyClass], searchOptions: [NSPasteboard.ReadingOptionKey: Any] = [:],
+                                using block: (NSDraggingItem, Int, UnsafeMutablePointer<ObjCBool>) -> Void) {}
+}
+
 /// Drop-boundary policy (`SafariWindow.extractDroppedURL`) and the controller side of a drop
 /// (`onDropURL` routing). Each case uses its own named pasteboard, never the general pasteboard.
 @MainActor
@@ -206,15 +233,96 @@ final class WindowDragDropTests: T8WindowTestCase {
         XCTAssertEqual(wc.activeWebPageURLString, "https://new.example.com/")
     }
 
-    func testTabNavigationViewsConformToSpringLoadingDestination() {
-        let compact: Any = CompactTabAddressBar(frame: NSRect(x: 0, y: 0, width: 800, height: 36))
-        let separate: Any = SeparateTabStripView(frame: NSRect(x: 0, y: 0, width: 800, height: 28))
-        let vertical: Any = VerticalTabRailView(frame: NSRect(x: 0, y: 0, width: 52, height: 600))
-        let sidebar: Any = SafariSidebarView(frame: NSRect(x: 0, y: 0, width: 240, height: 600))
-        XCTAssertTrue(compact is NSSpringLoadingDestination)
-        XCTAssertTrue(separate is NSSpringLoadingDestination)
-        XCTAssertTrue(vertical is NSSpringLoadingDestination)
-        XCTAssertTrue(sidebar is NSSpringLoadingDestination)
+    func testDroppingOnInactiveTabLoadsOnlyThatTabWithoutSelectingIt() {
+        let (wc, engine) = makeWindow()
+        let tabs = openTabs(wc, count: 2, activateLast: true)
+        let active = engine.created[1].loadedURLs
+        for destination in ["https://example.com/target", "file:///tmp/dropped.html", "safarium://history"] {
+            wc.openURL(url(destination), inTabID: tabs[0].tabID)
+            XCTAssertEqual(t8ActiveIndex(wc), 1)
+            XCTAssertEqual(wc.openTabCount, 2)
+            XCTAssertEqual(engine.created[0].loadedURLs.last, url(destination))
+            XCTAssertEqual(engine.created[1].loadedURLs, active)
+        }
+    }
+
+    func testDropOnClosedTargetCannotReplaceVisiblePage() {
+        let (wc, engine) = makeWindow()
+        _ = openTabs(wc, count: 1)
+        let active = engine.created[0].loadedURLs
+        wc.openURL(url("https://example.com/target"), inTabID: "closed")
+        XCTAssertEqual(engine.created[0].loadedURLs, active)
+        XCTAssertEqual(wc.openTabCount, 1)
+    }
+
+    func testCommandDropOntoTabPreservesSelectionEvenWhenNewTabsNormallyActivate() {
+        let (wc, engine) = makeWindow()
+        let tabs = openTabs(wc, count: 2, activateLast: true)
+        let active = engine.created[1].loadedURLs
+        wc.openURL(url("https://example.com/new"), inTabID: tabs[0].tabID, newTab: true, activateNewTab: true)
+        XCTAssertEqual(wc.openTabCount, 3)
+        XCTAssertEqual(t8ActiveIndex(wc), 1)
+        XCTAssertEqual(engine.created[2].loadedURLs.last, url("https://example.com/new"))
+        XCTAssertEqual(engine.created[1].loadedURLs, active)
+    }
+
+    func testTabDropHoverCancellationAndReleasePreserveSelection() {
+        let compact = CompactTabAddressBar(frame: NSRect(x: 0, y: 0, width: 800, height: 36))
+        let separate = SeparateTabStripView(frame: NSRect(x: 0, y: 0, width: 800, height: 28))
+        let vertical = VerticalTabRailView(frame: NSRect(x: 0, y: 0, width: 52, height: 600))
+        let sidebar = SafariSidebarView(frame: NSRect(x: 0, y: 0, width: 240, height: 600))
+        let views: [NSView & NSSpringLoadingDestination] = [compact, separate, vertical, sidebar]
+        let items = ["visible", "target"].map {
+            TabPresentationItem(id: $0, title: $0, url: nil, favicon: nil, isLoading: false,
+                                progress: 0, isActive: $0 == "visible")
+        }
+        var selections: [String] = []
+        var drops: [String] = []
+        let select: (String) -> Void = { selections.append($0) }
+        let drop: (URL, String?, Bool) -> Void = { _, id, _ in drops.append(id ?? "missing") }
+        compact.onSelectTab = select
+        separate.onSelectTab = select
+        vertical.onSelectTab = select
+        sidebar.onSelectTab = select
+        compact.onDropURL = drop
+        separate.onDropURL = drop
+        vertical.onDropURL = drop
+        sidebar.onDropURL = drop
+        let board = urlBoard("https://example.com/drop")
+        for view in views {
+            let window = TabUIHost.window(containing: view, size: view.frame.size)
+            defer { window.close() }
+            if view === compact { compact.update(items: items) }
+            if view === separate { separate.update(items: items, animated: false) }
+            if view === vertical { vertical.update(items: items) }
+            if view === sidebar { sidebar.update(tabs: items) }
+            view.layoutSubtreeIfNeeded()
+            let info = TabDropInfo(window: window, board: board)
+            let horizontal = view.bounds.width > view.bounds.height
+            let extent = horizontal ? view.bounds.width : view.bounds.height
+            let hit = stride(from: CGFloat(4), to: extent, by: 6).contains { offset in
+                let pt = horizontal ? NSPoint(x: offset, y: view.bounds.midY) : NSPoint(x: view.bounds.midX, y: offset)
+                info.draggingLocation = view.convert(pt, to: nil)
+                return view.springLoadingEntered?(info) == .enabled
+            }
+            guard hit else { XCTFail("Missing inactive target in \(type(of: view))"); continue }
+            XCTAssertEqual(view.draggingEntered(info), .copy)
+            view.springLoadingHighlightChanged(info)
+            view.springLoadingActivated(false, draggingInfo: info)
+            view.draggingExited(info)
+            XCTAssertTrue(selections.isEmpty)
+            XCTAssertTrue(drops.isEmpty)
+            XCTAssertEqual(view.draggingEntered(info), .copy)
+            XCTAssertEqual(view.springLoadingUpdated?(info), .enabled)
+            view.springLoadingHighlightChanged(info)
+            view.springLoadingActivated(true, draggingInfo: info)
+            XCTAssertTrue(selections.isEmpty, "Hover selected a tab in \(type(of: view))")
+            XCTAssertTrue(view.performDragOperation(info))
+            view.draggingEnded(info)
+            XCTAssertEqual(drops, ["target"])
+            XCTAssertTrue(selections.isEmpty)
+            drops.removeAll()
+        }
     }
 
     func testDropOntoEmptyWindowCreatesFirstTab() {

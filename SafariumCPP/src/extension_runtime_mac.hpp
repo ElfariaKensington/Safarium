@@ -27,6 +27,13 @@ void popout(const std::string& address, bool incognito, double width, double hei
 void shutdown();
 void perform(Operation op, const std::string& argument, bool value, Completion done);
 void reloadRegistry();
+struct Shortcut {
+    std::string id, command, key;
+};
+const std::vector<Shortcut>& shortcuts();
+bool sendCommand(const std::string& id, const std::string& command, bool incognito);
+bool sidebarKeyEquivalent();
+bool repeatingShortcut();
 std::string rendererNames();
 void registerBrowser(int id, bool add);
 void setTab(int id, const std::string& url, const std::string& title, bool incognito, bool loading, const lg::Image& frame);

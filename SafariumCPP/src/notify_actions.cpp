@@ -9,8 +9,9 @@ lg::Rect SafariumApp::notifyBounds() const {
 }
 
 void SafariumApp::configureNotifications() {
-    notifyBanner_.onEdit = [this](const NotifyMeTask& task) { showNotifyMe(&task); };
+    notifyBanner_.onEdit = [this] { showNotifyMe(); };
     notifyPanel_.onDismiss = [this] {
+        syncNotifyBanner();
         int idx = bar_.selected;
         if (idx >= 0 && idx < int(webTabs_.size()) && webTabs_[idx].tab &&
             !activeTabIsStartPage() && !activeTabIsHistoryPage()) {
@@ -19,7 +20,6 @@ void SafariumApp::configureNotifications() {
     };
     notifyPanel_.onSaved = [this](const NotifyMeTask& task) {
         notifyBanner_.update(task.url,profile_->notifications.store);
-        notifyBanner_.select(task.id);
         profile_->notifications.refreshNotificationPermission(true);
     };
     notifyPanel_.onAnalyze = [this](std::string prompt) {
@@ -81,22 +81,15 @@ void SafariumApp::configureNotifications() {
     };
 }
 
-void SafariumApp::showNotifyMe(const NotifyMeTask* task) {
+void SafariumApp::showNotifyMe() {
     int idx = bar_.selected;
     if (privateMode_ || idx < 0 || idx >= int(webTabs_.size()) || idx >= int(bar_.tabs.size()) ||
         notifyPanel_.isOpen() || !webTabs_[idx].tab || !isNotifyPageURL(bar_.tabs[idx].address)) return;
     const auto url = bar_.tabs[idx].address;
     auto& store = profile_->notifications.store;
-    // A page can still have multiple alerts from older versions. The page
-    // menu edits the first one, while the banner edits the selected one.
-    auto tasks = store.tasksForURL(url);
-    if (!task && !tasks.empty()) task = &tasks.front();
-    if (task && !sameNotifyPage(url, task->url)) return;
     dismissPopovers();
     notifySlot_ = webTabs_[idx].slotId;
-    if (task) {
-        notifyBanner_.update(url, store);
-        notifyBanner_.select(task->id);
+    if (const auto* task = store.taskForURL(url)) {
         auto editing = *task;
         editing.url = url; // Analysis must read the exact current document, including its query.
         notifyPanel_.openEditing(editing,store,notificationTime());

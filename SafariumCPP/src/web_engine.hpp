@@ -22,8 +22,14 @@ enum class WebPinchPhase { Begin, Update, End };
 enum class WebPinchRoute { WheelFirst, PageHandled, Direct };
 enum class DevToolsDock { Bottom, Left, Right, Separate };
 
+struct WebDownloadOptions {
+    bool saveAs = false;
+    uint32_t retryOf = 0;
+};
+
 struct WebDownloadUpdate {
     uint32_t id = 0;
+    uint32_t retryOf = 0;
     std::string filename;
     std::string fullPath;
     std::string url;
@@ -164,6 +170,7 @@ struct WebTabCallbacks {
     std::function<bool(const std::string&)> onAppLink;
     std::function<void(int,bool,float,float,bool)> onSpaceScroll;
     std::function<void(const std::string& title)> onTitleChange;
+    std::function<void(const std::string& url)> onLinkHover;
     std::function<void(const std::string&, const std::vector<uint8_t>&)> onFavicon;
     std::function<void(const std::string& url)> onAddressChange;
     std::function<void(bool isLoading, bool canGoBack, bool canGoForward)> onLoadingStateChange;
@@ -310,9 +317,9 @@ public:
     virtual void setPageScale(float scale) = 0;
     virtual void sendPinch(WebPinchPhase phase, float x, float y, float factor = 1.f,
                            WebPinchRoute route = WebPinchRoute::WheelFirst) = 0;
-    // Only window-independent callbacks may survive a tab transfer. Reader
-    // also keeps one promise open until the next user action or dismissal.
-    enum class RequestScope { Window, Tab, ReaderAction };
+    // Reader and Live Text each wait on one event-driven promise. Only
+    // window-independent callbacks may survive a tab transfer.
+    enum class RequestScope { Window, Tab, ReaderAction, LiveText };
     virtual void requestPageInfo(const std::string& method, const Json& args, std::function<void(Json)> done,
                                  RequestScope scope = RequestScope::Window) = 0;
     virtual void expirePageRequests() = 0;
@@ -354,7 +361,7 @@ public:
     virtual void executeJavaScript(const std::string& code) = 0;
     virtual void executeJavaScriptInAllFrames(const std::string& code) = 0;
     // Explicit browser commands only. Renderer requests use the permission callbacks.
-    virtual void startDownload(const std::string& url) = 0;
+    virtual void startDownload(const std::string& url, WebDownloadOptions options = {}) = 0;
     virtual void setFocus(bool focused) = 0;
     virtual void close() = 0;
 };

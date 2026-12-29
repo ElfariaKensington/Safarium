@@ -1,3 +1,4 @@
+import AppKit
 import XCTest
 @testable import Safarium
 
@@ -73,6 +74,117 @@ final class NotifyMeTests: HermeticTestCase {
         let restored = try JSONDecoder().decode(NotifyMeTask.self, from: data)
         XCTAssertTrue(restored.isValid)
         XCTAssertEqual(restored, task)
+    }
+
+    @MainActor
+    func testOneReminderPerPageKeepsOtherPagesAndRetiresLegacyDuplicates() throws {
+        let file = Self.sandboxRoot.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: file) }
+        let first = makeTask(operation: .contains, text: "Ready")
+        let duplicate = makeTask(operation: .changes)
+        let other = makeTask(operation: .changes, url: URL(string: "https://example.com/tickets?show=2")!)
+        let original = try JSONEncoder().encode([first, duplicate, other])
+        try original.write(to: file)
+        let service = NotifyMeService(storageURL: file)
+        XCTAssertEqual(service.task(for: first.url), first)
+        XCTAssertEqual(service.task(for: other.url), other)
+        XCTAssertEqual(try Data(contentsOf: file), original)
+        XCTAssertThrowsError(try service.delete(duplicate))
+        try service.delete(other)
+        let remaining = try JSONDecoder().decode([NotifyMeTask].self, from: Data(contentsOf: file))
+        XCTAssertEqual(remaining, [first, duplicate])
+        let reloaded = NotifyMeService(storageURL: file)
+        XCTAssertEqual(reloaded.task(for: first.url), first)
+        try reloaded.delete(first)
+        XCTAssertNil(NotifyMeService(storageURL: file).task(for: first.url))
+        XCTAssertThrowsError(try reloaded.delete(first))
+    }
+
+    @MainActor
+    func testTrackingLinksShareOneReminderWithoutMergingDifferentPages() throws {
+        let file = Self.sandboxRoot.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: file) }
+        let first = makeTask(operation: .changes, url: URL(string: "https://example.com/item/?a=1&b=2#offer")!)
+        let alias = makeTask(operation: .changes, url: URL(string: "https://example.com/item?b=2&utm_source=mail&a=1#offer")!)
+        let other = makeTask(operation: .changes, url: URL(string: "https://example.com/item?a=1&b=3#offer")!)
+        let repeated = makeTask(operation: .changes, url: URL(string: "https://example.com/item?a=1&a=2")!)
+        let search = makeTask(operation: .changes, url: URL(string: "https://www.google.com/search?q=show+times&client=safari")!)
+        try JSONEncoder().encode([first, alias, other, repeated, search]).write(to: file)
+        let service = NotifyMeService(storageURL: file)
+        XCTAssertEqual(service.task(for: alias.url), first)
+        XCTAssertEqual(service.task(for: URL(string: "https://example.com/item?a=1&gclid=123&b=2#offer")), first)
+        XCTAssertEqual(service.task(for: URL(string: "https://example.com/item?a=1&b=2&#offer")), first)
+        XCTAssertNil(service.task(for: URL(string: "https://example.com/item?a=1&&b=2#offer")))
+        XCTAssertEqual(service.task(for: URL(string: "https://www.google.com/search?sei=abc&q=show%20times")), search)
+        XCTAssertNil(service.task(for: URL(string: "https://www.google.com/search?q=show+times&start=10")))
+        XCTAssertNil(service.task(for: URL(string: "https://example.com/item?a=1&b=2#other")))
+        XCTAssertNil(service.task(for: URL(string: "https://example.com/item?a=2&a=1")))
+        XCTAssertNil(service.task(for: URL(string: "https://example.com/item?a=1&b=2&client=test#offer")))
+        XCTAssertThrowsError(try service.delete(alias))
+        try service.delete(first)
+        let reopened = NotifyMeService(storageURL: file)
+        XCTAssertNil(reopened.task(for: alias.url))
+        XCTAssertEqual(reopened.task(for: other.url), other)
+        XCTAssertEqual(reopened.task(for: repeated.url), repeated)
+    }
+
+    @MainActor
+    func testEditingPreservesIdentityAndRejectsStaleWindows() async throws {
+        _ = NSApplication.shared
+        let file = Self.sandboxRoot.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: file) }
+        let first = makeTask(operation: .contains, text: "Ready")
+        let other = makeTask(operation: .changes, url: URL(string: "https://example.com/other")!)
+        try JSONEncoder().encode([first, other]).write(to: file)
+        let service = NotifyMeService(storageURL: file)
+        let tab = MockBrowserTab()
+        let currentURL = URL(string: "https://example.com/tickets/?utm_source=mail")!
+        tab.loadURL(currentURL)
+        defer { tab.closeTab() }
+        let changed = NotifyMeSchedule(interval: 3, unit: .hours, hour: 0, minute: 0)
+        func save(_ task: NotifyMeTask?) async throws -> NotifyMeTask {
+            try await service.save(prompt: first.prompt, schedule: changed, on: tab,
+                                   url: currentURL, editing: task) { _ in
+                XCTFail("A schedule edit must stay local")
+                return false
+            }
+        }
+        let edited = try await save(first)
+        XCTAssertEqual(edited.id, first.id)
+        XCTAssertEqual(edited.schedule, changed)
+        XCTAssertEqual(edited.url, currentURL)
+        XCTAssertEqual(service.task(for: first.url), edited)
+        XCTAssertEqual(service.task(for: currentURL), edited)
+        for stale in [nil, first, other] {
+            do {
+                _ = try await save(stale)
+                XCTFail("A stale window replaced a reminder")
+            } catch {
+                XCTAssertTrue(error.localizedDescription.contains("Reopen Notify Me"))
+            }
+        }
+        XCTAssertThrowsError(try service.delete(first))
+        let restored = NotifyMeService(storageURL: file)
+        XCTAssertEqual(restored.task(for: first.url), edited)
+        XCTAssertEqual(restored.task(for: other.url), other)
+        try restored.delete(edited)
+        XCTAssertEqual(NotifyMeService(storageURL: file).task(for: other.url), other)
+    }
+
+    @MainActor
+    func testFailedDeletionCanRetryWithoutLosingReminder() throws {
+        let file = Self.sandboxRoot.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: file) }
+        let task = makeTask(operation: .changes)
+        try JSONEncoder().encode([task]).write(to: file)
+        let service = NotifyMeService(storageURL: file)
+        try FileManager.default.removeItem(at: file)
+        try FileManager.default.createDirectory(at: file, withIntermediateDirectories: false)
+        XCTAssertThrowsError(try service.delete(task))
+        XCTAssertEqual(service.task(for: task.url), task)
+        try FileManager.default.removeItem(at: file)
+        try service.delete(task)
+        XCTAssertNil(NotifyMeService(storageURL: file).task(for: task.url))
     }
 
     func testAIConsentAndEvidenceBaselinePersistTogether() throws {
@@ -229,10 +341,11 @@ final class NotifyMeTests: HermeticTestCase {
     }
 
     private func makeTask(operation: NotifyMeCondition.Operation, text: String? = nil,
+                          url: URL = URL(string: "https://example.com/tickets")!,
                           schedule: NotifyMeSchedule = NotifyMeSchedule(interval: 1, unit: .hours, hour: 0, minute: 0)) -> NotifyMeTask {
         let start = date(2026, 12, 3)
         return NotifyMeTask(
-            id: UUID(), url: URL(string: "https://example.com/tickets")!, prompt: "Watch tickets",
+            id: UUID(), url: url, prompt: "Watch tickets",
             summary: "Watch ticket sales", target: .init(selector: "#status", tag: "p", context: ""),
             condition: .init(operation: operation, text: text, number: nil), schedule: schedule,
             scheduleStart: start, nextCheck: schedule.nextCheck(after: start, startingAt: start),

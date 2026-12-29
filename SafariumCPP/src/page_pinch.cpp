@@ -236,6 +236,28 @@ OverviewPinchUpdate PagePinchCoordinator::overviewUpdate(bool opening, OverviewP
     return {stage, opening, true, cardIndex_, pinchFrame(ratio_, t, page_, card_), std::clamp(t, 0.f, 1.f), 0};
 }
 
+std::optional<OverviewPinchUpdate> PagePinchCoordinator::resizeOverview(Rect page, Rect card) {
+    const bool opening = mode_ == PagePinchMode::OpeningOverview;
+    if (!opening && mode_ != PagePinchMode::ClosingOverview) return {};
+    const float oldMin = minCardRatio(page_, card_);
+    const float newMin = minCardRatio(page, card);
+    // Preserve travel between the two endpoints. Beyond an endpoint the
+    // elastic stretch is relative to the card or full page itself.
+    if (ratio_ < oldMin) {
+        ratio_ *= newMin / oldMin;
+    } else if (ratio_ <= 1.f) {
+        const float span = (1.f - newMin) / (1.f - oldMin);
+        ratio_ = 1.f - (1.f - ratio_) * span;
+        velocity_ *= span;
+    }
+    page_ = page;
+    card_ = card;
+    accum_ = overviewMagnification(ratio_, newMin);
+    auto update = overviewUpdate(opening, OverviewPinchUpdate::Stage::Update);
+    lastOverviewFrame_ = update.frame;
+    return update;
+}
+
 OverviewPinchUpdate PagePinchCoordinator::finishOverview(bool opening) const {
     const float span = std::max(.001f, 1.f - minCardRatio(page_, card_));
     const float t = (1.f - ratio_) / span;
@@ -370,13 +392,17 @@ PagePinchResult PagePinchCoordinator::handle(const InputEvent& event, const Page
         }
         if (std::abs(accum_) < .004f) return result;
         const bool pageHandles = !ctx.nativeInternalPage && ctx.pageConsumesPinchZoom;
-        if (ctx.overviewPresented && ctx.overviewOpenTarget) {
+        if (ctx.overviewTransitioning) {
+            // Until the card lands, the visible surface owns both directions.
+            // The previous tab may still be selected and must not receive zoom.
+            mode_ = accum_ < 0 ? PagePinchMode::OpeningOverview : PagePinchMode::ClosingOverview;
+            beginOverview = true;
+        } else if (ctx.overviewPresented && ctx.overviewOpenTarget) {
             if (accum_ > 0) {
                 mode_ = PagePinchMode::ClosingOverview;
                 beginOverview = true;
             } else mode_ = PagePinchMode::Swallow;
-        } else if (accum_ < 0 && startedAtBase_ && !pageHandles &&
-                   (!ctx.overviewPresented || ctx.overviewTransitioning)) {
+        } else if (accum_ < 0 && startedAtBase_ && !pageHandles && !ctx.overviewPresented) {
             mode_ = PagePinchMode::OpeningOverview;
             beginOverview = true;
         } else {
@@ -478,7 +504,9 @@ PagePinchResult PagePinchCoordinator::handle(const InputEvent& event, const Page
         else velocity_ = velocity_ * .45f + float((next - ratio_) / dt) * .55f;
         lastTime_ = time;
         ratio_ = next;
-        if (event.phase == ScrollPhase::Ended && hasPhysicalContacts_ && physicalContacts_ >= 2) {
+        // AppKit can cancel a magnify sequence and begin another without a
+        // lift. An explicit contact cancellation still ends the whole gesture.
+        if (ended && hasPhysicalContacts_ && physicalContacts_ >= 2) {
             pendingPhysicalEnd_ = true;
         } else if (ended) {
             pendingPhysicalEnd_ = false;

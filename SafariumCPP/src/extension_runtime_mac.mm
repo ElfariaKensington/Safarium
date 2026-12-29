@@ -91,10 +91,27 @@ static int liveWindows;
 #undef SXEngineRuntime
 
 @interface SXExtensionManager (MetalHost)
+- (BOOL)queueCommand:(const std::string&)command forExtension:(SXExtensionItem *)item;
 - (void)runOperation:(safarium::extensions::Operation)op argument:(NSString *)arg
               value:(bool)value done:(safarium::extensions::Completion)done;
 @end
 @implementation SXExtensionManager (MetalHost)
+- (BOOL)queueCommand:(const std::string&)command forExtension:(SXExtensionItem *)item {
+    NSString *path = item.installPath.stringByStandardizingPath.stringByResolvingSymlinksInPath;
+    if (!path.length || !_bridgeRunning.load()) return NO;
+    const auto key = SXBridgeKeyForDirectory(path);
+    {
+        std::lock_guard<std::mutex> lock(_bridgeMutex);
+        if (!_bridgeDirByKey.count(key) || (_activeTabIncognito && !_privateExtensionDirs.count(path.UTF8String)))
+            return NO;
+        auto& pending = _pendingCommands[item.extensionID.UTF8String];
+        // Bound the backlog if a worker has stopped responding.
+        if (pending.size() >= 32) pending.pop_front();
+        pending.push_back({command, std::chrono::steady_clock::now() + std::chrono::seconds(1)});
+    }
+    _bridgeCV.notify_all();
+    return YES;
+}
 - (void)refreshStartupWorker:(NSString *)eid {
     _liveLoader->Reload(eid.UTF8String, [](bool ok, const std::string&) {
         if (!ok) NSLog(@"[Extensions] Startup worker refresh failed");
@@ -235,6 +252,43 @@ std::string unpackLocalArchive(const std::vector<uint8_t>& bytes, const std::str
     }
 }
 static SXExtensionManager *manager() { return [SXExtensionManager sharedManager]; }
+static std::vector<Shortcut> activeShortcuts;
+const std::vector<Shortcut>& shortcuts() { return activeShortcuts; }
+
+static void refreshShortcuts() {
+    Json query = Json::object();
+    query["shortcutIDs"] = Json::array();
+    for (SXExtensionItem *item in [manager() installedExtensions]) {
+        if (item.enabled && item.extensionID.length == 32)
+            query["shortcutIDs"].push(item.extensionID.UTF8String);
+    }
+    if (query.get("shortcutIDs").aval.empty()) {
+        activeShortcuts.clear();
+        return;
+    }
+    perform(Operation::Details, Json::escape(query.dump(0), true), false, {});
+}
+
+bool sendCommand(const std::string& id, const std::string& command, bool incognito) {
+    if (!running) return false;
+    auto item = [manager() extensionWithIDOrStoreID:@(id.c_str())];
+    if (!item.enabled || (incognito && !item.allowInPrivate)) return false;
+    return [manager() queueCommand:command forExtension:item];
+}
+
+bool sidebarKeyEquivalent() {
+    NSEvent *event = NSApp.currentEvent;
+    if (event.type != NSEventTypeKeyDown) return false;
+    const auto mask = NSEventModifierFlagCommand | NSEventModifierFlagShift |
+                      NSEventModifierFlagControl | NSEventModifierFlagOption;
+    return (event.modifierFlags & mask) == (NSEventModifierFlagCommand | NSEventModifierFlagShift) &&
+        [event.charactersIgnoringModifiers.lowercaseString isEqualToString:@"l"];
+}
+
+bool repeatingShortcut() {
+    NSEvent *event = NSApp.currentEvent;
+    return event.type == NSEventTypeKeyDown && event.isARepeat;
+}
 extern "C" bool SafariumShowNativePanel(const void*, intptr_t, double, double, double, double,
     const char*, const char*, const char*, const char*, bool, bool,
     void* (^)(double, double, void*), void (^)(bool));
@@ -420,6 +474,7 @@ void ready() {
         CefDoMessageLoopWork();
         CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.01, false);
     }
+    refreshShortcuts();
 }
 void shutdown() {
     closePanel(nullptr);
@@ -427,14 +482,28 @@ void shutdown() {
     current = nil;
     snapshot = {};
     openRequests.clear();
+    activeShortcuts.clear();
     [manager() shutdown];
 }
 void perform(Operation op, const std::string& arg, bool value, Completion done) {
     if (!running) { if (done) done(false, "Extension manager unavailable."); return; }
+    if (op == Operation::Details) {
+        done = [callback = std::move(done)](bool ok, std::string result) {
+            Json data;
+            if (running && ok && Json::parse(result, data) && data.has("shortcuts")) {
+                activeShortcuts.clear();
+                for (const auto& row : data.get("shortcuts").aval) {
+                    if (row.aval.size() != 3) continue;
+                    activeShortcuts.push_back({row.aval[0].asString(), row.aval[1].asString(), row.aval[2].asString()});
+                }
+            }
+            if (callback) callback(ok, std::move(result));
+        };
+    }
     [manager() runOperation:op argument:@(arg.c_str()) value:value done:std::move(done)];
 }
 void reloadRegistry() {
-    if (running) { [manager() loadRegistryFromDisk]; refreshNames(); ++updateSequence; }
+    if (running) { [manager() loadRegistryFromDisk]; refreshNames(); refreshShortcuts(); ++updateSequence; }
 }
 void registerBrowser(int id, bool add) {
     auto b = CefBrowserHost::GetBrowserByIdentifier(id);

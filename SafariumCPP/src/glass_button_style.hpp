@@ -1,5 +1,6 @@
 #pragma once
 #include "elements.hpp"
+#include <vector>
 
 namespace safarium {
 
@@ -23,26 +24,95 @@ inline lg::Rect tabLiftBounds(lg::Rect rect, float scale) {
     return rect.inset((rect.w - rect.w / scale) * .5f, 0.f);
 }
 
+// The selection surface and the labels share a drawing layer after release.
+// Keep a neighboring label on the exposed side as the selection crosses it.
+inline lg::Rect exposedTabClip(lg::Rect tab, lg::Rect front, bool vertical = false) {
+    if (front.w <= 0 || front.h <= 0 || tab.right() <= front.x || tab.x >= front.right() ||
+        tab.bottom() <= front.y || tab.y >= front.bottom()) return {};
+    if (vertical) {
+        if (tab.center().y < front.center().y) tab.h = front.y - tab.y;
+        else {
+            tab.h = tab.bottom() - front.bottom();
+            tab.y = front.bottom();
+        }
+    } else {
+        if (tab.center().x < front.center().x) tab.w = front.x - tab.x;
+        else {
+            tab.w = tab.right() - front.right();
+            tab.x = front.right();
+        }
+    }
+    // A zero-size clip means unrestricted drawing.
+    return tab.w > 0 && tab.h > 0 ? tab : lg::Rect{-2, -2, 1, 1};
+}
+
 // Scale the entire control and its artwork together. Layout and drag targets
 // stay in logical points even while the glass is lifted.
 class GlassDragLift {
     lg::Animated<float> amount_{0.f};
-    int landing_ = -1;
+    // A second pickup can happen while earlier tabs are still crossing.
+    // Keep returns in front-to-back order for painting and hit testing.
+    struct Landing {
+        int index;
+        lg::Animated<float> amount;
+    };
+    std::vector<Landing> landings_;
 public:
-    void reset() { landing_ = -1; amount_.snap(0.f); }
-    void begin(bool reduced) {
-        reset();
-        if (!reduced) amount_.animateTo(1.f, {.14f, lg::Animation::timingCurve(0, 0, .58f, 1)});
+    void reset() { landings_.clear(); amount_.snap(0.f); }
+    void begin(bool reduced, int index = -1) {
+        if (reduced) return reset();
+        amount_.snap(0.f);
+        for (auto it = landings_.begin(); it != landings_.end(); ++it) {
+            if (it->index != index) continue;
+            amount_.snap(it->amount.value());
+            landings_.erase(it);
+            break;
+        }
+        amount_.animateTo(1.f, {.14f, lg::Animation::timingCurve(0, 0, .58f, 1)});
     }
-    void land(int index) {
-        landing_ = index;
+    void land(int index, int from = -1) {
+        if (from >= 0) {
+            for (auto& other : landings_) {
+                if (from < other.index && other.index <= index) --other.index;
+                else if (index <= other.index && other.index < from) ++other.index;
+            }
+        }
         amount_.animateTo(0.f, {.16f, lg::Animation::timingCurve(.22f, 1, .36f, 1)});
+        landings_.insert(landings_.begin(), {index, amount_});
+        amount_.snap(0.f);
     }
-    void tick(float dt) { amount_.tick(dt); }
+    void tick(float dt, bool moving = false) {
+        amount_.tick(dt);
+        for (auto& tab : landings_) tab.amount.tick(dt);
+        // The lift can finish before the horizontal reflow.
+        if (!moving && !settling()) landings_.clear();
+    }
     float progress() const { return amount_.value(); }
     float scale() const { return 1.f + .12f * progress(); }
-    float landingScale(int index) const { return landing_ == index && index >= 0 ? scale() : 1.f; }
-    bool settling() const { return landing_ >= 0 && amount_.running(); }
+    float landingScale(int index) const {
+        for (const auto& tab : landings_)
+            if (tab.index == index) return 1.f + .12f * tab.amount.value();
+        return 1.f;
+    }
+    bool settling() const {
+        for (const auto& tab : landings_) if (tab.amount.running()) return true;
+        return false;
+    }
+    int landingWhere(auto matches, int fallback) const {
+        for (const auto& tab : landings_) if (matches(tab.index)) return tab.index;
+        return landings_.empty() && fallback >= 0 && matches(fallback) ? fallback : -1;
+    }
+    lg::Rect landingClip(int index, lg::Rect slot, auto frame, int fallback, bool vertical = false) const {
+        if (landings_.empty() && fallback >= 0 && index != fallback)
+            return exposedTabClip(slot, frame(fallback), vertical);
+        lg::Rect clip{};
+        for (const auto& tab : landings_) {
+            if (tab.index == index) break;
+            const auto side = exposedTabClip(clip.w > 0 ? clip : slot, frame(tab.index), vertical);
+            if (side.w > 0) clip = side;
+        }
+        return clip;
+    }
 };
 
 // Uniform SDR white face tint shared by every neutral Liquid Glass button
@@ -117,6 +187,15 @@ inline void configureGlassCapsuleButton(lg::GlassButton& btn, const std::string&
             }
         };
     }
+}
+
+inline void configureDestructiveGlassCapsuleButton(lg::GlassButton& button, const std::string& title,
+                                                   float height = 24.f) {
+    configureGlassCapsuleButton(button, title, false, height);
+    button.config.labelColor = lg::Vec4::hex(0xff3b30);
+    button.config.glass.variant = lg::GlassVariant::Tinted;
+    button.config.glass.tintColor = lg::Vec4::hex(0xff3b30, .20f);
+    button.drawOverlay = {};
 }
 
 // A drag can disarm the action while its original surface still owns the light.

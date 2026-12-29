@@ -1,5 +1,8 @@
 #include "safarium_app.hpp"
 #include "download_dock.hpp"
+#ifdef __APPLE__
+#include "extension_runtime_mac.hpp"
+#endif
 #include <algorithm>
 #include <set>
 
@@ -41,30 +44,60 @@ void SafariumApp::registerBrowserWindow() {
 
 void SafariumApp::unregisterBrowserWindow() {
     auto& windows = profile_->browserWindows;
-    std::erase(windows, this);
+    const bool removed = std::erase(windows, this) != 0;
+    if (removed && !profile_->terminating) {
+        for (auto* peer : windows) {
+            if (!sharesDownloadsWith(*peer)) continue;
+            bool changed = false;
+            for (auto& entry : peer->bar_.downloads.entries) {
+                if (entry.sourceWindow != windowIdentity_) continue;
+                entry.cancel = {};
+                entry.setPaused = {};
+                entry.onResumeAttempt = {};
+                entry.retry = {};
+                if (!entry.canceled && entry.progress < 1.f) {
+                    entry.paused = false;
+                    entry.canceled = true;
+                    entry.detail = "Stopped";
+                    changed = true;
+                }
+            }
+            if (changed) peer->wakeDisplay();
+        }
+    }
     if (profile_->activeBrowserWindow == this)
         profile_->activeBrowserWindow = windows.empty() ? nullptr : windows.back();
     if (profile_->activeKeyWindow == this)
         profile_->activeKeyWindow = profile_->activeBrowserWindow;
+    // Registration happens before the host accepts a new browser window.
+    // A rejected or auxiliary window can disappear without onWindowClosed.
+    if (removed && !primaryWindow_ && !privateMode_ && !profile_->terminating) {
+        for (auto* w : windows) {
+            if (w && w->primaryWindow_) { w->saveSecondaryWindowsSession(); break; }
+        }
+    }
 }
 
 void SafariumApp::onWindowClosed() {
 #ifdef __APPLE__
     windowPlacement_.reset();
 #endif
-    unpublishAllDownloadDockProgress();
     recordWindowClosedEntries();
     const bool wasPrimary = primaryWindow_;
     if (!privateMode_ && auxiliaryWindow_ == AuxiliaryWindow::None && !profile_->terminating) {
         if (wasPrimary) saveSession();
         else if (activeTabGroupIndex() != 0) saveCurrentTabGroup();
     }
-    unregisterBrowserWindow();
-    if (!wasPrimary && !(profile_ && profile_->terminating)) {
-        for (auto* w : profile_->browserWindows) {
-            if (w && w->primaryWindow_) { w->saveSecondaryWindowsSession(); break; }
+    if (auxiliaryWindow_ == AuxiliaryWindow::None) {
+        transferWindowDownloads();
+        if (profile_->browserWindows.size() <= 1) {
+            unpublishAllDownloadDockProgress();
+        } else {
+            for (const auto& [id, track] : cefDownloadTracks_)
+                if (track.sourceSlot) finishDownloadDockProgress(id, "", false);
         }
     }
+    unregisterBrowserWindow();
     if (wasPrimary) {
         for (auto* w : profile_->browserWindows) {
             if (w && !w->privateMode_ && w->auxiliaryWindow_ == AuxiliaryWindow::None) {
@@ -202,7 +235,6 @@ AppLifecycleConfig SafariumApp::configureNativeApplication() {
         auto child = std::make_shared<SafariumApp>(false, profile);
         child->beginWelcome(false);
         child->openInitialTabs(false);
-        child->primaryWindow_ = true;
         openApplicationWindow(child);
     };
     // Windows and Linux detach windows before onWillTerminate. Save once
@@ -396,7 +428,6 @@ void SafariumApp::installApplicationMenu() {
                 auto child = std::make_shared<SafariumApp>(privateMode, profile,
                     source ? source->activeProfileId_ : ProfileStore::kPersonalId);
                 child->openInitialTabs(false, std::move(sourcePage));
-                if (profile->browserWindows.size() == 1 && !privateMode) child->primaryWindow_ = true;
                 openApplicationWindow(child);
             }
         };
@@ -603,7 +634,20 @@ void SafariumApp::installApplicationMenu() {
         };
         layouts.push_back(std::move(layout));
     }
-    auto sidebar = item("Show Sidebar", [](SafariumApp& app) { if (!app.tabOverviewOpen_) app.setSidebarOpen(!app.sidebarOpen_); }, key("l", true));
+    auto sidebar = item("Show Sidebar", [activeKey](SafariumApp& app) {
+#ifdef __APPLE__
+        // AppKit tries this menu equivalent before delivering keyDown to the
+        // window. Route just the key through normal input, never a menu click.
+        if (extensions::sidebarKeyEquivalent()) {
+            auto key = InputEvent::signal(InputEvent::KeyDown);
+            key.ch = 'l';
+            key.cmd = key.shift = true;
+            if (auto* target = activeKey()) target->onInput(key);
+            return;
+        }
+#endif
+        if (!app.tabOverviewOpen_) app.setSidebarOpen(!app.sidebarOpen_);
+    }, key("l", true));
     sidebar.onValidate = [active](AppMenuItemState& state) {
         auto* app = active();
         state.enabled = app != nullptr && !app->tabOverviewOpen_;
@@ -760,7 +804,7 @@ void SafariumApp::installApplicationMenu() {
         };
         std::vector<AppMenuItem> favorites;
         if (auto* app = active()) {
-            for (const auto& entry : app->bookmarksStore_.inFolder("Favorites"))
+            for (const auto& entry : app->bookmarksStore_.inFolder(app->favoritesFolder_))
                 favorites.push_back(item(entry.title, [url = entry.url](SafariumApp& a) { a.navigateActiveTab(url); }));
         }
         if (favorites.empty()) {

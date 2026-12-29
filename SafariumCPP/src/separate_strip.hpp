@@ -27,7 +27,10 @@ public:
     int draggedTab() const { return dragging_ ? pressed_ : -1; }
     lg::Vec2 dragPointer() const { return pointer_; }
     bool capturesPointer() const { return captured_; }
-    bool isSettling() const { return visible() && (reorderLift_.settling() || !dropOrigins_.empty()); }
+    bool isSettling() const {
+        return visible() && (reorderLift_.settling() || !dropOrigins_.empty() ||
+                             (switchDeparting_ >= 0 && switchElapsed_ < kSwitchDuration));
+    }
     bool visible() const { return bounds_.w > 0 && bounds_.h > 0; }
     void setExternalDrop(int insertionIndex);
     void clearExternalDrop();
@@ -53,6 +56,12 @@ private:
     bool captured_ = false, dragging_ = false, outside_ = false;
     bool shift_ = false, command_ = false;
     float hoverOpacity_ = 0;
+    int switchLastSelected_ = -1;
+    int switchDeparting_ = -1;
+    lg::Rect switchPillFrom_{};
+    float switchElapsed_ = 0.25f;
+    static constexpr float kSwitchDuration = 0.25f;
+    lg::Rect currentSelectionPill(int selected) const;
 
     lg::Rect closeRect(int index) const;
     void updateHover(int index);

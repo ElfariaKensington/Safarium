@@ -7,12 +7,16 @@
 #include "download_dock_target.hpp"
 #include "json_lite.hpp"
 #include "notify_live_cases.hpp"
+#include "notify_editor_cases.hpp"
 #include "profile_window_cases.hpp"
+#include "recent_detail_cases.hpp"
 #include "profile_data_cases.hpp"
 #include "page_tool_cases.hpp"
 #include "reader_cases.hpp"
 #include "favicon_cases.hpp"
 #include "native_motion_cases.hpp"
+#include "page_feedback_cases.hpp"
+#include "refresh_navigation_cases.hpp"
 #include "app_link_cases.hpp"
 #include "trackpad_replay.hpp"
 #include <CoreFoundation/CFRunLoop.h>
@@ -79,6 +83,23 @@ static bool exerciseAddressBar() {
     app.setWebFullscreen(true);
     if (app.windowConfig().macOSNativeWindowButtons) return false;
     app.setWebFullscreen(false);
+    if (!app.windowConfig().macOSNativeWindowButtons || bar.lights.visible) return false;
+    // Hover must never swap the painter or remove the system hit targets.
+    app.onInput(InputEvent::signal(InputEvent::FocusLost));
+    for (float x : {26.f, 36.f, 49.f, 63.f, 72.f, 90.f, 150.f}) {
+        auto move = InputEvent::signal(InputEvent::MouseMove);
+        move.x = x;
+        move.y = 26;
+        app.onInput(move);
+        if (!app.windowConfig().macOSNativeWindowButtons || !bar.lights.visible) return false;
+    }
+    app.onInput(InputEvent::signal(InputEvent::PointerLeave));
+    if (!app.windowConfig().macOSNativeWindowButtons || !bar.lights.visible) return false;
+    app.setWebFullscreen(true);
+    if (app.windowConfig().macOSNativeWindowButtons || bar.lights.visible) return false;
+    app.setWebFullscreen(false);
+    if (!app.windowConfig().macOSNativeWindowButtons || !bar.lights.visible) return false;
+    app.onInput(InputEvent::signal(InputEvent::FocusGained));
     if (!app.windowConfig().macOSNativeWindowButtons || bar.lights.visible) return false;
 #endif
     auto type = [&](std::string text) {
@@ -150,6 +171,45 @@ static bool exerciseAddressBar() {
         ev.text = ch;
         app.onInput(ev);
     };
+
+    // Switch, bookmark and history matches can appear first without being
+    // completions. Only an explicit selection should replace the typed query.
+    for (bool goldenGate : {false, true}) {
+        settings.goldenGateSuggestionLayout = goldenGate;
+        for (bool suggestions : {true, false}) {
+            settings.includeSearchSuggestions = suggestions;
+            type("ournal");
+            key(KeyCode::Return);
+            if (bar.selected != 1 || bar.tabs[1].address != "https://kagi.com/search?q=ournal") return false;
+            type("ournal");
+            key(KeyCode::DownArrow);
+            key(KeyCode::Return);
+            if (bar.selected != 0 || bar.editing()) return false;
+            app.selectTab(1);
+            type("getting-started");
+            key(KeyCode::KeypadEnter);
+            if (bar.tabs[1].address != "https://kagi.com/search?q=getting-started") return false;
+        }
+        settings.includeSearchSuggestions = true;
+        type("ournal");
+        auto press = InputEvent::signal(InputEvent::MouseDown);
+        press.x = bar.addressPanel().center().x;
+        press.y = bar.addressPanel().y + 37; // First row before and after rebuilding suggestions.
+        app.onInput(press);
+        typeRaw("new");
+        press.type = InputEvent::MouseUp;
+        app.onInput(press);
+        if (!bar.editing() || bar.addressEditorText() != "ournalnew") return false;
+        key(KeyCode::Escape);
+    }
+    settings.goldenGateSuggestionLayout = false;
+    // A background navigation can reuse a slot while its old Switch to Tab row is visible.
+    type("journal");
+    key(KeyCode::DownArrow);
+    bar.tabs[0].address = "https://unrelated.example/";
+    key(KeyCode::Return);
+    if (bar.selected != 1 || bar.tabs[1].address != "https://journal.example.org/" ||
+        bar.tabs[0].address != "https://unrelated.example/") return false;
 
     // (a) TopHit suffix auto-fills when typing prefix at end, and single Backspace deletes suffix without re-appending it.
     bar.focusAddress();
@@ -704,12 +764,25 @@ static int exerciseExtensions(SafariumApp& app, const fs::path& page, Renderer& 
     std::ofstream(localFolder / "manifest.json") << R"({
       "manifest_version":3,"name":"Managed local fixture","version":"1.0",
       "permissions":["tabs"],"host_permissions":["http://127.0.0.1/*"],
+      "commands":{"autofill_login":{"description":"Fill sample","suggested_key":{"default":"Ctrl+Shift+L"}},
+                  "generate_password":{"description":"Generate sample","suggested_key":{"default":"Ctrl+Shift+9"}},
+                  "_execute_action":{"suggested_key":{"default":"Ctrl+Shift+Y"}}},
+      "action":{"default_popup":"popup.html"},
       "background":{"service_worker":"worker.js"},
       "content_scripts":[{"matches":["http://127.0.0.1/*"],"js":["page.js"]}]
     })";
+    std::ofstream(localFolder / "popup.html") << "<!doctype html><title>Sample action</title>";
     // A message from a hidden document must not select it for the current-window query.
     std::ofstream(localFolder / "worker.js") << R"JS(
         let front, matches = 0, invalidActivation = false;
+        let commands = 0;
+        const removed = () => { commands += 100; };
+        chrome.commands.onCommand.addListener(removed);
+        chrome.commands.onCommand.removeListener(removed);
+        chrome.commands.onCommand.addListener((name, tab) => {
+            if (tab?.id !== front?.id || tab.incognito !== front.incognito || !tab.active) return;
+            chrome.tabs.sendMessage(tab.id, name + ":" + (++commands), {frameId:0});
+        });
         // An inline menu queries immediately on activation, before page scripts
         // send their first message. A negative ID throws synchronously in CEF.
         const checkActivation = id => {
@@ -778,6 +851,8 @@ static int exerciseExtensions(SafariumApp& app, const fs::path& page, Renderer& 
         return fail("Local extension was not copied to the managed profile");
     auto managedId = managed->id;
     if (const char *fixture = std::getenv("SAFARIUM_EXTENSION_FIXTURE")) {
+        if (!app.extensionStore().load()) return fail("Could not read the managed command fixture");
+        ++app.browserProfile()->extensionsRevision;
         app.setViewport(1200, 800);
         auto& toolbar = app.toolbar();
         app.navigateActiveTab(std::string(fixture) + "?background");
@@ -787,6 +862,53 @@ static int exerciseExtensions(SafariumApp& app, const fs::path& page, Renderer& 
         app.navigateActiveTab(std::string(fixture) + "?front");
         if (!until([&] { return toolbar.tabs[toolbar.selected].title == "matched"; }))
             return fail("Current-window messages did not reach the selected document");
+
+        auto shortcut = [&](char ch, uint32_t code = 0) {
+            auto key = InputEvent::signal(InputEvent::KeyDown);
+            key.cmd = key.shift = true;
+            key.ch = ch;
+            key.keyCode = code;
+            app.onInput(key);
+        };
+        auto delivered = [&](const char* title) {
+            return until([&] { return toolbar.tabs[toolbar.selected].title == title; });
+        };
+        app.setSidebarOpen(false, true);
+        shortcut('L');
+        if (app.isSidebarOpen() || !delivered("autofill_login:1"))
+            return fail("An assigned extension shortcut went to the sidebar or missed the selected page");
+        shortcut('l');
+        if (!delivered("autofill_login:2")) return fail("A second autofill command did not arrive exactly once");
+        shortcut('(', 25); // macOS Shift-9
+        if (!delivered("generate_password:3")) return fail("Shifted digit did not reach the command listener");
+        shortcut('Y');
+        if (app.activeExtensionPopupName() != "Managed local fixture")
+            return fail("Action shortcut did not open the extension");
+        if (!until([&] {
+                DrawList frame;
+                app.buildDrawList(frame, renderer);
+                return app.hasExtensionPopupFrame();
+            })) return fail("Action shortcut did not display its popup content");
+        app.setExtensionPopoverIdx(-1);
+        auto bind = [&](const std::string& key) {
+            return change("shortcut update", [&](auto done) {
+                engine.extensionDetails(managedId, {}, {{"autofill_login", key}}, done);
+            });
+        };
+        if (!bind("Command+Shift+U")) return fail("Could not reassign extension command");
+        shortcut('L');
+        if (!app.isSidebarOpen()) return fail("Reassigning a shortcut did not restore Show Sidebar");
+        app.setSidebarOpen(false, true);
+        shortcut('U');
+        if (!delivered("autofill_login:4")) return fail("Reassigned shortcut did not reach the active document");
+        if (!bind("")) return fail("Could not clear extension command");
+        shortcut('U');
+        shortcut('L');
+        if (!app.isSidebarOpen()) return fail("Cleared shortcut fell back to the extension default");
+        app.setSidebarOpen(false, true);
+        if (!bind("Ctrl+Shift+L")) return fail("Could not restore extension command");
+        shortcut('L');
+        if (!delivered("autofill_login:5")) return fail("Restoring a command duplicated or lost an event");
 
         const std::string fieldURL = std::string(fixture) + "?field";
         app.navigateActiveTab(fieldURL);
@@ -1075,6 +1197,12 @@ static int exerciseTabs(SafariumApp& app, const fs::path& page, Renderer& render
         // The reference lifts a neutral 228 background by about eight levels.
         const float lift = (255.f - 228.f) * restingTint(initial);
         if (lift < 6 || lift > 9) return fail("Start Page toolbar brightness at rest");
+        SafariumApp privateStart(true);
+        privateStart.setViewport(1200, 800);
+        DrawList privateFrame;
+        privateStart.buildDrawList(privateFrame, renderer);
+        if (std::abs(restingTint(privateFrame) - restingTint(initial)) > .001f)
+            return fail("Private Start Page lost the regular resting toolbar tint");
         app.toolbar().focusAddress();
         const auto addressPoint = app.toolbar().tabRect(app.toolbar().selected).center();
         scroll(100.f, ScrollPhase::Began, addressPoint);
@@ -2915,6 +3043,17 @@ static int exerciseTabs(SafariumApp& app, const fs::path& page, Renderer& render
     }
 
     constexpr float x = 271, y = 185;
+    // The next drag and context menu use a fixed point. Wait for a tile to
+    // return there. checkMovingFavoriteTargets covers clicks before it returns.
+    auto firstFavoriteInPlace = [&] {
+        return until([&] {
+            const auto frame = draw();
+            return std::any_of(frame.texts.begin(), frame.texts.end(), [&](const auto& t) {
+                return t.toolbarCoverage && t.text.starts_with("Local") &&
+                    std::abs(t.x - x) < .5f && std::abs(t.y - (y + 49)) < 1.f;
+            });
+        });
+    };
     const auto before = bar.tabs.size();
     pointer(InputEvent::MouseDown, x, y);
     if (!bar.tabs[bar.selected].address.empty()) return fail("Favorite opened on press");
@@ -2928,12 +3067,14 @@ static int exerciseTabs(SafariumApp& app, const fs::path& page, Renderer& render
     app.onInput(InputEvent::signal(InputEvent::Cancel));
     if (!has(draw(), "Show All") || !app.bookmarksStore().all()[0].url.ends_with("#0"))
         return fail("Cancelled drag failed to restore original grid");
+    if (!firstFavoriteInPlace()) return fail("Cancelled favorite did not return to its slot");
     pointer(InputEvent::MouseDown, x, y);
     pointer(InputEvent::MouseMove, x + 94, y);
     draw();
     pointer(InputEvent::MouseUp, x + 94, y);
     if (!has(draw(), "Show All") || !BookmarksStore().all()[0].url.ends_with("#1"))
         return fail("Favorite move did not persist or auto-collapse");
+    if (!firstFavoriteInPlace()) return fail("Moved favorite did not fill the first slot");
     auto menu = [&](int index) {
         pointer(InputEvent::ContextMenu, x, y);
         special(KeyCode::Home);
@@ -4147,10 +4288,11 @@ static int exerciseDropProbe(SafariumApp& app, Renderer& renderer, const std::st
 
 static bool exerciseContentDrops(const fs::path& dir) {
     auto fail = [](const char* message) { std::cerr << "Content drop: " << message << '\n'; return false; };
-    for (std::string layout : {"compact", "separate", "vertical"}) {
+    for (std::string layout : {"compact", "separate", "vertical"}) for (bool reduced : {false, true}) {
         SafariumApp app;
         auto& bar = app.toolbar();
         app.settingsStore().data().tabLayout = layout;
+        app.setReducedMotion(reduced);
         app.setViewport(1200, 800);
         bar.newTab();
         auto settle = [&] { for (int i = 0; i < 35; ++i) app.tick(.016f); };
@@ -4165,17 +4307,38 @@ static bool exerciseContentDrops(const fs::path& dir) {
         link.url = "https://example.test/target?x=1#anchor";
         const Vec2 first = layout == "vertical" ? Vec2{26, 78} :
             layout == "separate" ? bar.separateTabRect(0).center() : bar.tabRect(0).center();
-        if (!drop(first, link) || bar.selected != 0 || bar.tabs.size() != 2 ||
+        const auto visible = app.activeWebSlotForTesting().slotId;
+        DragEvent hover{};
+        hover.x = first.x;
+        hover.y = first.y;
+        app.onDragEntered(hover, link);
+        for (int frame = 0; frame < 90; ++frame) {
+            app.onDragUpdated(hover, link);
+            app.tick(.016f);
+            if (bar.selected != 1 || app.activeWebSlotForTesting().slotId != visible)
+                return fail("Hovering a link over an inactive tab selected it");
+        }
+        app.onDragExited();
+        if (!bar.tabs[0].address.empty() || bar.selected != 1) return fail("Cancelled drag navigated a tab");
+        bar.focusAddress();
+        if (!drop(first, link) || bar.selected != 1 || bar.tabs.size() != 2 ||
+            app.activeWebSlotForTesting().slotId != visible || !bar.editing() ||
             bar.tabs[0].address != link.url || !bar.tabs[1].address.empty())
-            return fail("Dropping on an inactive tab missed the destination");
+            return fail("A link must load in the inactive tab without taking selection or address focus");
         settle();
         DragData text;
         text.text = "  https://example.test/address  ";
+        if (!drop(first, text) || bar.selected != 1 || app.activeWebSlotForTesting().slotId != visible ||
+            bar.tabs[0].address != "https://example.test/address" || !bar.tabs[1].address.empty())
+            return fail("Text URL selected the drop target or navigated the visible page");
+        app.selectTab(0);
+        settle();
+        text.text = "https://example.test/active";
         if (!drop(bar.tabRect(0).center(), text) || bar.tabs.size() != 2 ||
-            bar.tabs[0].address != "https://example.test/address")
+            bar.tabs[0].address != text.text)
             return fail("Address pill did not reuse the tab");
         if (!drop({1, 2}, link) || bar.tabs.size() != 3 || bar.selected != 0 ||
-            bar.tabs[1].address != link.url || bar.tabs[0].address != "https://example.test/address")
+            bar.tabs[1].address != link.url || bar.tabs[0].address != text.text)
             return fail("Empty toolbar space must add a background tab");
         app.selectTab(2);
         settle();
@@ -4192,6 +4355,25 @@ static bool exerciseContentDrops(const fs::path& dir) {
         app.setTabOverviewOpen(true, true);
         if (drop({580, 400}, link) || app.onDragPerformed(DragEvent{}, link) || bar.tabs.size() != 5)
             return fail("Ignored a blocked drop destination");
+        app.setTabOverviewOpen(false, true);
+        settle();
+        const Vec2 inactive = layout == "vertical" ? Vec2{26, 78} :
+            layout == "separate" ? bar.separateTabRect(0).center() : bar.tabRect(0).center();
+        if (!drop(inactive, files)) return fail("Inactive tab refused multiple files");
+        settle();
+        if (bar.tabs.size() != 7 || bar.selected != 4 || app.activeWebSlotForTesting().slotId != visible ||
+            bar.tabs[bar.selected].address != link.url || !bar.tabs[0].address.ends_with("/one%20%231.html") ||
+            !bar.tabs[1].address.ends_with("/two.html") || !bar.tabs[2].address.ends_with("/three.html"))
+            return fail("Files dropped to the left of the active tab lost order or changed selection");
+        const auto beforeCommand = bar.tabs[0].address;
+        DragEvent command{};
+        command.cmd = true;
+        command.x = inactive.x;
+        command.y = inactive.y;
+        app.settingsStore().data().activateNewTabs = true;
+        if (!app.onDragEntered(command, link) || !app.onDragPerformed(command, link) || bar.tabs.size() != 8 ||
+            app.activeWebSlotForTesting().slotId != visible || bar.tabs[0].address != beforeCommand)
+            return fail("Command-drop on an inactive tab changed the selection or replaced that tab");
     }
     return true;
 }
@@ -4247,9 +4429,117 @@ static bool exerciseToolbarDrags(const fs::path& dir) {
     std::this_thread::sleep_for(std::chrono::milliseconds(240));
     pointer(InputEvent::MouseUp, {800, 200});
     BrowserSettingsStore saved;
-    return bar.extensions.buttons.size() == 1 && other.extensions.buttons.size() == 2 &&
-           saved.data().extensionToolbar.hidden == std::vector<std::string>{id} &&
-           saved.data().privateExtensionToolbar.hidden.empty() && saved.data().privateExtensionToolbar.order.empty();
+    if (!(bar.extensions.buttons.size() == 1 && other.extensions.buttons.size() == 2 &&
+          saved.data().extensionToolbar.hidden == std::vector<std::string>{id} &&
+          saved.data().privateExtensionToolbar.hidden.empty() && saved.data().privateExtensionToolbar.order.empty()))
+        return false;
+
+#ifdef __APPLE__
+    // Single-tab drag: source window must stay hidden when its detached preview
+    // fades out over another window's tab bar and when leaving it, then restore on Escape.
+    const int ghostRc = runMacWindowTest([]() -> int {
+        const uintptr_t winA = createMacOffscreenTestWindow(900, 600);
+        if (!winA) return 1;
+        int rc = 1;
+        {
+            auto dragProfile = std::make_shared<BrowserProfile>();
+            dragProfile->nativeLifecycle = true;
+            SafariumApp source(false, dragProfile);
+            source.setViewport(900, 600);
+            lg::detail::WindowAccess::attachWindowManagement(
+                source,
+                [](float, float, lg::WindowResizeOptions) { return false; },
+                [winA](const std::string& title) { setMacOffscreenTestWindowTitle(winA, title); },
+                [](bool) {});
+            source.tick(1.f / 60.f);
+            if (source.nativeWindowHandleForTesting() != winA) {
+                destroyMacOffscreenTestWindow(winA);
+                return 1;
+            }
+            rc = runHeadlessSession(source, 2, [&](Renderer& renderer) {
+                source.onInput(InputEvent::signal(InputEvent::FocusGained));
+                auto renderWithPopup = [&] {
+                    DrawList frame, popup;
+                    frame.popupTarget = &popup;
+                    source.buildDrawList(frame, renderer);
+                    return popup;
+                };
+                renderWithPopup();
+                const lg::Rect pill = source.toolbar().tabRect(0);
+                auto send = [&](InputEvent::Type type, Vec2 pt) {
+                    auto ev = InputEvent::signal(type);
+                    ev.x = pt.x;
+                    ev.y = pt.y;
+                    source.onInput(ev);
+                };
+                send(InputEvent::MouseDown, pill.center());
+                send(InputEvent::MouseMove, {pill.center().x, pill.center().y + 120.f});
+                if (!source.toolbar().dragDetached()) {
+                    std::cerr << "Single-tab drag did not detach\n";
+                    return 1;
+                }
+                for (int i = 0; i < 12; ++i) {
+                    renderWithPopup();
+                    source.tick(1.f / 60.f);
+                }
+                if (queryMacTestWindowMetrics(winA).alpha > 0.01f) {
+                    std::cerr << "Single-tab source window did not fade out: alpha="
+                              << queryMacTestWindowMetrics(winA).alpha << "\n";
+                    return 1;
+                }
+
+                // Hide the source's floating pill as happens after 120 ms over another
+                // window's tab bar so buildDrawList emits no popupFrame; the source
+                // window must remain invisible instead of fading back in.
+                for (int i = 0; i < 20; ++i) {
+                    source.toolbar().setExternalDropHidden(true);
+                    source.toolbar().tick(0.20f);
+                    const auto popup = renderWithPopup();
+                    if (popup.popupFrame.w > 0.f) {
+                        std::cerr << "Floating drag pill stayed visible after hide morph\n";
+                        return 1;
+                    }
+                    source.tick(1.f / 60.f);
+                    if (queryMacTestWindowMetrics(winA).alpha > 0.01f) {
+                        std::cerr << "Single-tab window reappeared while hidden over target: alpha="
+                                  << queryMacTestWindowMetrics(winA).alpha << "\n";
+                        return 1;
+                    }
+                }
+
+                // Leaving the target tab bar back to empty desktop must not flash the window.
+                source.toolbar().setExternalDropHidden(false);
+                for (int i = 0; i < 3; ++i) {
+                    source.tick(1.f / 60.f);
+                    renderWithPopup();
+                    if (queryMacTestWindowMetrics(winA).alpha > 0.01f) {
+                        std::cerr << "Single-tab window flashed when leaving target tab bar\n";
+                        return 1;
+                    }
+                }
+
+                // Cancelling with Escape must restore the source window cleanly to full opacity.
+                auto esc = InputEvent::signal(InputEvent::KeyDown);
+                esc.keyCode = KeyCode::Escape;
+                source.onInput(esc);
+                for (int i = 0; i < 20; ++i) {
+                    source.tick(1.f / 60.f);
+                    renderWithPopup();
+                }
+                if (queryMacTestWindowMetrics(winA).alpha < 0.99f) {
+                    std::cerr << "Single-tab window did not restore after Escape: alpha="
+                              << queryMacTestWindowMetrics(winA).alpha << "\n";
+                    return 1;
+                }
+                return 0;
+            });
+        }
+        destroyMacOffscreenTestWindow(winA);
+        return rc;
+    });
+    if (ghostRc != 0) return false;
+#endif
+    return true;
 }
 
 static int exerciseDevTools(SafariumApp& app, const fs::path& page, Renderer& renderer) {
@@ -7256,7 +7546,8 @@ static bool renderTabPreviews(SafariumApp& app, Renderer& renderer, const fs::pa
         auto active = scene();
         active.backdropRects.push_back(makeRectCmd(ctx, {0,0,660,120}, 0, Vec4::hex(dark ? 0x171819 : 0xeeeeee)));
         active.backdropRects.push_back(makeRectCmd(ctx, {0,120,660,180}, 0, Vec4::hex(dark ? 0x3c3f44 : 0xffffff)));
-        bar.draw(appearance, active, renderer);
+        // The page can force a toolbar appearance opposite the window.
+        bar.draw(appearance, active, renderer, nullptr, !dark);
         int labels = 0;
         bool domain = false;
         for (const auto& text : active.texts) {
@@ -7344,6 +7635,12 @@ static int exerciseNativeGestures(SafariumApp& app, Renderer& renderer, const fs
         }
         return draw();
     };
+    if (const auto* mode = std::getenv("SAFARIUM_TEST_NATIVE_GESTURES"); mode && std::string_view(mode) == "refresh-navigation")
+        return exerciseRefreshNavigation(app, dir, drawFrame);
+    if (const auto* mode = std::getenv("SAFARIUM_TEST_NATIVE_GESTURES"); mode && std::string_view(mode) == "refresh-fade")
+        return exerciseRefreshFade(app, renderer, dir, drawFrame);
+    if (const auto* mode = std::getenv("SAFARIUM_TEST_NATIVE_GESTURES"); mode && std::string_view(mode) == "feedback")
+        return exercisePageFeedback(app, dir, drawFrame);
     if (const auto* mode = std::getenv("SAFARIUM_TEST_NATIVE_GESTURES"); mode && std::string_view(mode) == "motion") {
         if (int result = exerciseNativePageMotion(app, renderer, dir, draw)) return result;
         if (!checkMacWheelDistances()) return fail("Mouse lost line travel or faster system acceleration");
@@ -7374,7 +7671,13 @@ static int exerciseNativeGestures(SafariumApp& app, Renderer& renderer, const fs
         const auto page = draw();
         bool darkPreview = false;
         const auto view = visibleMacPreviewForTesting(window, box, &darkPreview);
-        if (!darkPreview) return fail("Native address preview ignored the dark toolbar");
+        if (!darkPreview) {
+            const auto& slot = app.activeWebSlotForTesting();
+            std::cerr << "Address preview visible=" << bool(view) << " active=" << bar.addressPreviewVisible()
+                      << " pageDark=" << slot.darkPage << " canvas=" << slot.pageBackground.x
+                      << " anchor=" << anchor.x << " current=" << bar.tabRect(bar.selected).x << '\n';
+            return fail("Native address preview ignored the dark toolbar");
+        }
         if (!view || !bar.addressPreviewVisible() || box.w != 280 || box.h != 56 ||
             std::abs(box.center().x - anchor.center().x) > 1 || box.y != std::max(anchor.bottom() + 6.f, page.y))
             return fail("Missing or displaced native address preview");
@@ -7558,6 +7861,21 @@ static int exerciseNativeGestures(SafariumApp& app, Renderer& renderer, const fs
         if (!upgradedToFullRes)
             return fail("pinch-back on never-visited background tab did not upgrade via high-res snapshot");
         if (verifyPinchReleaseToFullRes(newCardPt, 1, "OV C") != 0) return 1;
+        // Re-enter the grid while the native child is still warm behind a
+        // navigation cover. The translucent grid must not reveal the page.
+        if (!waitFullLive("OV C")) return fail("Missing live tab before overview re-entry");
+        bar.onAction(BrowserToolbar::Action::Reload, bar.selected);
+        DrawList covered;
+        app.buildDrawList(covered, renderer);
+        if (!app.activeWebSlotForTesting().reloadHold || !macUnderlayMatchesPageForTesting(window))
+            return fail("Could not stage a covered native page");
+        pinchAt(newCardPt, ScrollPhase::Began, 0);
+        pinchAt(newCardPt, ScrollPhase::Changed, -.02f);
+        pinchAt(newCardPt, ScrollPhase::Changed, -.85f);
+        for (int i = 0; i < 4; ++i) app.buildDrawList(covered, renderer);
+        if (!app.isTabOverviewOpen() || covered.underlayPunchoutRect.w || macUnderlayMatchesPageForTesting(window))
+            return fail("A full-size native page was visible behind the overview grid");
+        pinchAt(newCardPt, ScrollPhase::Ended, 0);
         return 0;
     }
     if (const auto* mode = std::getenv("SAFARIUM_TEST_NATIVE_GESTURES"); mode && std::string_view(mode) == "lightbox") {
@@ -8115,7 +8433,11 @@ body{background:linear-gradient(to right,#ad1010 50%,#1010ad 50%)}.top{height:96
             if (slot.darkPage != dark || (dark ? mean > 100 : mean < 175))
                 return fail("Video toolbar background and controls disagree with the fixed header");
         }
-        app.executeActiveTabJs("document.querySelector('header').removeAttribute('style')");
+        // A settled opaque header deliberately suppresses new scroll
+        // snapshots. Make the rows visible again before measuring motion.
+        if (!slot.hasFullWidthOpaqueStickyHeader || !slot.stickyHeaderSettled)
+            return fail("Opaque video header did not settle");
+        app.executeActiveTabJs("document.querySelector('header').style.cssText='background:rgba(255,255,255,.92)'");
         for (int scale : {1, 2}) {
             slot.tab->setPageScale(float(scale));
             app.executeActiveTabJs("scrollTo(0,0);document.title='Origin'");
@@ -8126,7 +8448,8 @@ body{background:linear-gradient(to right,#ad1010 50%,#1010ad 50%)}.top{height:96
             }
             app.executeActiveTabJs("scrollTo(0,230)");
             for (int i = 0; i < 50; ++i) draw();
-            if (!app.activeTabHasPlayableVideo() || std::abs(slot.viewport.scale - scale) > .02f ||
+            if (!app.activeTabHasPlayableVideo() || slot.hasFullWidthOpaqueStickyHeader ||
+                std::abs(slot.viewport.scale - scale) > .02f ||
                 std::abs(slot.viewport.y - 230) > 1 || slot.viewport.fixedHeaderHeight < 89)
                 return fail("Missing toolbar motion preconditions");
             const int depth = int(std::round(2 * draw().y));
@@ -8203,6 +8526,7 @@ body{background:linear-gradient(to right,#ad1010 50%,#1010ad 50%)}.top{height:96
               body {margin:0;height:3000px;background:white}
               header,nav {position:fixed;left:0;right:0;background:white;z-index:1}
               header {top:0;height:74px}
+              .translucent header {background:rgba(255,255,255,.92)}
               nav {top:74px;height:36px;background:#135bda}
               main {position:absolute;top:160px;width:100%;height:80px;
                     background:linear-gradient(90deg,#4285f4 50%,#48e05e 50%)}
@@ -8266,11 +8590,13 @@ body{background:linear-gradient(to right,#ad1010 50%,#1010ad 50%)}.top{height:96
         if (std::abs(draw().y - rest.y) > .5f) return fail("Overscroll did not settle");
         // Expand the fixed header while scrolling, then repeat under a
         // sticky header. An inline wrapper has no scroll containment box.
-        enum Action { ShowNav, HideNav, MountSticky };
+        enum Action { Opaque, Reveal, ShowNav, HideNav, MountSticky };
         struct Step { int y; Action action = ShowNav; };
-        const Step steps[] = {{0}, {118}, {224}, {320}, {224}, {0}, {32, HideNav}, {224},
+        const Step steps[] = {{0, Opaque}, {224, Opaque}, {0, Reveal}, {118}, {224}, {320}, {224}, {0}, {32, HideNav}, {224},
                               {0, MountSticky}, {118}, {224}, {320}, {224}, {0}};
         for (auto [y, action] : steps) {
+            if (action == Reveal)
+                app.executeActiveTabJs("document.body.classList.add('translucent')");
             if (action == MountSticky) {
                 app.executeActiveTabJs(R"JS((()=>{
                     const header = document.querySelector('header');
@@ -8279,7 +8605,7 @@ body{background:linear-gradient(to right,#ad1010 50%,#1010ad 50%)}.top{height:96
                     wrapper.append(header);
                     header.style.cssText = 'position:sticky;top:0;height:104px';
                     const nav = document.querySelector('nav');
-                    nav.style.cssText = 'position:static;height:60px;background:white';
+                    nav.style.cssText = 'position:static;height:60px;background:transparent';
                     header.append(nav);
                 })())JS");
             }
@@ -8288,6 +8614,10 @@ body{background:linear-gradient(to right,#ad1010 50%,#1010ad 50%)}.top{height:96
                 "); requestAnimationFrame(()=>document.title='Row '+scrollY)");
             if (!until(("Row " + std::to_string(y)).c_str())) return fail("Card scroll did not settle");
             for (int i = 0; i < 30; ++i) draw();
+            const auto& slot = app.activeWebSlotForTesting();
+            if (!slot.hasDomFixedHeader || slot.hasFullWidthOpaqueStickyHeader != (action == Opaque) ||
+                slot.stickyHeaderSettled != (action == Opaque))
+                return fail("Changing header opacity did not update scroll capture");
             DrawList frame;
             app.buildDrawList(frame, renderer);
             const auto path = dir / "toolbar.png";
@@ -8302,7 +8632,7 @@ body{background:linear-gradient(to right,#ad1010 50%,#1010ad 50%)}.top{height:96
             };
             const int blue = chroma(2, 2), green = chroma(7, 1);
             std::cout << "Toolbar at " << y << " blue " << blue << " green " << green << '\n';
-            if (y == 224) {
+            if (y == 224 && action != Opaque) {
                 if (blue < 10 || green < 10) return fail("Cards did not emerge above both pinned rows");
             } else if (std::abs(blue) > 6 || std::abs(green) > 6) {
                 return fail("Pinned navigation or stale card leaked into the toolbar");
@@ -8315,7 +8645,7 @@ body{background:linear-gradient(to right,#ad1010 50%,#1010ad 50%)}.top{height:96
         std::ofstream(bands) << R"HTML(<!doctype html><title>Bands</title>
             <style>
               body {margin:0;height:1800px;background:repeating-linear-gradient(#e32c20,#1256dc 80px,#e32c20 160px)}
-              header {position:sticky;top:0;height:104px;background:white}
+              header {position:sticky;top:0;height:104px;background:rgba(255,255,255,.92)}
             </style><body><span><header></header></span>)HTML";
         app.navigateActiveTab("file://" + bands.string());
         if (!until("Bands") || !originPainted(104)) return fail("Missing initial painted bands");
@@ -9053,6 +9383,185 @@ body{background:linear-gradient(to right,#ad1010 50%,#1010ad 50%)}.top{height:96
     return 0;
 }
 
+static int exerciseOverviewInterruptions(SafariumApp& app, Renderer& renderer) {
+    auto fail = [](const char* message) { std::cerr << "Overview interruption: " << message << '\n'; return 1; };
+    auto& bar = app.toolbar();
+    const int history = bar.selected;
+    app.openBackgroundTab("safarium://start");
+    const int home = history + 1;
+    if (home >= int(bar.tabs.size()) || !bar.tabs[home].address.empty()) return fail("Missing Start Page");
+    auto frame = [&](float dt = 0) {
+        for (; dt > 0; dt -= 1.f / 60) app.tick(std::min(dt, 1.f / 60));
+        DrawList result;
+        app.buildDrawList(result, renderer);
+        return result;
+    };
+    struct Heading { float x, y, scale; };
+    auto heading = [](const DrawList& dl) {
+        for (const auto& t : dl.texts)
+            if (t.text == "History" && t.sizePt > 20) return Heading{t.x, t.y, t.drawScale};
+        return Heading{};
+    };
+    enum Interrupt { resize, reduce, resizeHeld, reopen, regrab };
+    for (bool pinch : {false, true}) for (auto action : {resize, reduce, resizeHeld, reopen, regrab}) {
+        if (!pinch && action == resizeHeld) continue;
+        app.setReducedMotion(false);
+        app.setViewport(1200, 800);
+        app.selectTab(home);
+        app.setTabOverviewOpen(true, true);
+        const auto card = heading(frame(.3f));
+        if (card.scale <= 0 || card.scale >= 1) return fail("Could not locate the History card");
+        auto send = [&](InputEvent::Type type, ScrollPhase phase = ScrollPhase::Unspecified, float mag = 0) {
+            auto event = InputEvent::signal(type);
+            event.x = card.x + 48;
+            event.y = card.y + 36;
+            event.phase = phase;
+            event.magnification = mag;
+            event.precise = true;
+            app.onInput(event);
+        };
+        if (pinch) {
+            send(InputEvent::Magnify, ScrollPhase::Began);
+            send(InputEvent::Magnify, ScrollPhase::Changed, .02f);
+            send(InputEvent::Magnify, ScrollPhase::Changed, .40f);
+            if (action == resizeHeld) {
+                const auto held = heading(frame());
+                app.setViewport(1080, 720);
+                const auto resized = heading(frame());
+                send(InputEvent::Magnify, ScrollPhase::Changed, 0);
+                const auto resumed = heading(frame());
+                if (held.scale <= card.scale || std::abs(held.scale - resized.scale) > .06f ||
+                    std::abs(resized.x - resumed.x) > .1f || std::abs(resized.scale - resumed.scale) > .001f)
+                    return fail("A held pinch snapped to the grid or resumed from stale window bounds");
+            }
+            send(InputEvent::Magnify, ScrollPhase::Changed, .35f);
+            send(InputEvent::Magnify, ScrollPhase::Ended);
+        } else {
+            send(InputEvent::MouseDown);
+            send(InputEvent::MouseUp);
+        }
+        frame(.035f);
+        if (app.isTabOverviewOpen()) return fail("History card did not begin expanding");
+        if (action == resize) app.setViewport(1080, 720);
+        if (action == reduce) app.setReducedMotion(true);
+        if (action == reopen) app.setTabOverviewOpen(true);
+        if (action == regrab) {
+            // Catch the expanding background tab, then let it finish at
+            // full size. This is still the same card, even after reversal.
+            send(InputEvent::Magnify, ScrollPhase::Began);
+            send(InputEvent::Magnify, ScrollPhase::Changed, -.012f);
+            send(InputEvent::Magnify, ScrollPhase::Changed, .36f);
+            send(InputEvent::Magnify, ScrollPhase::Ended);
+        }
+        const auto end = frame(.45f);
+        if (action == reopen) {
+            if (!app.isTabOverviewOpen() || bar.selected != home) return fail("Reopening chose a cancelled destination");
+            app.setTabOverviewOpen(false, true);
+        } else if (app.isTabOverviewOpen() || bar.selected != history || heading(end).scale != 1.f) {
+            std::cerr << "Pinch=" << pinch << " interruption=" << action << " tab=" << bar.selected
+                      << " expected=" << history << " scale=" << heading(end).scale << '\n';
+            return fail("Finishing the transition early lost the chosen card");
+        }
+    }
+    app.setViewport(1200, 800);
+    app.selectTab(history);
+    app.openBackgroundTab("safarium://start");
+    bar.moveTab(history, 1);
+    app.selectTab(int(bar.tabs.size()) - 1);
+    app.setTabOverviewOpen(true, true);
+    frame(.3f);
+    if (bar.tabs.size() != 3 || bar.tabs[1].address != "safarium://history")
+        return fail("Expected History between two Start Pages");
+    app.closeTab(0);
+    const auto moving = heading(frame(1.f / 120));
+    auto pinch = [&](ScrollPhase phase, float mag) {
+        auto event = InputEvent::signal(InputEvent::Magnify);
+        event.x = moving.x + 140;
+        event.y = moving.y + 45;
+        event.phase = phase;
+        event.magnification = mag;
+        event.precise = true;
+        app.onInput(event);
+    };
+    pinch(ScrollPhase::Began, 0);
+    pinch(ScrollPhase::Changed, .015f);
+    const auto picked = heading(frame());
+    if (std::abs(picked.x - moving.x) > .1f || std::abs(picked.scale - moving.scale) > .001f)
+        return fail("Pinching a moving card jumped to its destination");
+    pinch(ScrollPhase::Changed, .85f);
+    pinch(ScrollPhase::Ended, 0);
+    frame(.4f);
+    if (app.isTabOverviewOpen() || bar.tabs[bar.selected].address != "safarium://history")
+        return fail("Pinching a moving card selected its neighbor");
+
+    // After closing the first card, History moves from the second row over
+    // the first. Drive the visible header, close button and New Tab tile.
+    app.setViewport(1100, 700);
+    enum class Action { tap, pinch, add, middle, close };
+    for (auto action : {Action::tap, Action::pinch, Action::add, Action::middle, Action::close}) {
+        app.setTabOverviewOpen(false, true);
+        auto historyIndex = [&] {
+            for (int i = 0; i < int(bar.tabs.size()); ++i)
+                if (bar.tabs[i].address == "safarium://history") return i;
+            return -1;
+        };
+        if (historyIndex() < 0) app.openBackgroundTab("safarium://history");
+        for (int i = int(bar.tabs.size()); i < 5; ++i) app.openBackgroundTab("safarium://start");
+        if (bar.tabs.size() != 5 || historyIndex() < 0) return fail("Missing second row");
+        bar.moveTab(historyIndex(), 4);
+        app.selectTab(3);
+        app.setTabOverviewOpen(true, true);
+        frame(.3f);
+        app.closeTab(0);
+        const auto crossing = frame(action == Action::add ? 2.f / 120 : 4.f / 120);
+        Vec2 close{}, plus{};
+        for (const auto& t : crossing.texts) {
+            if (t.text == "sf:xmark" && t.sizePt == 10 && t.y > 100) close = {t.x, t.y};
+            if (t.text == "sf:plus" && t.sizePt > 30) plus = {t.x, t.y};
+        }
+        if (!close.x || !plus.x) return fail("Missing moving card controls");
+        // The moving header covers part of the Start Page in the row above.
+        const lg::Rect covered{close.x, close.y - 8, 194, 58};
+        for (const auto& t : crossing.texts) {
+            if (t.text != "Privacy Report" && t.text != "Recently Viewed" && t.text != "Edit") continue;
+            const auto c = t.clipRect;
+            const Vec2 at{t.x, t.y};
+            if (covered.contains(at) && (c.z <= 0 || c.w <= 0 || lg::Rect{c.x,c.y,c.z,c.w}.contains(at)))
+                return fail("Start Page text bled through a crossing History card");
+        }
+        const Vec2 point = action == Action::add ? plus - Vec2{0, 43} :
+                           action == Action::close ? close : close + Vec2{100, 9};
+        auto send = [&](InputEvent::Type type, ScrollPhase phase = ScrollPhase::Unspecified, float mag = 0) {
+            auto event = InputEvent::signal(type);
+            event.x = point.x;
+            event.y = point.y;
+            event.phase = phase;
+            event.magnification = mag;
+            event.precise = true;
+            app.onInput(event);
+        };
+        if (action == Action::pinch) {
+            send(InputEvent::Magnify, ScrollPhase::Began);
+            send(InputEvent::Magnify, ScrollPhase::Changed, .015f);
+            send(InputEvent::Magnify, ScrollPhase::Changed, .85f);
+            send(InputEvent::Magnify, ScrollPhase::Ended);
+        } else {
+            send(action == Action::middle ? InputEvent::MiddleMouseDown : InputEvent::MouseDown);
+            send(action == Action::middle ? InputEvent::MiddleMouseUp : InputEvent::MouseUp);
+        }
+        frame(.5f);
+        if (action == Action::middle || action == Action::close) {
+            if (!app.isTabOverviewOpen() || historyIndex() >= 0 || bar.tabs.size() != 3)
+                return fail("Closing a crossing card affected the card behind it");
+        } else if (action == Action::add) {
+            if (app.isTabOverviewOpen() || bar.tabs.size() != 5) return fail("New Tab click fell through");
+        } else if (app.isTabOverviewOpen() || bar.selected != historyIndex()) {
+            return fail("Selecting a crossing card opened the card behind it");
+        }
+    }
+    return 0;
+}
+
 static int exercisePageTransitions(SafariumApp& app, Renderer& renderer, const fs::path& dir) {
     using namespace std::chrono_literals;
     auto& bar = app.toolbar();
@@ -9123,10 +9632,10 @@ static int exercisePageTransitions(SafariumApp& app, Renderer& renderer, const f
         app.onInput(esc);
         draw();
     }
-    auto scroll = [&](float dx, ScrollPhase phase) {
+    auto scroll = [&](float dx, ScrollPhase phase, float y = 400, float dy = 0) {
         auto event = InputEvent::signal(InputEvent::Scroll);
-        event.x = 600; event.y = 400; event.phase = phase;
-        event.precise = true; event.dx = dx;
+        event.x = 600; event.y = y; event.phase = phase;
+        event.precise = true; event.dx = dx; event.dy = dy;
         app.onInput(event);
     };
     for (int sign : {1, -1}) {
@@ -9202,10 +9711,82 @@ static int exercisePageTransitions(SafariumApp& app, Renderer& renderer, const f
     payload.filePaths = {(dir / "1.html").string()};
     if (!waitTitle("Drop ready") || !performDrop() || !waitTitle("Received 1.html"))
         return fail("Browser took a drop intended for an upload target");
+
+    // Load two real documents into the inactive slot. CEF loading and title
+    // callbacks must not take over the current page or its address editor.
+    const auto visible = app.activeWebSlotForTesting().slotId;
+    app.settingsStore().data().tabLayout = "compact";
+    app.openBackgroundTab("safarium://start", false);
+    for (int i = 0; i < 40; ++i) draw();
+    if (bar.tabs.size() != count + 1 || bar.selected != 0) return fail("Background fixture changed selection");
+    bar.focusAddress();
+    const std::string address = bar.addressEditorText();
+    for (int page : {1, 2}) {
+        const auto target = bar.tabRect(1).center();
+        drop.x = target.x;
+        drop.y = target.y;
+        payload.filePaths = {(dir / (std::to_string(page) + ".html")).string()};
+        if (!performDrop()) return fail("Inactive tab refused a file");
+        bool loaded = false;
+        for (int i = 0; i < 300; ++i) {
+            draw();
+            if (bar.tabs.size() != count + 1 || bar.selected != 0 || app.activeWebSlotForTesting().slotId != visible ||
+                bar.tabs[0].title != "Received 1.html" || !bar.editing() || bar.addressEditorText() != address)
+                return fail("Background drop interrupted the visible page or address edit");
+            if (bar.tabs[1].title == "Page " + std::to_string(page)) { loaded = true; break; }
+        }
+        if (!loaded) return fail("Dropped file did not load in the live background tab");
+    }
+    app.selectTab(1);
+    for (int i = 0; i < 25; ++i) draw();
+    auto back = InputEvent::signal(InputEvent::KeyDown);
+    back.keyCode = KeyCode::LeftArrow;
+    back.cmd = true;
+    app.onInput(back);
+    for (int i = 0; i < 300 && bar.tabs[1].title != "Page 1"; ++i) draw();
+    if (bar.tabs[1].title != "Page 1" || bar.tabs[0].title != "Received 1.html")
+        return fail("Dropped pages did not keep their own back history");
+    app.closeTab(1);
     app.openHistoryPage();
     for (int i = 0; i < 15; ++i) draw();
     if (!capture(draw(), "history")) return fail("History capture");
-    return 0;
+    // The heading and the outline share the same swipe. Moving the pointer
+    // over the rows before lifting must still deliver the cancellation.
+    auto headingX = [](const DrawList& frame) {
+        for (const auto& t : frame.texts) if (t.text == "History" && t.y > 52) return t.x;
+        return -1.f;
+    };
+    const float origin = headingX(draw());
+    if (origin < 0 || !bar.canGoBack) return fail("History swipe fixture has no preceding page");
+    for (float startY : {400.f, 84.f}) {
+        scroll(96, ScrollPhase::Began, startY);
+        const auto preview = draw();
+        if (std::abs(headingX(preview) - origin - 96) > 1)
+            return fail("The History outline swallowed a horizontal swipe");
+        scroll(0, ScrollPhase::Cancelled);
+        for (int i = 0; i < 20; ++i) draw();
+        if (std::abs(headingX(draw()) - origin) > .1f || bar.tabs[bar.selected].address != "safarium://history")
+            return fail("Swipe ended over the History outline without returning home");
+    }
+    std::vector<HistoryEntry> entries;
+    const auto now = notificationTime();
+    for (int i = 0; i < 45; ++i)
+        entries.push_back({"https://scroll.example/" + std::to_string(i), "Row " + std::to_string(i), 1, now});
+    if (!app.historyStore().mergeImported(entries)) return fail("Could not populate History for scrolling");
+    const auto beforeScroll = draw();
+    auto row = std::find_if(beforeScroll.texts.begin(), beforeScroll.texts.end(), [](const auto& t) {
+        return t.y > 300 && t.text.starts_with("Row ");
+    });
+    if (row == beforeScroll.texts.end()) return fail("History outline fixture row missing");
+    scroll(1, ScrollPhase::Began, 400, -36);
+    scroll(90, ScrollPhase::Changed, 400, -6);
+    const auto scrolled = draw();
+    scroll(0, ScrollPhase::Ended);
+    if (std::abs(headingX(scrolled) - origin) > .1f ||
+        std::none_of(scrolled.texts.begin(), scrolled.texts.end(), [&](const auto& t) {
+            return t.text == row->text && std::abs(t.y - row->y + 42) < 1;
+        })) return fail("A vertical History scroll lost movement or became a swipe");
+    return exerciseOverviewInterruptions(app, renderer);
 }
 
 static int exerciseDownloads(SafariumApp& app, Renderer& renderer, const fs::path& dir, const std::string& page) {
@@ -9230,6 +9811,7 @@ static int exerciseDownloads(SafariumApp& app, Renderer& renderer, const fs::pat
         return fail("Incorrect side Dock landing point");
 
     const auto root = page.substr(0, page.rfind('/'));
+    app.settingsStore().data().downloadsLocation = dir.string();
     WebEngine::shared().setDownloadsDirectory(dir.string());
     auto& bar = app.toolbar();
     app.setViewport(1200, 800);
@@ -9264,6 +9846,13 @@ static int exerciseDownloads(SafariumApp& app, Renderer& renderer, const fs::pat
         return !bar.downloads.entries.empty() && bar.downloads.entries.front().receivedBytes > 0 &&
                bar.downloads.entries.front().progress < 1.f;
     };
+    auto validPayload = [](const fs::path& path) {
+        std::ifstream file(path, std::ios::binary);
+        std::string bytes(16384, ' ');
+        for (int i = 0; i < 64; ++i)
+            if (!file.read(bytes.data(), bytes.size()) || bytes != std::string(bytes.size(), char(i))) return false;
+        return file.peek() == EOF;
+    };
     auto finished = [&](const std::string& name) {
         const auto& entries = bar.downloads.entries;
         if (entries.empty()) return false;
@@ -9278,11 +9867,7 @@ static int exerciseDownloads(SafariumApp& app, Renderer& renderer, const fs::pat
             return false;
         }
         if (interrupted() || entries.front().receivedBytes != 64 * 16384) return false;
-        std::ifstream file(dir / name, std::ios::binary);
-        std::string bytes(16384, ' ');
-        for (int i = 0; i < 64; ++i)
-            if (!file.read(bytes.data(), bytes.size()) || bytes != std::string(bytes.size(), char(i))) return false;
-        return file.peek() == EOF;
+        return validPayload(dir / name);
     };
 
     app.navigateActiveTab(page);
@@ -9308,7 +9893,176 @@ static int exerciseDownloads(SafariumApp& app, Renderer& renderer, const fs::pat
         args["userGesture"] = true;
         app.activeWebSlotForTesting().tab->requestPageInfo("Runtime.evaluate", args, [](Json) {});
     };
-    if (!std::getenv("SAFARIUM_TEST_DOWNLOAD_NAME")) {
+    auto waitQuietNoPrompt = [&](std::chrono::milliseconds dur) {
+        const auto deadline = std::chrono::steady_clock::now() + dur;
+        return until([&] { return promptVisible || std::chrono::steady_clock::now() >= deadline; }) &&
+               !promptVisible;
+    };
+    auto contextDownload = [&](const std::string& path, const std::string& command) {
+        Json injectArgs;
+        const bool image = command == "Save Image As…";
+        injectArgs["expression"] =
+            std::string("(()=>{const a=document.createElement('") + (image ? "img" : "a") +
+            "');a.id='dl-ctx';a." + (image ? "src" : "href") + "='" + path + "';"
+            "a.style.cssText='position:fixed;inset:0;width:100%;height:100%;display:block;z-index:999999';"
+            "document.body.append(a);return a.decode ? a.decode() : true})()";
+        injectArgs["awaitPromise"] = true;
+        auto ready = std::make_shared<bool>(false);
+        app.activeWebSlotForTesting().tab->requestPageInfo("Runtime.evaluate", injectArgs, [ready](Json) { *ready = true; });
+        if (!until([&] { return *ready || promptVisible; }) || promptVisible) return false;
+        auto cm = InputEvent::signal(InputEvent::ContextMenu);
+        cm.x = 600.f; cm.y = 400.f;
+        app.onInput(cm);
+        if (!until([&] { return app.isWebContextMenuOpen(); })) return false;
+        DrawList cmDraw;
+        app.buildDrawList(cmDraw, renderer);
+        auto dlItem = std::find_if(cmDraw.texts.begin(), cmDraw.texts.end(),
+                                   [&](const auto& t) { return t.text == command; });
+        if (dlItem == cmDraw.texts.end()) return false;
+        pressDownload(InputEvent::MouseDown, {dlItem->x + 10.f, dlItem->y});
+        pressDownload(InputEvent::MouseUp, {dlItem->x + 10.f, dlItem->y});
+        Json rmArgs;
+        rmArgs["expression"] = "document.getElementById('dl-ctx')?.remove()";
+        app.activeWebSlotForTesting().tab->requestPageInfo("Runtime.evaluate", rmArgs, [](Json) {});
+        return true;
+    };
+    if (std::getenv("SAFARIUM_TEST_DOWNLOAD_WINDOWS")) {
+        (void)app.configureNativeApplication();
+        const auto profile = app.browserProfile();
+        SafariumApp other(false, profile), privateWindow(true, profile);
+        other.setViewport(1000, 720);
+        other.setDownloadsPopoverOpen(true, true);
+        auto& panel = other.toolbar().downloads;
+        auto key = [&](uint32_t code) {
+            auto event = InputEvent::signal(InputEvent::KeyDown);
+            event.keyCode = code;
+            panel.input(event);
+        };
+        auto matches = [&](SafariumApp& window) {
+            const auto& original = bar.downloads.entries;
+            const auto& mirror = window.toolbar().downloads.entries;
+            if (original.size() != mirror.size()) return false;
+            for (size_t i = 0; i < original.size(); ++i) {
+                const auto& a = original[i];
+                const auto& b = mirror[i];
+                if (a.sourceWindow != b.sourceWindow || a.id != b.id || a.path != b.path ||
+                    a.name != b.name || a.detail != b.detail ||
+                    a.receivedBytes != b.receivedBytes || a.totalBytes != b.totalBytes ||
+                    a.progress != b.progress || a.canceled != b.canceled || a.paused != b.paused)
+                    return false;
+            }
+            return true;
+        };
+        app.startDownloadOnActiveTab(root + "/second");
+        if (!until(started)) return fail("Slow transfer did not start");
+        if (!matches(other)) return fail("In-progress download missing from already-open Downloads panel");
+        if (!privateWindow.toolbar().downloads.entries.empty() || !app.downloadsStore().entries().empty())
+            return fail("Live transfer leaked outside the normal session");
+        other.tick(.01f);
+        DrawList frame;
+        other.buildDrawList(frame, renderer);
+        if (!panel.isOpen() || std::none_of(frame.texts.begin(), frame.texts.end(),
+                [](const auto& text) { return text.text == "second.bin"; }))
+            return fail("Peer popup did not draw the download");
+        key(KeyCode::Home);
+        key(KeyCode::Return);
+        if (!until([&] { return bar.downloads.entries.front().paused; }) || !matches(other))
+            return fail("Pause from the other window did not reach the download");
+        {
+            SafariumApp later(false, profile);
+            if (!matches(later)) return fail("Window opened mid-transfer missed the paused download");
+            key(KeyCode::Return);
+            if (!until([&] { return !bar.downloads.entries.front().paused; }) || !matches(later))
+                return fail("Resume from peer did not reach all windows");
+        }
+        if (!finished("second.bin") || !matches(other) || panel.entries.size() != 1 ||
+            app.downloadsStore().entries().size() != 1)
+            return fail("Completion lost or duplicated a shared row");
+        key(KeyCode::ForwardDelete);
+        if (!bar.downloads.entries.empty() || !panel.entries.empty() || !app.downloadsStore().entries().empty())
+            return fail("Peer removal left the completed download in another window");
+        app.startDownloadOnActiveTab(root + "/direct");
+        if (!until(started) || !matches(other)) return fail("Missing second live download");
+        auto cancel = panel.entries.front().cancel;
+        if (!cancel) return fail("Peer had no cancellation control");
+        cancel();
+        if (!until([&] { return bar.downloads.entries.front().canceled; }) || !matches(other))
+            return fail("Cancellation from peer was not reflected in the source window");
+        const auto stoppedId = panel.entries.front().id;
+        key(KeyCode::Home);
+        key(KeyCode::Return);
+        if (!until([&] { return started() && bar.downloads.entries.front().id != stoppedId &&
+                                 !bar.downloads.entries.front().canceled; }) ||
+            !matches(other) || panel.entries.size() != 1)
+            return fail("Peer retry did not replace the stopped transfer");
+        key(KeyCode::ForwardDelete);
+        if (!waitQuietNoPrompt(400ms) || !panel.entries.empty() || !bar.downloads.entries.empty())
+            return fail("A late callback restored a removed transfer");
+
+        auto loadPeer = [&](SafariumApp& window) {
+            window.setViewport(1000, 720);
+            window.navigateActiveTab(page);
+            return until([&] {
+                window.tick(.01f);
+                const auto& toolbar = window.toolbar();
+                return !window.isActiveWebLoading() && toolbar.tabs[toolbar.selected].title == "Local test";
+            });
+        };
+        if (!loadPeer(other) || !loadPeer(privateWindow)) return fail("Secondary download pages did not load");
+        other.startDownloadOnActiveTab(root + "/blank");
+        if (!until(started) || !matches(other)) return fail("Download did not propagate in reverse");
+        other.setDownloadsPopoverOpen(true, true);
+        key(KeyCode::Home);
+        key(KeyCode::Return);
+        if (!until([&] { return bar.downloads.entries.front().paused; })) return fail("Peer download did not pause");
+        const auto firstOwner = panel.entries.front().sourceWindow;
+        app.startDownloadOnActiveTab(root + "/second");
+        if (!until([&] { return panel.entries.size() == 2 && started(); }) || !matches(other) ||
+            panel.entries.front().sourceWindow == firstOwner || !panel.entries.back().paused)
+            return fail("Concurrent downloads from different windows collided");
+        // The selection in this panel must still refer to the first transfer.
+        key(KeyCode::ForwardDelete);
+        if (!matches(other) || panel.entries.size() != 1 || panel.entries.front().sourceWindow == firstOwner)
+            return fail("Inserting a shared row changed the selected download");
+        key(KeyCode::Home);
+        key(KeyCode::ForwardDelete);
+        privateWindow.startDownloadOnActiveTab(root + "/attachment");
+        const auto& privateRows = privateWindow.toolbar().downloads.entries;
+        if (!until([&] { return privateRows.size() == 1 && privateRows.front().receivedBytes > 0; }) ||
+            !panel.entries.empty() || !bar.downloads.entries.empty())
+            return fail("A private download appeared in a regular window");
+        if (!until([&] { return privateRows.front().progress == 1.f; }) ||
+            !validPayload(dir / "attachment.bin") || !app.downloadsStore().entries().empty() ||
+            !panel.entries.empty() || !bar.downloads.entries.empty())
+            return fail("Private download completion changed shared history");
+
+        bar.newTab();
+        app.navigateActiveTab(page);
+        if (!until(loaded)) return fail("Could not load a movable download tab");
+        app.startDownloadOnActiveTab(root + "/direct");
+        if (!until(started) || !matches(other)) return fail("Movable download did not start");
+        const auto id = panel.entries.front().id;
+        const auto name = panel.entries.front().name;
+        auto pause = panel.entries.front().setPaused;
+        if (!pause) return fail("Movable download lacked pause controls");
+        pause(true);
+        if (!until([&] { return bar.downloads.entries.front().paused; })) return fail("Could not pause before move");
+        app.transferTabForTesting(bar.selected, other, int(other.toolbar().tabs.size()));
+        auto resume = bar.downloads.entries.front().setPaused;
+        if (!resume) return fail("Moving a tab lost its download controls");
+        resume(false);
+        if (!until([&] { return !bar.downloads.entries.front().paused; }) || !matches(other) ||
+            panel.entries.size() != 1 || panel.entries.front().id != id)
+            return fail("Moving a tab duplicated or restarted the active download");
+        other.onWindowClosed();
+        if (!finished(name) || bar.downloads.entries.size() != 1 || bar.downloads.entries.front().id != id ||
+            app.downloadsStore().entries().size() != 1)
+            return fail("Closing the source window orphaned the shared download");
+        return 0;
+    }
+
+    const bool saveAsOnly = std::getenv("SAFARIUM_TEST_DOWNLOAD_SAVE_AS");
+    if (!saveAsOnly && !std::getenv("SAFARIUM_TEST_DOWNLOAD_NAME")) {
         clickWebLink("/preflight", "preflight.bin");
         if (!until([&] { return promptVisible; })) return fail("Missing webpage download prompt");
         auto escape = InputEvent::signal(InputEvent::KeyDown);
@@ -9354,12 +10108,71 @@ static int exerciseDownloads(SafariumApp& app, Renderer& renderer, const fs::pat
         return 0;
     }
 
+    if (saveAsOnly) {
+        // Drive the actual context command, with the headless file panel
+        // supplying the user's choice. Cancel once, then save a redirected
+        // transfer to a different folder while a normal download also runs.
+        auto& [options, reply] = app.filePanel.emplace();
+        auto denied = app.settingsStore().siteSettingsForHost("localhost");
+        denied.downloads = "Deny";
+        app.settingsStore().setSiteSettingsForHost("localhost", denied);
+        WebEngine::shared().applySettings(app.settingsStore().data());
+        if (!contextDownload("/blocked-redirect", "Download Linked File As…"))
+            return fail("Could not start the redirect to a blocked destination");
+        if (!waitQuietNoPrompt(600ms)) return fail("A blocked destination asked for permission again");
+        if (reply || !bar.downloads.entries.empty())
+            return fail("Save As started a transfer to a blocked destination");
+        auto saveAs = [&] {
+            return contextDownload("/via-redirect", "Download Linked File As…") &&
+                   until([&] { return reply || promptVisible; }) && reply && options.mode == FileDialogMode::SaveFile;
+        };
+        if (!saveAs()) {
+            std::cerr << "Save As panel=" << bool(reply) << " permission prompt=" << promptVisible << '\n';
+            return fail("Download Linked File As did not present a save panel");
+        }
+        if (!waitQuietNoPrompt(300ms) || !bar.downloads.entries.empty())
+            return fail("A pending Save As prompted again or started a visible transfer");
+        if (!app.cancelFileDialog() || !waitQuietNoPrompt(300ms) ||
+            app.isFileDialogOpen() || !bar.downloads.entries.empty() || fs::exists(dir / "attachment.bin"))
+            return fail("Canceling Download Linked File As left a row, panel or file behind");
+        clickWebLink("/attachment", "ordinary.bin");
+        if (!until([&] { return promptVisible || reply; }) || !promptVisible || reply)
+            return fail("A webpage inherited the canceled Save As permission");
+        auto escape = InputEvent::signal(InputEvent::KeyDown);
+        escape.keyCode = KeyCode::Escape;
+        app.onInput(escape);
+        if (!until([&] { return !promptVisible; }) || !waitQuietNoPrompt(250ms) ||
+            reply || !bar.downloads.entries.empty() || fs::exists(dir / "ordinary.bin"))
+            return fail("Canceling a subsequent webpage download left an open transfer");
+        if (!saveAs()) return fail("Missing Save As panel on the next download");
+        const auto chosen = dir / "custom" / "Selected name.bin";
+        fs::create_directories(chosen.parent_path());
+        app.startDownloadOnActiveTab(root + "/direct");
+        auto done = std::exchange(reply, {});
+        done({FileDialogStatus::Accepted, {chosen.string()}, {}});
+        if (!until([&] {
+                return reply || (bar.downloads.entries.size() == 2 &&
+                    std::all_of(bar.downloads.entries.begin(), bar.downloads.entries.end(),
+                                [](const auto& item) { return item.progress == 1.f; }));
+            }, 15s) || reply || !validPayload(chosen) || !validPayload(dir / "direct.bin") ||
+            fs::exists(dir / "attachment.bin") || fs::exists(chosen.parent_path() / "attachment.bin"))
+            return fail("Save As lost the chosen name, opened another panel or changed a concurrent download");
+        if (!contextDownload("/icon-red.png", "Save Image As…") ||
+            !until([&] { return bool(reply); }) || options.mode != FileDialogMode::SaveFile)
+            return fail("Save Image As did not request a file panel");
+        const auto image = chosen.parent_path() / "Renamed image.png";
+        done = std::exchange(reply, {});
+        done({FileDialogStatus::Accepted, {image.string()}, {}});
+        if (!until([&] {
+                const auto& first = bar.downloads.entries.front();
+                return first.progress == 1.f && first.path == image.string();
+            }, 15s) || !fs::is_regular_file(image) || fs::exists(dir / "icon-red.png"))
+            return fail("Save Image As did not honor the selected image path");
+        app.filePanel.reset();
+        return 0;
+    }
+
     // Permission checks under default "Ask" policy (before any "Allow" on 127.0.0.1).
-    auto waitQuietNoPrompt = [&](std::chrono::milliseconds dur) {
-        const auto deadline = std::chrono::steady_clock::now() + dur;
-        return until([&] { return promptVisible || std::chrono::steady_clock::now() >= deadline; }) &&
-               !promptVisible;
-    };
     auto cancelAndClearDownload = [&] {
         if (!bar.downloads.entries.empty()) {
             if (auto cancel = bar.downloads.entries.front().cancel) cancel();
@@ -9406,6 +10219,44 @@ static int exerciseDownloads(SafariumApp& app, Renderer& renderer, const fs::pat
     if (auto cancel = bar.downloads.entries.front().cancel) cancel();
     if (!until([&] { return bar.downloads.entries.front().canceled && bool(bar.downloads.entries.front().retry); }))
         return fail("Canceled direct download did not expose Retry callback");
+    // A rejected restart must not replace the stopped row with a phantom
+    // transfer or let an unrelated download claim that row later.
+    const auto stopped = bar.downloads.entries.front().id;
+    {
+        auto onFirstDownload = [&](uint32_t key) {
+            auto& panel = bar.downloads;
+            panel.toggle();
+            auto e = InputEvent::signal(InputEvent::KeyDown);
+            e.keyCode = KeyCode::Home;
+            panel.input(e);
+            e.keyCode = key;
+            panel.input(e);
+            panel.close();
+        };
+        auto ss = app.settingsStore().siteSettingsForHost("127.0.0.1");
+        ss.downloads = "Deny";
+        app.settingsStore().setSiteSettingsForHost("127.0.0.1", ss);
+        WebEngine::shared().applySettings(app.settingsStore().data());
+        onFirstDownload(KeyCode::Return);
+        if (!waitQuietNoPrompt(150ms) || !bar.downloads.entries.front().canceled)
+            return fail("A denied retry left the stopped row stuck starting");
+        ss.downloads = "Ask";
+        app.settingsStore().setSiteSettingsForHost("127.0.0.1", ss);
+        WebEngine::shared().applySettings(app.settingsStore().data());
+        app.startDownloadOnActiveTab(root + "/named");
+        if (!until(started) || bar.downloads.entries.size() != 2 ||
+            bar.downloads.entries.back().id != stopped || !bar.downloads.entries.back().canceled)
+            return fail("A new download replaced a stopped row after a denied retry");
+        auto cancel = bar.downloads.entries.front().cancel;
+        if (!cancel) return fail("Missing controls on the concurrent download");
+        cancel();
+        if (!until([&] { return bar.downloads.entries.front().canceled; }))
+            return fail("Could not stop the concurrent download");
+        onFirstDownload(KeyCode::ForwardDelete);
+        if (bar.downloads.entries.size() != 1 || bar.downloads.entries.front().id != stopped ||
+            !bar.downloads.entries.front().retry)
+            return fail("Removing another download lost the original retry");
+    }
     bar.downloads.entries.front().retry();
     if (!until([&] {
             return promptVisible ||
@@ -9414,6 +10265,8 @@ static int exerciseDownloads(SafariumApp& app, Renderer& renderer, const fs::pat
         }) ||
         promptVisible)
         return fail("Retry Download showed download prompt under Ask policy");
+    if (bar.downloads.entries.size() != 1 || bar.downloads.entries.front().id == stopped)
+        return fail("A successful retry did not replace the original stopped transfer");
     if (!cancelAndClearDownload()) return fail("Could not clear retried download");
     app.closeTab(1);
 
@@ -9435,33 +10288,11 @@ static int exerciseDownloads(SafariumApp& app, Renderer& renderer, const fs::pat
         return fail("Explicit startDownload showed download prompt under Ask policy");
     if (!cancelAndClearDownload()) return fail("Could not clear explicit startDownload");
 
-    {
-        Json injectArgs;
-        injectArgs["expression"] =
-            "(()=>{const a=document.createElement('a');a.id='dl-ctx';a.href='/direct';"
-            "a.style.cssText='position:fixed;inset:0;display:block;z-index:999999';a.textContent='DL';"
-            "document.body.append(a)})()";
-        app.activeWebSlotForTesting().tab->requestPageInfo("Runtime.evaluate", injectArgs, [](Json) {});
-        if (!waitQuietNoPrompt(150ms)) return fail("Unexpected prompt before the context menu");
-        auto cm = InputEvent::signal(InputEvent::ContextMenu);
-        cm.x = 600.f; cm.y = 400.f;
-        app.onInput(cm);
-        if (!until([&] { return app.isWebContextMenuOpen(); }))
-            return fail("Context menu did not open over download link");
-        DrawList cmDraw;
-        app.buildDrawList(cmDraw, renderer);
-        auto dlItem = std::find_if(cmDraw.texts.begin(), cmDraw.texts.end(),
-                                   [](const auto& t) { return t.text == "Download Linked File"; });
-        if (dlItem == cmDraw.texts.end()) return fail("Missing 'Download Linked File' item in web context menu");
-        pressDownload(InputEvent::MouseDown, {dlItem->x + 10.f, dlItem->y});
-        pressDownload(InputEvent::MouseUp, {dlItem->x + 10.f, dlItem->y});
-        if (!until([&] { return promptVisible || started(); }) || promptVisible)
-            return fail("Context Menu 'Download Linked File' showed download prompt under Ask policy");
-        if (!cancelAndClearDownload()) return fail("Could not clear context-menu download");
-        Json rmArgs;
-        rmArgs["expression"] = "document.getElementById('dl-ctx')?.remove()";
-        app.activeWebSlotForTesting().tab->requestPageInfo("Runtime.evaluate", rmArgs, [](Json) {});
-    }
+    if (!contextDownload("/direct", "Download Linked File"))
+        return fail("Could not invoke Download Linked File");
+    if (!until([&] { return promptVisible || started(); }) || promptVisible)
+        return fail("Context Menu 'Download Linked File' showed download prompt under Ask policy");
+    if (!cancelAndClearDownload()) return fail("Could not clear context-menu download");
 
     // The explicit command must not authorize a later page link to the same URL.
     clickWebLink("/direct");
@@ -9607,8 +10438,8 @@ static int exerciseDownloads(SafariumApp& app, Renderer& renderer, const fs::pat
     panel.draw(ctx, frame, renderer);
     std::vector<std::string> drags, actions;
     bool accept = false;
-    panel.onDragFile = [&](const std::string& path, const Image& icon) {
-        drags.push_back(icon ? path : "");
+    panel.onDragFiles = [&](const std::vector<std::string>& paths, const Image& icon) {
+        drags.push_back(icon && paths.size() == 1 ? paths.front() : "");
         return accept;
     };
     panel.onAction = [&](int, const std::string& action) { actions.push_back(action); };
@@ -9644,13 +10475,14 @@ static int exerciseDownloads(SafariumApp& app, Renderer& renderer, const fs::pat
         if (state == 3) row.path.clear();
         pointer(InputEvent::MouseDown, 250);
         if (state == 4) row = panel.entries.back();
-        pointer(InputEvent::MouseMove, 270);
+        pointer(InputEvent::MouseMove, 20);
         pointer(InputEvent::MouseUp, 270);
         row = first;
     }
     if (!drags.empty()) return fail("Unavailable or replaced download started a drag");
     pointer(InputEvent::MouseDown, 250);
     pointer(InputEvent::MouseMove, 260);
+    pointer(InputEvent::MouseMove, 20);
     pointer(InputEvent::MouseMove, 270);
     pointer(InputEvent::MouseUp, 270, 2);
     if (drags != std::vector<std::string>{first.path} || actions.size() != 2 || !panel.isOpen())
@@ -10145,6 +10977,281 @@ static int exerciseMenuDismissal(const fs::path& shots) {
 
 void sendFavoriteOptionFlags(bool held);
 
+static bool checkNarrowSidebar(Renderer& renderer, const fs::path& shots) {
+    constexpr float width = Metrics::kWindowMinW, height = Metrics::kWindowMinH;
+    renderer.resize(width * 2, height * 2, 2);
+    WebEngine::shared().enableMockFallback();
+    bool gridFits = true, titleFits = true, promptFits = true;
+    for (std::string mode : {"compact", "separate", "vertical"}) {
+        SafariumApp browser(false);
+        browser.settingsStore().data().tabLayout = mode;
+        browser.setViewport(width, height);
+        browser.setReducedMotion(false);
+        browser.onInput(InputEvent::signal(InputEvent::FocusGained));
+        auto& bar = browser.toolbar();
+        for (int i = 0; i < 8; ++i) {
+            auto& tab = bar.tabs[bar.selected];
+            tab.title = "Reference number " + std::to_string(i);
+            tab.address = "https://books.example/" + std::to_string(i);
+            bar.newTab();
+        }
+        browser.setSidebarMode(SidebarMode::Tabs);
+        browser.toggleMuteTab(1);
+        DrawList frame;
+        auto draw = [&] {
+            browser.tick(1.f / 60);
+            browser.buildDrawList(frame, renderer);
+        };
+        auto capture = [&](const char* name) {
+            const auto path = shots / (mode + "-" + name + ".png");
+            return renderer.captureNextFrameToPNG(path.string()) && renderer.renderImmediate(frame, true);
+        };
+        // The visible tile centers must track the actual hit boxes for the current
+        // pane width. A second easing curve here clips columns on open and crowds
+        // them together on close, even though the settled screenshot looks fine.
+        auto checkRow = [&] {
+            auto header = std::find_if(frame.texts.begin(), frame.texts.end(), [](const auto& t) {
+                return t.text == "Favorites" && t.sizePt == 20;
+            });
+            if (header == frame.texts.end()) return false;
+            const float scale = std::min(Metrics::kStartColumnW, header->clipRect.z - 48) / Metrics::kStartColumnW;
+            int count = 0;
+            for (const auto& t : frame.texts) {
+                if (!t.toolbarCoverage || t.sizePt != 11 || t.y < header->y + 90 || t.y > header->y + 130) continue;
+                const float expected = header->x + (Metrics::kFavCellW * .5f +
+                    count * (Metrics::kFavCellW + Metrics::kFavColGap)) * scale;
+                if (std::abs(t.x - expected) > .65f) return false;
+                if (++count == Metrics::kFavCols) return true;
+            }
+            return false;
+        };
+        for (int i = 0; i < 40; ++i) draw();
+        for (bool open : {true, false, true}) {
+            browser.setSidebarOpen(open);
+            for (int i = 0; i < 8; ++i) {
+                draw();
+                if (!checkRow()) gridFits = false;
+            }
+            if (!capture(open ? "opening" : "closing")) return false;
+        }
+        for (int i = 0; i < 30; ++i) draw();
+        const auto pointer = [&](float x, float y) {
+            auto ev = InputEvent::signal(InputEvent::MouseMove);
+            ev.x = x; ev.y = y; browser.onInput(ev);
+        };
+        pointer(90, 100);
+        draw();
+        auto fits = [&](const auto& t) {
+            return renderer.measureTextWidth(t.text, t.sizePt, t.weight) * t.drawScale <= t.clipRect.z + .1f;
+        };
+        for (float row : {100.f, 132.f}) {
+            if (std::none_of(frame.texts.begin(), frame.texts.end(), [&](const auto& t) {
+                return t.text.starts_with("Ref") && t.text.ends_with("…") && t.y == row && fits(t);
+            })) titleFits = false;
+        }
+        if (!capture("sidebar")) return false;
+        for (bool active : {true, false}) {
+            if (!active) browser.onInput(InputEvent::signal(InputEvent::FocusLost));
+            for (int i = 0; i < 20; ++i) draw();
+            if (mode == "compact" && std::none_of(frame.texts.begin(), frame.texts.end(), [&](const auto& t) {
+                return t.text.starts_with("Search") && t.text.ends_with("…") && t.y < 50 && fits(t);
+            })) promptFits = false;
+        }
+        browser.setReducedMotion(true);
+        browser.setSidebarOpen(false);
+        draw();
+        if (!checkRow()) gridFits = false;
+
+        // The address panel has a separate six-column grid. A resize must
+        // update the rightmost icon on the first frame in either direction.
+        browser.setReducedMotion(false);
+        browser.onInput(InputEvent::signal(InputEvent::FocusGained));
+        browser.setViewport(1200, 700);
+        browser.setSidebarOpen(true, true);
+        browser.navigateActiveTab("https://example.org/");
+        for (int i = 0; i < 40; ++i) draw();
+        bar.focusAddress();
+        for (int i = 0; i < 40; ++i) draw();
+        for (float paneWidth : {width, 1200.f}) {
+            browser.setViewport(paneWidth, 700);
+            draw();
+            int count = 0;
+            for (const auto& t : frame.texts) {
+                if (!t.toolbarCoverage || t.sizePt != 10.75f) continue;
+                if (++count == 6) {
+                    // 38 pt inset and half of the 66 pt icon.
+                    if (std::abs(t.x - (bar.addressPanel().right() - 71)) > .65f) {
+                        std::cerr << mode << ": address favorites lagged the panel resize\n";
+                        return false;
+                    }
+                    break;
+                }
+            }
+            if (count != 6) return false;
+            for (int i = 0; i < 30; ++i) draw();
+        }
+    }
+    if (!gridFits) std::cerr << "Favorites shifted away from their slots during a sidebar slide\n";
+    if (!titleFits) std::cerr << "A sidebar tab title was clipped before its ellipsis\n";
+    if (!promptFits) std::cerr << "A compact address prompt overran its clip\n";
+    return gridFits && titleFits && promptFits;
+}
+
+static bool checkFavoriteExpansion(Renderer& renderer, const fs::path& shots) {
+    bool ok = true;
+    for (bool panel : {false, true}) {
+        SafariumApp browser(false);
+        browser.setViewport(1200, 740);
+        renderer.resize(2400, 1480, 2);
+        browser.setReducedMotion(false);
+        browser.onInput(InputEvent::signal(InputEvent::FocusGained));
+        browser.historyStore().recordVisit("https://stories.example/first", "First story");
+        browser.syncStoresToUi();
+        DrawList frame;
+        auto draw = [&] {
+            browser.tick(1.f / 60);
+            browser.buildDrawList(frame, renderer);
+        };
+        auto label = [&](const char* text) -> Vec2 {
+            for (const auto& t : frame.texts) if (t.text == text && t.y > 60) return {t.x, t.y};
+            return {-1, -1};
+        };
+        auto click = [&](Vec2 point) {
+            for (auto type : {InputEvent::MouseDown, InputEvent::MouseUp}) {
+                auto e = InputEvent::signal(type);
+                e.x = point.x; e.y = point.y;
+                browser.onInput(e);
+            }
+        };
+        auto& bar = browser.toolbar();
+        if (panel) {
+            browser.navigateActiveTab("https://example.org/");
+            for (int i = 0; i < 45; ++i) draw();
+            bar.focusAddress();
+        } else browser.onInput(InputEvent::signal(InputEvent::Cancel));
+        for (int i = 0; i < 45; ++i) draw();
+        const std::string name = panel ? "address" : "start";
+        const auto collapsed = label("Recently Viewed");
+        const auto original = bar.tabs[bar.selected].address;
+        if (collapsed.x < 0 || label("Show All").x < 0) return false;
+        bool crossed = false;
+        for (bool expand : {true, false}) {
+            const auto toggle = label(expand ? "Show All" : "Show Less");
+            if (toggle.x < 0) return false;
+            click(toggle + Vec2{-14, 0});
+            for (int i = 0; i < 21; ++i) {
+                draw();
+                const float heading = label("Recently Viewed").y;
+                if (heading < 0) return false;
+                for (const auto& t : frame.texts) {
+                    if (t.toolbarCoverage && t.sizePt == (panel ? 10.75f : 11.f) &&
+                        t.color.w > .01f && std::min(t.y + 6, t.clipRect.y + t.clipRect.w) > heading - 10)
+                        crossed = true;
+                }
+                if (i == 1) {
+                    const auto file = shots / (name + (expand ? "-expanding.png" : "-collapsing.png"));
+                    if (!renderer.captureNextFrameToPNG(file.string()) || !renderer.renderImmediate(frame, true)) return false;
+                }
+            }
+            if (expand != (label("Recently Viewed").y > collapsed.y + 1)) return false;
+        }
+        if (crossed) {
+            std::cerr << name << ": overflow favorites painted over the next section\n";
+            ok = false;
+        }
+        click(label("Show All") + Vec2{-14, 0});
+        draw();
+        click(label("Recently Viewed") + Vec2{36, 0});
+        if (bar.tabs[bar.selected].address != original || bar.editing() != panel) {
+            std::cerr << name << ": a hidden favorite intercepted the next heading\n";
+            ok = false;
+        }
+    }
+    renderer.resize(2400, 1400, 2);
+    return ok;
+}
+
+// Click the rendered tile before the reorder finishes. Its destination can
+// still be occupied by a different icon, especially on the first frame of Escape.
+static bool checkMovingFavoriteTargets(Renderer& renderer, const fs::path& shots) {
+    using E = InputEvent;
+    bool ok = true;
+    for (bool panel : {false, true}) for (bool remove : {false, true}) {
+        SafariumApp browser(false);
+        browser.setViewport(1200, 700);
+        browser.setReducedMotion(false);
+        browser.onInput(E::signal(E::FocusGained));
+        auto& bar = browser.toolbar();
+        auto& store = browser.bookmarksStore();
+        const auto before = store.inFolder("Favorites");
+        if (before.size() < 4) return false;
+        DrawList frame;
+        auto draw = [&](int frames) {
+            for (int n = 0; n < frames; ++n) {
+                browser.tick(1.f / 60);
+                browser.buildDrawList(frame, renderer);
+            }
+        };
+        auto send = [&](E::Type type, Vec2 p) {
+            auto e = E::signal(type);
+            e.x = p.x; e.y = p.y; e.alt = remove;
+            if (type == E::KeyDown) e.keyCode = KeyCode::Escape;
+            browser.onInput(e);
+        };
+        auto center = [&](size_t i) -> Vec2 {
+            for (const auto& t : frame.texts) {
+                if (t.toolbarCoverage && t.text == before[i].title && t.y > 75 && t.y < 245)
+                    return {t.x, t.y - (panel ? 46.5f : 50.f)};
+            }
+            return {-1, -1};
+        };
+        if (panel) {
+            browser.navigateActiveTab("https://example.org/");
+            draw(45);
+            bar.focusAddress();
+        } else browser.onInput(E::signal(E::Cancel));
+        draw(45);
+        send(E::MouseMove, {30, 340});
+        draw(18);
+        const auto source = center(0), destination = center(3);
+        if (source.x < 0 || destination.x <= source.x) return false;
+        const bool cancel = remove && !panel;
+        send(E::MouseDown, source);
+        send(E::MouseMove, destination);
+        draw(cancel ? 20 : 1);
+        if (cancel) send(E::KeyDown, destination);
+        send(E::MouseUp, destination);
+        draw(1);
+        const int index = cancel ? 2 : 1;
+        Vec2 point = center(index);
+        if (point.x < 0) return false;
+        const std::string name = std::string(panel ? "address" : "start") + (remove ? "-badge" : "-open");
+        if (!renderer.captureNextFrameToPNG((shots / (name + "-returning.png")).string()) ||
+            !renderer.renderImmediate(frame, true)) return false;
+        if (remove) {
+            const float inset = panel ? 27.f : 30.f;
+            const auto mark = std::find_if(frame.texts.begin(), frame.texts.end(), [&](const auto& t) {
+                return t.text == "sf:xmark" && t.sizePt == 9 &&
+                    std::hypot(t.x - point.x + inset, t.y - point.y + inset) < 5.f;
+            });
+            if (mark == frame.texts.end()) return false;
+            point = {mark->x, mark->y};
+        }
+        const auto original = bar.tabs[bar.selected].address;
+        send(E::MouseDown, point);
+        send(E::MouseUp, point);
+        draw(30);
+        const auto after = store.inFolder("Favorites");
+        if (bar.tabs[bar.selected].address != (remove ? original : before[index].url) ||
+            after.size() != before.size() - size_t(remove) ||
+            (remove && store.isBookmarked(before[index].url))) {
+            std::cerr << name << ": click during reflow did not target the visible favorite\n";
+            ok = false;
+        }
+    }
+    return ok;
+}
+
 static int exerciseFavoriteMotion(const fs::path& shots) {
     fs::create_directories(shots);
     SafariumApp app(false);
@@ -10152,6 +11259,7 @@ static int exerciseFavoriteMotion(const fs::path& shots) {
     app.bookmarksStore().addBookmark("Beta", "https://beta.example/", "Favorites");
     app.syncStoresToUi();
     return runHeadlessSession(app, 2, [&](Renderer& renderer) {
+        if (!checkNarrowSidebar(renderer, shots)) return 1;
         app.setViewport(1200, 700);
         app.setReducedMotion(false);
         app.onInput(InputEvent::signal(InputEvent::FocusGained));
@@ -10251,7 +11359,8 @@ static int exerciseFavoriteMotion(const fs::path& shots) {
             app.setReducedMotion(false);
             app.onInput(InputEvent::signal(InputEvent::FocusGained));
         }
-        return 0;
+        if (!checkFavoriteExpansion(renderer, shots)) return fail("Favorite expansion failed");
+        return checkMovingFavoriteTargets(renderer, shots) ? 0 : 1;
     });
 }
 
@@ -10816,13 +11925,43 @@ static bool exerciseDescribedEditorVisual(const fs::path& shotDir) {
             if (!bar.tabs[home].address.empty() || label("First open tab").x >= 0)
                 return fail("Releasing the tab count over its card activated it");
             click(tabsPill);
-            if (label("First open tab").y < tabsPill.y + 11 || label("Second open tab").x < 0 || !capture("recent-tabs.png"))
-                return fail("Recently Viewed did not open both matching tabs");
-            escape();
-            if (label("First open tab").x >= 0 || bar.selected != home) return fail("Escape activated a recent tab");
-            click(tabsPill);
-            click(label("Second open tab"));
-            if (bar.selected != 1 || !bar.tabs[home].address.empty()) return fail("Tab picker did not reuse the selected slot");
+            if (mainText("First open tab").x < 0 || mainText("Second open tab").x < 0 ||
+                mainText("Open All").x < 0 || !capture("recent-tabs.png"))
+                return fail("Recently Viewed detail view did not open both matching tabs");
+            // Check ... menu shows Open in Tab Group and Hide Topic
+            Vec2 moreBtn{-1, -1};
+            for (const auto& t : frame.texts)
+                if (t.tier == 0 && t.text == "sf:ellipsis.circle") moreBtn = {t.x, t.y};
+            if (moreBtn.x < 0) return fail("Missing more (...) button in Recently Viewed detail view");
+            click(moreBtn);
+            if (label("Open in Tab Group").x < 0 || label("Hide Topic").x < 0 || !capture("recent-tabs-menu.png"))
+                return fail("Recently Viewed detail more menu missing Open in Tab Group or Hide Topic");
+            escape(); // closes menu only
+            if (label("Hide Topic").x >= 0 || mainText("First open tab").x < 0)
+                return fail("First Escape did not close only the more menu");
+            escape(); // pops detail view smoothly
+            if (mainText("First open tab").x >= 0 || bar.selected != home)
+                return fail("Escape did not return to Start Page overview");
+            // Verify smooth mid-transition frame (reduced motion off)
+            app.setReducedMotion(false);
+            point(InputEvent::MouseDown, tabsPill);
+            point(InputEvent::MouseUp, tabsPill);
+            app.tick(0.06f);
+            frame = {};
+            app.buildDrawList(frame, renderer);
+            if (!capture("recent-tabs-mid.png")) return fail("Failed to capture mid-transition frame");
+            // Both overview ("Recently Viewed") and detail ("Open All") should cross-animate smoothly.
+            float overviewAlpha = -1.f, detailAlpha = -1.f;
+            for (const auto& t : frame.texts) {
+                if (t.tier == 0 && t.text == "Recently Viewed") overviewAlpha = t.color.w;
+                if (t.tier == 0 && t.text == "Open All") detailAlpha = t.color.w;
+            }
+            if (!(overviewAlpha > 0.05f && overviewAlpha < 0.95f && detailAlpha > 0.05f && detailAlpha < 0.95f))
+                return fail("Start Page detail transition was abrupt instead of smoothly cross-animating");
+            settle();
+            click(mainText("Second open tab"));
+            if (bar.selected != 1 || !bar.tabs[home].address.empty())
+                return fail("Detail card did not switch to the live tab");
             app.selectTab(home);
             bar.tabs[1] = originalSecond;
             settle();
@@ -10834,15 +11973,28 @@ static bool exerciseDescribedEditorVisual(const fs::path& shotDir) {
             settle();
             bar.focusAddress();
             settle();
-            Vec2 addressPill{-1, -1};
-            for (const auto& t : frame.texts)
-                if (t.text == "1 Tab" && bar.addressPanel().contains({t.x, t.y}) && t.tier != 0)
-                    addressPill = {t.x, t.y};
+            auto panelText = [&](std::string_view text) {
+                for (const auto& t : frame.texts)
+                    if (t.text == text && bar.addressPanel().contains({t.x, t.y}) && t.tier != 0)
+                        return Vec2{t.x, t.y};
+                return Vec2{-1, -1};
+            };
+            Vec2 addressPill = panelText("1 Tab");
             if (addressPill.x < 0) return fail("Missing Recently Viewed count in address panel");
             click(addressPill);
-            if (label("First open tab").x < 0 || !capture("recent-address.png")) return fail("Address panel tab picker did not open");
-            click(label("First open tab"));
-            if (bar.selected != 0 || bar.editing()) return fail("Address panel did not switch to the live tab");
+            if (panelText("First open tab").x < 0 || panelText("Open All").x < 0 || !capture("recent-address.png"))
+                return fail("Address panel detail view did not open");
+            escape(); // pops detail view inside address popover without closing popover
+            if (!bar.editing() || panelText("1 Tab").x < 0)
+                return fail("Escape in address detail view did not return to address popover overview");
+            const Vec2 booksCard = panelText("books.example");
+            if (booksCard.x < 0) return fail("Missing books.example card in address popover after Escape");
+            click(booksCard);
+            const Vec2 firstCardPt = panelText("First open tab");
+            if (firstCardPt.x < 0) return fail("Clicking books.example card body did not open its detail view");
+            click(firstCardPt);
+            if (bar.selected != 0 || bar.editing())
+                return fail("Address panel detail card did not switch to the live tab");
             app.setDarkMode(false, true);
             app.selectTab(home);
             bar.tabs[0] = originalFirst;
@@ -10850,7 +12002,7 @@ static bool exerciseDescribedEditorVisual(const fs::path& shotDir) {
             settle();
             if (mainText("2 Pages").x < 0) return fail("History was labeled as live tabs");
             click(mainText("2 Pages"));
-            if (label("First").x < 0 || label("Last").x < 0) return fail("Recent history menu lost a page");
+            if (mainText("First").x < 0 || mainText("Last").x < 0) return fail("Recent history detail lost a page");
             escape();
             for (int i = 0; i < 13; ++i)
                 history.recordVisit("https://archive.example/" + std::to_string(i), "Archive " + std::to_string(i));
@@ -10858,9 +12010,9 @@ static bool exerciseDescribedEditorVisual(const fs::path& shotDir) {
             settle();
             if (mainText("13 Pages").x < 0) return fail("Recently Viewed capped the count at twelve");
             click(mainText("13 Pages"));
-            if (label("Archive 0").x < 0 || label("Archive 12").x < 0) return fail("Recent list truncated history");
-            click(label("Archive 0"));
-            if (bar.tabs[home].address != "https://archive.example/0") return fail("Recent history picked the wrong page");
+            if (mainText("Archive 0").x < 0 || mainText("Archive 12").x < 0) return fail("Recent detail list truncated history");
+            click(mainText("Archive 0"));
+            if (bar.tabs[home].address != "https://archive.example/0") return fail("Recent detail card picked the wrong page");
             app.navigateActiveTab("");
             history.clearSince(0);
             history.recordVisit("https://books.example/one", "First");
@@ -11156,20 +12308,499 @@ static int exerciseSettingsPreviews(const fs::path& dir, const fs::path& shots) 
         click(titles);
         prefs->setDarkMode(true, true);
         if (!capture(draw(tabsHeight), "tabs-dark.png")) return fail("Could not render dark Tabs settings");
+        prefs->setSettingsTab(1);
+        prefs->setDarkMode(false, true);
+        auto search = draw(414);
+        if (label(search, "Suggestion layout:").y < 0 || !capture(search, "search.png"))
+            return fail("Search pane is missing the layout picker");
+        click(label(search, "Default"));
+        auto menu = draw(414);
+        auto goldenGate = label(menu, "GoldenGate");
+        if (goldenGate.y < 0) return fail("Layout popup did not open");
+        click(goldenGate);
+        if (!app.settingsStore().data().goldenGateSuggestionLayout || !BrowserSettingsStore().data().goldenGateSuggestionLayout)
+            return fail("GoldenGate suggestion layout did not persist");
+        prefs->setDarkMode(true, true);
+        if (!capture(draw(414), "search-dark.png")) return fail("Cannot capture dark Search settings");
+
+        // Reproduce a title-only prefix and a second, lower-ranked history result.
+        SafariumApp browser(false);
+        browser.setViewport(1076, 800);
+        browser.onInput(InputEvent::signal(InputEvent::FocusGained));
+        browser.historyStore().recordVisit("https://example.org/notes", "Notes about Desk");
+        browser.historyStore().recordVisit("https://hub.example/team", "Desk (Team) / Hub");
+        for (auto query : {"desk hub", "desktop", "desks", "desk plans", "desk setup"})
+            browser.browserProfile()->suggestionUsage.recordSearchSelection("desk", query, false);
+        browser.browserProfile()->suggestionUsage.recordURLSelection("desk", "https://hub.example/team", "Desk (Team) / Hub", false);
+        auto& bar = browser.toolbar();
+        bar.focusAddress();
+        const auto emptyWidth = bar.addressPanel().w;
+        auto type = InputEvent::signal(InputEvent::KeyDown);
+        type.text = "desk";
+        browser.onInput(type);
+        auto render = [&](SafariumApp& window) {
+            for (int i = 0; i < 30; ++i) window.tick(1.f / 60);
+            DrawList frame;
+            window.buildDrawList(frame, renderer);
+            return frame;
+        };
+        for (bool dark : {false, true}) {
+            browser.setDarkMode(dark, true);
+            auto frame = render(browser);
+            const auto box = bar.addressPanel();
+            const auto title = label(frame, "Desk (Team) / Hub");
+            if (!capture(frame, dark ? "suggestions-dark.png" : "suggestions.png") ||
+                box.w != 438 || box.h != 408 || std::abs(title.x - box.x - 56) > .1f ||
+                std::abs(title.y - box.y - 21) > .1f || label(frame, "Bookmarks and History").y < 0 ||
+                bar.addressEditorText() != "desk (Team) / Hub" || bar.addressSelectionStart() != 4 ||
+                bar.addressCompletion.suffix != " — hub.example/team")
+                return fail("Incorrect GoldenGate suggestion sizing, grouping or title completion");
+        }
+        browser.setViewport(Metrics::kWindowMinW, Metrics::kWindowMinH);
+        render(browser);
+        auto arrow = InputEvent::signal(InputEvent::KeyDown);
+        arrow.keyCode = KeyCode::DownArrow;
+        for (int i = 0; i < 7; ++i) browser.onInput(arrow);
+        render(browser);
+        if (bar.addressPanel().bottom() > Metrics::kWindowMinH - 12 || bar.addressPanelScrollY() < 1)
+            return fail("Short suggestion list did not scroll to the last result");
+        arrow.keyCode = KeyCode::Escape;
+        browser.onInput(arrow);
+        browser.setViewport(1076, 800);
+        // Fill the learned-search quota. Hidden rows must leave space for history.
+        for (auto query : {"desk notes", "desk news", "desk schedule"})
+            browser.browserProfile()->suggestionUsage.recordSearchSelection("desk", query, false);
+        browser.settingsStore().data().includeSearchSuggestions = false;
+        bar.focusAddress();
+        browser.onInput(type);
+        const auto local = render(browser);
+        if (label(local, "Notes about Desk").y < 0 || label(local, "Google Suggestions").y >= 0)
+            return fail("Hidden search suggestions displaced visible history");
+        browser.onInput(arrow);
+        browser.settingsStore().data().includeSearchSuggestions = true;
+        bar.focusAddress();
+        if (bar.addressPanel().w != emptyWidth) return fail("New layout resized the Favorites panel");
+        type.text = "quartz";
+        browser.onInput(type);
+        for (bool dark : {false, true}) {
+            browser.setDarkMode(dark, true);
+            const auto frame = render(browser);
+            const auto panel = bar.addressPanel();
+            if (!capture(frame, dark ? "goldengate-single-dark.png" : "goldengate-single.png") ||
+                panel.h != 76 || std::abs(label(frame, "Google Suggestions").y - panel.y - 14) > .1f ||
+                std::none_of(frame.texts.begin(), frame.texts.end(), [&](const auto& t) {
+                    return t.tier == 2 && t.text == "quartz" && std::abs(t.y - panel.y - 48) < .1f;
+                }))
+                return fail("First GoldenGate section reserved space for a preceding row");
+        }
+        browser.onInput(arrow);
+        bar.focusAddress();
+        browser.settingsStore().data().goldenGateSuggestionLayout = false;
+        browser.onInput(type);
+        if (bar.addressPanel().w != emptyWidth) return fail("Default suggestion width changed");
+
+        SafariumApp privateWindow(true);
+        privateWindow.onInput(InputEvent::signal(InputEvent::FocusGained));
+        for (int width : {1200, int(Metrics::kWindowMinW)}) {
+            privateWindow.setViewport(width, 800);
+            privateWindow.setSidebarOpen(width < 1200, true);
+            const auto frame = render(privateWindow);
+            const auto heading = label(frame, "Private Browsing");
+            const auto lastLine = std::find_if(frame.texts.begin(), frame.texts.end(),
+                [](const auto& t) { return t.text.ends_with("information."); });
+            if (!capture(frame, width == 1200 ? "private.png" : "private-narrow.png") ||
+                lastLine == frame.texts.end() || lastLine->y >= label(frame, "Favorites").y - 24 ||
+                std::none_of(frame.backdropRects.begin(), frame.backdropRects.end(), [&](const auto& r) {
+                    return r.fillColor == Vec4::hex(0x343434) && r.y < heading.y && r.y + r.h > lastLine->y + 8;
+                })) return fail("Private Browsing card did not fit the complete notice");
+        }
+        privateWindow.setViewport(1200, 800);
+        privateWindow.setSidebarOpen(false, true);
+        privateWindow.onInput(InputEvent::signal(InputEvent::FocusLost));
+        const auto inactive = render(privateWindow);
+        const auto prompt = label(inactive, "Search or enter website name");
+        if (std::abs(prompt.y - 25.5f) > 1 || !capture(inactive, "address-prompt.png"))
+            return fail("Inactive private address prompt is missing or misaligned");
+
+        for (auto mode : {"compact", "separate", "vertical"}) {
+            BrowserToolbar field;
+            field.tabLayout = mode;
+            field.privateMode = true;
+            field.tabs = {{"Start Page", ""}};
+            field.layout(1200, 800);
+            for (bool focused : {false, true}) {
+                field.input(InputEvent::signal(focused ? InputEvent::FocusGained : InputEvent::FocusLost));
+                if (focused) field.focusAddress();
+                for (int i = 0; i < 40; ++i) field.tick(1.f / 60);
+                ElementContext appearance{};
+                appearance.vpW = 1200;
+                appearance.vpH = 800;
+                DrawList frame;
+                frame.backdrop.viewportW = 1200;
+                frame.backdrop.viewportH = appearance.vpH;
+                field.draw(appearance, frame, renderer);
+                if (std::none_of(frame.texts.begin(), frame.texts.end(), [&](const auto& t) {
+                    return t.text == "Search or enter website name" && t.weight == FontWeight::Semibold &&
+                           t.sizePt == 13 && std::abs(renderer.measureTextWidth(t.text, t.sizePt, t.weight) * t.drawScale -
+                               renderer.measureTextWidth(t.text, 13, FontWeight::Regular)) < .1f;
+                })) return fail("Unexpected address placeholder font or width");
+            }
+        }
+
+        DownloadPopover downloads;
+        for (auto name : {"Notes.txt", "Example.pdf"}) {
+            DownloadPopover::Entry entry;
+            entry.name = name;
+            entry.path = (dir / name).string();
+            entry.detail = "124 KB";
+            downloads.entries.push_back(entry);
+        }
+        downloads.toggle();
+        downloads.layout({350, 36}, 700, 350);
+        ElementContext ctx{};
+        ctx.vpW = 700;
+        ctx.vpH = 350;
+        int exports = 0;
+        downloads.onDragFiles = [&](const auto&, const auto&) { ++exports; return true; };
+        auto downloadFrame = [&](int frames) {
+            for (int i = 0; i < frames; ++i) downloads.tick(1.f / 60, ctx.reducedMotion);
+            DrawList frame;
+            frame.backdrop.viewportW = ctx.vpW;
+            frame.backdrop.viewportH = ctx.vpH;
+            downloads.draw(ctx, frame, renderer);
+            return frame;
+        };
+        downloadFrame(60);
+        const auto box = downloads.bounds();
+        auto dragEvent = [&](InputEvent::Type type, float dx, float dy) {
+            auto event = InputEvent::signal(type);
+            event.x = box.center().x + dx;
+            event.y = box.y + 72 + dy;
+            if (type == InputEvent::KeyDown) event.keyCode = KeyCode::Escape;
+            downloads.input(event);
+        };
+        dragEvent(InputEvent::MouseDown, 0, 0);
+        auto rest = downloadFrame(1);
+        const auto home = label(rest, "Notes.txt");
+        dragEvent(InputEvent::MouseMove, 85, 40);
+        auto held = downloadFrame(18);
+        auto lifted = label(held, "Notes.txt");
+        if (exports || !downloads.isOpen() || std::abs(lifted.x - home.x - 85) > 5 ||
+            std::abs(lifted.y - home.y - 40) > 2 ||
+            std::none_of(held.uiOverlayRects.begin(), held.uiOverlayRects.end(), [&](const auto& r) {
+                return r.w > box.w - 20 && r.h > 52 && r.radius > 13 && std::abs(r.x + r.w / 2 - box.center().x - 85) < 1;
+            }) || !capture(held, "download-lift.png")) return fail("Download did not lift as a complete selected row");
+        dragEvent(InputEvent::MouseUp, 85, 40);
+        auto returning = downloadFrame(3);
+        float mid = label(returning, "Notes.txt").x;
+        if (mid <= home.x || mid >= lifted.x || !capture(returning, "download-return.png"))
+            return fail("Download row jumped on release");
+        dragEvent(InputEvent::MouseDown, 0, 0);
+        dragEvent(InputEvent::MouseMove, 15, 2);
+        dragEvent(InputEvent::KeyDown, 0, 0);
+        dragEvent(InputEvent::MouseMove, -box.w, 0);
+        if (exports || !downloads.isOpen() || std::abs(label(downloadFrame(60), "Notes.txt").x - home.x) > .1f)
+            return fail("Escape did not return the lifted row");
+        ctx.darkMode = ctx.reducedMotion = true;
+        dragEvent(InputEvent::MouseDown, 0, 0);
+        dragEvent(InputEvent::MouseMove, -105, 25);
+        auto reduced = downloadFrame(1);
+        if (exports || std::abs(label(reduced, "Notes.txt").x - home.x + 107) > .1f ||
+            !capture(reduced, "download-reduced.png")) return fail("Reduced motion lost the dragged row");
+        dragEvent(InputEvent::MouseMove, -box.w / 2 - 1, 25);
+        if (exports != 1 || downloads.isOpen()) return fail("Panel exit did not hand off the file");
+
+        // Resizing the child window can briefly stretch its previous frame
+        // even when the rendered Downloads bounds are identical.
+        downloads.toggle();
+        downloads.layout({665, 46}, ctx.vpW, ctx.vpH);
+        ctx.darkMode = ctx.reducedMotion = false;
+        auto detachedFrame = [&](int frames) {
+            for (int i = 0; i < frames; ++i) downloads.tick(1.f / 60, ctx.reducedMotion);
+            DrawList parent, popup;
+            parent.popupTarget = &popup;
+            parent.popupRoom = 480;
+            downloads.draw(ctx, parent, renderer);
+            popup.backdrop.viewportW = 1100;
+            popup.backdrop.viewportH = ctx.vpH;
+            return popup;
+        };
+        const auto initialPopup = detachedFrame(60);
+        const auto initialArea = initialPopup.popupFrame;
+        const auto anchor = downloads.bounds();
+        const auto second = label(initialPopup, "Example.pdf");
+        auto atSecond = [&](InputEvent::Type type, float dx, float dy) {
+            auto event = InputEvent::signal(type);
+            event.x = anchor.center().x + dx;
+            event.y = anchor.y + 124 + dy;
+            downloads.input(event);
+        };
+        auto anchored = [&](const DrawList& popup) {
+            return initialArea.w > 0 && popup.popupFrame.y >= 0 &&
+                   popup.popupFrame.x == initialArea.x && popup.popupFrame.w == initialArea.w &&
+                   popup.popupFrame.y == initialArea.y && popup.popupFrame.h == initialArea.h &&
+                   label(popup, "Downloads").x == label(initialPopup, "Downloads").x &&
+                   label(popup, "Downloads").y == label(initialPopup, "Downloads").y &&
+                   label(popup, "Notes.txt").y == label(initialPopup, "Notes.txt").y;
+        };
+        atSecond(InputEvent::MouseDown, 0, 0);
+        atSecond(InputEvent::MouseMove, -110, -55);
+        if (!anchored(detachedFrame(1))) return fail("Detached Downloads shifted during pickup");
+        const auto drag = detachedFrame(20);
+        if (!anchored(drag) || std::abs(label(drag, "Example.pdf").y - second.y + 55) > 1 ||
+            !capture(drag, "downloads-detached.png")) return fail("Detached drag lost the cursor");
+        atSecond(InputEvent::MouseUp, -110, -55);
+        if (!anchored(detachedFrame(3)) || !anchored(detachedFrame(60)) || exports != 1)
+            return fail("Detached Downloads jumped on release");
+        atSecond(InputEvent::MouseDown, 0, 0);
+        atSecond(InputEvent::MouseMove, 100, -20);
+        if (!anchored(detachedFrame(4))) return fail("Rightward drag resized the child panel");
+        dragEvent(InputEvent::KeyDown, 0, 0);
+        if (!anchored(detachedFrame(1)) || !anchored(detachedFrame(60)) || !downloads.isOpen() || exports != 1)
+            return fail("Cancelling a drag moved or closed the child panel");
+        ctx.reducedMotion = true;
+        atSecond(InputEvent::MouseDown, 0, 0);
+        atSecond(InputEvent::MouseMove, 65, -38);
+        if (!anchored(detachedFrame(1))) return fail("Reduced motion moved the child panel");
+        atSecond(InputEvent::MouseMove, -anchor.w / 2 - 1, 0);
+        if (exports != 2 || downloads.isOpen()) return fail("Detached drag failed at the panel edge");
+#ifdef __APPLE__
+        if (!safarium::macVerifyNowPlayingArtworkReplacement())
+            return fail("Now Playing fallback kept the Chromium logo");
+#endif
+        // A profile name can fill the pill, the settings list and the
+        // Favorites column very differently. Keep each control's space.
+        auto& profiles = app.browserProfile()->profiles;
+        const std::string fullName = "Product Engineering Planning and Research Group";
+        const auto product = profiles.createProfile(fullName, "sf:briefcase.fill", 0x487acf, "Favorites");
+        const auto empty = profiles.createProfile("International Design and Development Committee",
+                                                  "sf:briefcase.fill", 0x487acf, "Empty");
+        const std::string unbroken = "WORLDWIDEWEBMOBILEWINDOWSWORKSPACEMANAGEMENT";
+        const auto longId = profiles.createProfile(unbroken, "sf:briefcase.fill", 0x487acf, "Favorites");
+        if (product.empty() || empty.empty() || longId.empty()) return fail("Could not create long profile names");
+        auto fits = [&](const DrawList& list, const char* prefix, const char* suffix, float width) {
+            return std::any_of(list.texts.begin(), list.texts.end(), [&](const auto& t) {
+                return t.text.starts_with(prefix) && t.text.ends_with(suffix) &&
+                       renderer.measureTextWidth(t.text, t.sizePt, t.weight) <= width;
+            });
+        };
+        app.onInput(InputEvent::signal(InputEvent::FocusGained));
+        auto startFor = [&](const std::string& id, float width) {
+            app.setActiveProfile(id);
+            app.syncStoresToUi();
+            app.onInput(InputEvent::signal(InputEvent::Cancel));
+            app.setViewport(width, 520);
+            app.setSidebarOpen(width == Metrics::kWindowMinW, true);
+            render(app);
+            return render(app);
+        };
+        constexpr float column = Metrics::kWindowMinW - Metrics::kSidebarWidth - 48.f;
+        const auto narrow = startFor(product, Metrics::kWindowMinW);
+        if (label(narrow, "Show All").x < 0 || !fits(narrow, "Product", "… - Favorites", column - 84.f) ||
+            !capture(narrow, "profile-favorites.png"))
+            return fail("Long profile name crowded the Favorites toggle");
+        if (!fits(narrow, "Product", "…", 108.f)) return fail("Profile pill cut off its label");
+        const auto wide = startFor(product, 1200);
+        if (label(wide, fullName + " - Favorites").x < 0 ||
+            !profiles.find(product) || profiles.find(product)->name != fullName)
+            return fail("Fitting the profile changed a full-width heading or the saved name");
+        const auto emptyFavorites = startFor(empty, Metrics::kWindowMinW);
+        if (!fits(emptyFavorites, "Drag here to add to “International", "…” Favorites.", column) ||
+            !capture(emptyFavorites, "profile-empty.png"))
+            return fail("Empty Favorites prompt ran outside the column");
+        prefs->setSettingsTab(11);
+        const auto names = draw(630);
+        if (!fits(names, "Product", "…", 160.f) || !capture(names, "profile-list.png"))
+            return fail("Settings clipped the profile name at the edge of the list");
+        for (const auto& t : names.texts)
+            if (t.text.starts_with("WORLDWIDE")) click({t.x, t.y});
+        const auto selected = draw(630);
+        for (const auto& t : selected.texts)
+            if (t.text == "Extensions" && t.y > 100) click({t.x, t.y});
+        const auto detail = draw(630);
+        if (!fits(detail, "Choose which extensions", "…\":", 584.f))
+            return fail("A long profile name overflowed the Extensions heading");
+        click(label(detail, "sf:minus"));
+        draw(630); // The sheet starts opening on its first draw.
+        const auto confirm = render(*prefs);
+        std::string quoted;
+        for (const auto& t : confirm.texts) {
+            if (quoted.empty() && !t.text.starts_with("“WORLDWIDE")) continue;
+            if (renderer.measureTextWidth(t.text, t.sizePt, t.weight) > 220.f)
+                return fail("An unbroken profile name escaped the deletion dialog");
+            quoted += t.text;
+            if (quoted.ends_with("”?")) break;
+        }
+        if (quoted != "“" + unbroken + "”?" || !capture(confirm, "profile-delete.png"))
+            return fail("The deletion dialog did not show the full profile name");
+        click(label(confirm, "Cancel"));
+        if (label(render(*prefs), "Delete Profile").x >= 0 || !profiles.find(longId))
+            return fail("Cancel did not leave the profile intact");
         return renderTabPreviews(app, renderer, shots.empty() ? dir : shots) ? 0 : 1;
     });
 }
 
+int exerciseMacWindowButtons(SafariumApp& app);
 int exerciseMacContextMenu(SafariumApp& app, const std::string& url);
+
+#ifdef __APPLE__
+static int exerciseMacForceLookUpCaret(SafariumApp& app, const fs::path& dir, Renderer& renderer) {
+    auto fail = [](const char* msg) { std::cerr << "[LOOKUP CARET FAIL] " << msg << '\n'; return 1; };
+    const fs::path htmlPath = dir / "editable-text.html";
+    std::ofstream(htmlPath) <<
+        "<!doctype html><html><body style='margin:0;padding:40px;font:16px sans-serif'>"
+        "<div id='editor' contenteditable='true' style='padding:12px;border:1px solid #888;width:360px'>"
+        "<p><span id='t'>unforgettable</span></p></div>"
+        "</body></html>";
+
+    app.navigateActiveTab("file://" + htmlPath.string());
+
+    auto pump = [&](int ms) {
+        const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
+        while (std::chrono::steady_clock::now() < end) {
+            WebEngine::shared().pumpMessageLoop();
+            app.tick(1.f / 60.f);
+            DrawList frame;
+            app.buildDrawList(frame, renderer);
+            std::this_thread::sleep_for(std::chrono::milliseconds(8));
+        }
+    };
+    auto evalJson = [&](const std::string& expr) -> Json {
+        bool done = false;
+        Json out;
+        Json args = Json::object();
+        args["expression"] = Json(expr);
+        args["returnByValue"] = Json(true);
+        app.activeWebSlotForTesting().tab->requestPageInfo("Runtime.evaluate", args, [&](Json resp) {
+            out = resp.get("result").get("value");
+            done = true;
+        });
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(4);
+        while (!done && std::chrono::steady_clock::now() < deadline) {
+            WebEngine::shared().pumpMessageLoop();
+            app.tick(1.f / 60.f);
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        return out;
+    };
+
+    const auto loadDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(6);
+    while (std::chrono::steady_clock::now() < loadDeadline) {
+        pump(30);
+        if (!app.isActiveWebLoading() && app.activeWebSlotForTesting().tab) {
+            Json ready = evalJson("document.getElementById('t') ? document.getElementById('t').getBoundingClientRect().width : 0");
+            if (ready.asDouble(0.0) > 10.0) break;
+        }
+    }
+
+    // Measure midpoint of the text node inside the contenteditable comment box.
+    Json rect = evalJson(
+        "(() => { const r = document.getElementById('t').getBoundingClientRect();"
+        " return { x: r.left + r.width * 0.45, y: r.top + r.height * 0.5, dpr: devicePixelRatio }; })()");
+    if (!rect.isObject() || rect.get("x").asDouble(0) <= 0) return fail("Failed to measure contenteditable text");
+    const lg::Rect web = app.webBoundsForTesting();
+    const float winX = web.x + float(rect.get("x").asDouble());
+    const float winY = web.y + float(rect.get("y").asDouble());
+
+    // Simulate a normal trackpad click: mouseDown + mouseUp at (winX, winY) AND
+    // Force Touch recognizer's immediateActionRecognizerWillPrepare callback.
+    auto sendClick = [&](float x, float y) {
+        InputEvent down = InputEvent::signal(InputEvent::MouseDown);
+        down.x = x; down.y = y; down.clickCount = 1;
+        app.onInput(down);
+        InputEvent up = InputEvent::signal(InputEvent::MouseUp);
+        up.x = x; up.y = y; up.clickCount = 1;
+        app.onInput(up);
+    };
+    sendClick(winX, winY);
+    pump(60);
+
+    // Confirm click placed a collapsed caret inside the text node before Force Touch prepare runs.
+    Json before = evalJson(
+        "(() => { const s = window.getSelection(); const t = document.getElementById('t').firstChild;"
+        " return { ranges: s ? s.rangeCount : -1, collapsed: s ? s.isCollapsed : false,"
+        " sameNode: s && s.anchorNode === t, offset: s ? s.anchorOffset : -1 }; })()");
+    if (before.get("ranges").asInt(0) != 1 || !before.get("collapsed").asBool(false) ||
+        !before.get("sameNode").asBool(false) || before.get("offset").asInt(-1) <= 0 ||
+        before.get("offset").asInt(-1) >= 13) {
+        std::cerr << "[LOOKUP CARET] before=" << before.dump() << '\n';
+        return fail("Initial click did not place caret inside contenteditable text");
+    }
+    const int expectedOffset = before.get("offset").asInt(-1);
+
+    // Run Force Touch prepare (exact callback fired by NSImmediateActionGestureRecognizer on every trackpad click).
+    bool prepDone = false;
+    MacLookUpHit prepHit;
+    app.prepareMacForceLookUpAtPointForTesting(winX, winY, [&](MacLookUpHit hit) {
+        prepHit = std::move(hit);
+        prepDone = true;
+    });
+    const auto prepDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(4);
+    while (!prepDone && std::chrono::steady_clock::now() < prepDeadline) pump(10);
+    // Allow any follow-up executeJavaScript queued by prepareMacForceLookUpAtPoint to run.
+    pump(80);
+
+    if (!prepDone || prepHit.term != "unforgettable") {
+        std::cerr << "[LOOKUP CARET] prepDone=" << prepDone << " term=" << prepHit.term << '\n';
+        return fail("prepareMacForceLookUpAtPoint did not measure the word under the pointer");
+    }
+
+    Json after = evalJson(
+        "(() => { const s = window.getSelection(); const t = document.getElementById('t').firstChild;"
+        " return { ranges: s ? s.rangeCount : -1, collapsed: s ? s.isCollapsed : false,"
+        " sameNode: s && s.anchorNode === t, offset: s ? s.anchorOffset : -1 }; })()");
+    if (after.get("ranges").asInt(0) != 1 || !after.get("collapsed").asBool(false) ||
+        !after.get("sameNode").asBool(false) || after.get("offset").asInt(-1) != expectedOffset) {
+        std::cerr << "[LOOKUP CARET] expectedOffset=" << expectedOffset << " after=" << after.dump() << '\n';
+        return fail("prepareMacForceLookUpAtPoint cleared or moved the caret in contenteditable");
+    }
+
+    // Also verify a non-collapsed text selection is not wiped by Force Touch prepare.
+    evalJson(
+        "(() => { const t = document.getElementById('t').firstChild; const r = document.createRange();"
+        " r.setStart(t, 2); r.setEnd(t, 8); const s = window.getSelection(); s.removeAllRanges(); s.addRange(r); return true; })()");
+    prepDone = false;
+    app.prepareMacForceLookUpAtPointForTesting(winX, winY, [&](MacLookUpHit) { prepDone = true; });
+    const auto prep2Deadline = std::chrono::steady_clock::now() + std::chrono::seconds(4);
+    while (!prepDone && std::chrono::steady_clock::now() < prep2Deadline) pump(10);
+    pump(80);
+    Json afterRange = evalJson(
+        "(() => { const s = window.getSelection(); return { ranges: s ? s.rangeCount : -1, text: s ? s.toString() : '' }; })()");
+    if (afterRange.get("ranges").asInt(0) != 1 || afterRange.get("text").asString() != "forget") {
+        std::cerr << "[LOOKUP CARET] afterRange=" << afterRange.dump() << '\n';
+        return fail("prepareMacForceLookUpAtPoint cleared non-collapsed text selection");
+    }
+    return 0;
+}
+#endif
 
 int main(int argc, char** argv) {
     safarium::configureUI();
     auto dir = fs::temp_directory_path() / ("SafariumLive-" + std::to_string(std::random_device{}()));
     if (!fs::create_directory(dir) || setenv("SAFARIUM_PROFILE_DIR", dir.c_str(), 1)) return 1;
+    if (argc == 2 && std::string_view(argv[1]) == "--window-buttons") {
+        int result;
+        {
+            SafariumApp app;
+            result = exerciseMacWindowButtons(app);
+        }
+        fs::remove_all(dir);
+        return result;
+    }
     if (argc == 2 && std::string_view(argv[1]) == "--verify-profiles") {
         const bool ok = exerciseProfileWindows();
         fs::remove_all(dir);
         return ok ? 0 : 1;
+    }
+    if (argc == 2 && std::string_view(argv[1]) == "--verify-recent-details") {
+        const int result = exerciseRecentDetails(dir);
+        fs::remove_all(dir);
+        return result;
+    }
+    if (argc >= 2 && std::string_view(argv[1]) == "--verify-notify-editor") {
+        const int result = exerciseNotifyEditor(dir, argc >= 3 ? fs::path(argv[2]) : fs::path{});
+        fs::remove_all(dir);
+        return result;
     }
     if (argc >= 2 && std::string_view(argv[1]) == "--verify-menu-fade") {
         const int result = exerciseMenuDismissal(argc >= 3 ? fs::path(argv[2]) : fs::path{});
@@ -11281,12 +12912,17 @@ int main(int argc, char** argv) {
             if (std::getenv("SAFARIUM_TEST_TRANSLATE_ONLY")) return exercisePageTool(app, page, PageTool::Translate);
             if (std::getenv("SAFARIUM_TEST_PROGRESS_ONLY")) return exerciseProgressBarStability(app, renderer);
             if (std::getenv("SAFARIUM_TEST_NESTED_SCROLL_ONLY")) return exerciseNestedScrolling(app, page, renderer);
+#ifdef __APPLE__
+            if (std::getenv("SAFARIUM_TEST_LOOKUP_CARET")) return exerciseMacForceLookUpCaret(app, dir, renderer);
+#endif
             if (const char* url = std::getenv("SAFARIUM_FIXTURE_URL")) {
                 if (std::getenv("SAFARIUM_TEST_FAVICONS")) return exerciseFavicons(app, renderer, url);
                 if (std::getenv("SAFARIUM_TEST_READER_ONLY")) return exerciseReader(app, renderer, url);
                 if (std::getenv("SAFARIUM_TEST_APP_LINKS")) return exerciseAppLinks(app, renderer, url);
                 if (std::getenv("SAFARIUM_TEST_PROFILE_DATA")) return exerciseProfileWebsiteData(app, renderer, url);
-                if (std::getenv("SAFARIUM_TEST_DOWNLOADS_ONLY")) return exerciseDownloads(app, renderer, dir, url);
+                if (std::getenv("SAFARIUM_TEST_DOWNLOADS_ONLY") || std::getenv("SAFARIUM_TEST_DOWNLOAD_SAVE_AS") ||
+                    std::getenv("SAFARIUM_TEST_DOWNLOAD_WINDOWS"))
+                    return exerciseDownloads(app, renderer, dir, url);
                 return exerciseNotifyLive(app, renderer, url);
             }
             if (const char* probeDir = std::getenv("SAFARIUM_DROP_PROBE_DIR"))
@@ -11297,7 +12933,10 @@ int main(int argc, char** argv) {
             return exerciseTabs(app, page, renderer);
         };
         auto run = [&] {
-            const auto window = native ? createMacOffscreenTestWindow(1200, 800) : 0;
+            const auto* gestures = std::getenv("SAFARIUM_TEST_NATIVE_GESTURES");
+            const bool portrait = gestures && std::string_view(gestures) == "refresh-fade";
+            const auto window = native ? createMacOffscreenTestWindow(portrait ? refreshTestWidth : 1200,
+                                                                      portrait ? refreshTestHeight : 800) : 0;
             if (native && !window) return 1;
             if (window) app.setNativeWindowHandleForTesting(window);
             const int rc = runHeadlessSession(app, 2, runTests);

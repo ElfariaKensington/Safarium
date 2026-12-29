@@ -19,7 +19,7 @@ inline int exerciseNotifyLive(safarium::SafariumApp& app, lg::Renderer& renderer
     auto fail = [](const char* reason) { std::cerr << "Notify Me live: " << reason << '\n'; return 1; };
     if (!std::getenv("SAFARIUM_PROFILE_DIR") || !url.starts_with("http://127.0.0.1:") ||
         !url.ends_with("/index.html") || !isNotifyPageURL(url)) return fail("An isolated loopback fixture is required");
-    if (!NotifyMeStore().tasksForURL(url).empty()) return fail("Fixture profile already contains alerts");
+    if (NotifyMeStore().taskForURL(url)) return fail("Fixture profile already contains alerts");
     auto& bar = app.toolbar();
     auto until = [&](auto ready, std::chrono::milliseconds timeout = 8000ms) {
         const auto deadline = Clock::now() + timeout;
@@ -72,7 +72,12 @@ inline int exerciseNotifyLive(safarium::SafariumApp& app, lg::Renderer& renderer
         event.text = prompt;
         app.onInput(event);
     };
-    auto persisted = [&] { return NotifyMeStore().tasksForURL(url); };
+    auto persisted = [&] {
+        NotifyMeStore store;
+        std::vector<NotifyMeTask> out;
+        if (const auto* task = store.taskForURL(url)) out.push_back(*task);
+        return out;
+    };
     auto choicesVisible = [&] {
         return visible("Set Up Alert") && visible("AI") && visible("Local Parser") && visible("?");
     };
@@ -393,19 +398,23 @@ inline int exerciseNotifyLive(safarium::SafariumApp& app, lg::Renderer& renderer
         return false;
     };
     bar.onPageItem(1);
-    if (!visible("Click an item to hide") || !tabSymbol("sf:xmark",false) || !tabSymbol("sf:checkmark",true) ||
+    if (!until([&] { return visible("Click an item to hide"); }) ||
+        !tabSymbol("sf:xmark",false) || !tabSymbol("sf:checkmark",true) ||
         !visible("Click an item to hide")) return fail("Distraction controls or initially disabled Done button missing");
     pumpFor(200ms);
     if (!selectDistraction() || !until([&] { return visible("1 item hidden"); }))
         return fail("Distraction picker selection did not update the tab");
-    if (!tabSymbol("sf:xmark",true) || visible("1 item hidden")) return fail("Distraction Cancel did not restore address controls");
+    if (!tabSymbol("sf:xmark",true) || !until([&] { return !visible("1 item hidden"); }))
+        return fail("Distraction Cancel did not restore address controls");
     app.executeActiveTabJs("document.title=getComputedStyle(distractionFixture).display!=='none'?'Distraction restored':'Distraction hidden';");
     if (!until([&] { return bar.tabs[bar.selected].title == "Distraction restored"; })) return fail("Cancel did not restore the selected item");
     bar.onPageItem(1);
+    if (!until([&] { return visible("Click an item to hide"); })) return fail("Distraction controls did not reopen");
     pumpFor(200ms);
     if (!selectDistraction() || !until([&] { return visible("1 item hidden"); }) || !tabSymbol("sf:checkmark",true))
         return fail("Distraction Done control did not commit a selection");
-    if (visible("1 item hidden") || !tabSymbol("sf:eye.slash",false)) return fail("Committed distraction badge missing");
+    if (!until([&] { return !visible("1 item hidden") && tabSymbol("sf:eye.slash",false); }))
+        return fail("Committed distraction badge missing");
     bar.onPageItem(12);
     if (tabSymbol("sf:eye.slash",false)) return fail("Show Hidden Items did not clear the tab badge");
     app.executeActiveTabJs("distractionFixture.remove();document.title='Local test';");
@@ -437,8 +446,9 @@ inline int exerciseNotifyLive(safarium::SafariumApp& app, lg::Renderer& renderer
     if (!until([&] { return websiteSettingsScale()[0] == 0; }))
         return fail("Website Settings did not finish closing");
 
-    auto bannerAction = [&](const std::string& label) {
-        return hit("sf:bell") && until([&] { return visible(label); }) && hit(label);
+    auto deleteFromEditor = [&] {
+        return hit("Edit") && until([&] { return visible("Notify Me") && visible("Delete"); }) &&
+               hit("Delete") && waitForPanelClose();
     };
     // Hold the startup status query open across the first save. A save must
     // request authorization immediately when that query reports no decision.
@@ -464,7 +474,7 @@ inline int exerciseNotifyLive(safarium::SafariumApp& app, lg::Renderer& renderer
     // Create an exact numeric condition using actual isolated-world CEF analysis.
     const std::string originalPrompt = "when the price drops below 50";
     bar.onPageItem(3);
-    if (!visible("Notify Me")) return fail("Page menu did not open Notify Me");
+    if (!visible("Notify Me") || visible("Delete")) return fail("Page menu did not open clean Notify Me setup");
     enterPrompt(originalPrompt);
     // Draw the actual sheet before keyboard submission as the platform does.
     draw();
@@ -548,32 +558,41 @@ inline int exerciseNotifyLive(safarium::SafariumApp& app, lg::Renderer& renderer
     if (!until([&] { return bar.tabs[bar.selected].address == url + "?utm_source=return" && visible(bannerTitle); }))
         return fail("Tracking parameters hid the active alert");
 
-    // Simulate an older profile with two alerts. Opening Notify Me from
-    // the page menu must edit the first even after selecting the second.
-    auto legacy = original;
-    legacy.id.clear();
-    legacy.prompt = "Second alert";
-    auto second = notifications.store.saveTask(legacy, notificationTime());
-    if (!second || !until([&] { return visible(bannerTitle); }) || !bannerAction(legacy.prompt) ||
-        !visible("Notify Me: Second alert")) return fail("Could not select an older additional alert");
+    // Only one reminder per page is allowed, and the banner has no context menu.
+    // Right-clicking the banner or clicking the bell icon must not open a menu.
     for (const auto& t : draw().texts)
-        if (t.text == "Notify Me: Second alert") pointer(InputEvent::ContextMenu, t.x, t.y);
-    if (!until([&] { return visible("Hide Banner"); }) || !hit("Hide Banner") || visible("Notify Me: Second alert"))
-        return fail("Could not hide the banner through its context menu");
-    if (!openMenu()) return fail("Page menu did not open after hiding the banner");
+        if (t.text == bannerTitle) pointer(InputEvent::ContextMenu, t.x, t.y);
+    hit("sf:bell");
+    if (visible("Hide Banner") || visible("Delete"))
+        return fail("Banner unexpectedly opened a context menu");
+    auto duplicate = original;
+    duplicate.id.clear();
+    duplicate.prompt = "Second alert";
+    if (notifications.store.saveTask(duplicate, notificationTime()))
+        return fail("Store allowed a second alert for the same page");
+    if (!openMenu()) return fail("Page menu did not open with active alert");
     if (visible("Notify Me…") || !hit("Edit Notify Me…") ||
-        !visible("Notify Me") || !visible(bannerTitle)) return fail("Page menu did not restore the first alert");
+        !visible("Notify Me") || !visible("Delete")) return fail("Page menu did not open editor with Delete");
+    // Pressing Delete and releasing outside must cancel cleanly without deleting.
+    {
+        const auto frame = draw();
+        const auto del = std::find_if(frame.texts.begin(), frame.texts.end(), [](const auto& t) { return t.text == "Delete"; });
+        if (del == frame.texts.end()) return fail("Missing editor Delete button");
+        pointer(InputEvent::MouseDown, del->x, del->y);
+        pointer(InputEvent::MouseMove, del->x + 120, del->y);
+        pointer(InputEvent::MouseUp, del->x + 120, del->y);
+        if (!visible("Notify Me") || persisted().size() != 1)
+            return fail("Cancelled Delete press removed the alert");
+    }
     enterPrompt("when the price drops below 60", true);
     draw(); key(KeyCode::Return);
     if (!chooseLocal()) return fail("Missing local choice on page menu edit");
     if (!until([&] {
         const auto tasks = persisted();
-        return tasks.size() == 2 && tasks[0].id == original.id && tasks[0].condition &&
-               tasks[0].condition->number == 60 && tasks[1].id == second->id && tasks[1].prompt == legacy.prompt;
+        return tasks.size() == 1 && tasks[0].id == original.id && tasks[0].condition &&
+               tasks[0].condition->number == 60;
     }) || !waitForPanelClose() || permissions->requests != 1)
         return fail("Page menu added an alert, changed the wrong one or repeated permission");
-    if (!bannerAction(legacy.prompt) || !bannerAction("Delete") || persisted().size() != 1)
-        return fail("Could not delete the additional alert");
 
     // Change the condition through the banner's Edit button, preserving the task identity.
     const std::string editedPrompt = "Notify me when the price drops below 100";
@@ -603,7 +622,7 @@ inline int exerciseNotifyLive(safarium::SafariumApp& app, lg::Renderer& renderer
     if (visible("Notify Me") || rows.size() != 1 || rows.front().id != edited.id ||
         rows.front().prompt != editedPrompt || !rows.front().condition || rows.front().condition->number != 100)
         return fail("Cancel before analysis completion changed the saved alert");
-    if (!bannerAction("Delete") || !persisted().empty()) return fail("Banner deletion did not clear the saved alert");
+    if (!deleteFromEditor() || !persisted().empty()) return fail("Editor deletion did not clear the saved alert");
     if (visible("sf:bell") || visible("Notify Me: " + editedPrompt)) return fail("Deleted alert still has a banner");
 
     app.executeActiveTabJs("history.replaceState(null, '', location.pathname)");
@@ -654,7 +673,7 @@ inline int exerciseNotifyLive(safarium::SafariumApp& app, lg::Renderer& renderer
         service.tick(due + 2 + std::chrono::duration<double>(Clock::now() - secondPollStart).count());
         return delivered > 0;
     })) return fail("Stable background reads did not deliver the one-off notification");
-    if (!correctNotice || delivered != 1 || !service.store.tasksForURL(url).empty() || !persisted().empty())
+    if (!correctNotice || delivered != 1 || service.store.taskForURL(url) || !persisted().empty())
         return fail("One-off delivery did not clean up the alert exactly once");
     // A later tick must not recheck a successfully delivered one-off alert.
     service.tick(due + 23);
@@ -697,13 +716,14 @@ inline int exerciseNotifyLive(safarium::SafariumApp& app, lg::Renderer& renderer
     permissions->status = NotificationPermission::Authorized;
     notifications.refreshNotificationPermission(false);
     if (!until([&] { return visible(notifyNextCheckLabel(clocks.front().nextCheck, notificationTime())); }) ||
-        !bannerAction("Delete") || !persisted().empty()) return fail("Clock setup cleanup failed");
+        !deleteFromEditor() || !persisted().empty()) return fail("Clock setup cleanup failed");
     auto clock = clocks.front();
     clock.id.clear();
     clock.url = url + "?clock=live";
     clock.schedule = {1, NotifyFrequency::minutes};
     const double minute = std::floor(now / 60) * 60 + 60;
     auto other = clock;
+    other.url = url + "?clock=other";
     other.condition->text = "19:09";
     other.summary = "Other clock";
     auto earlier = service.store.saveTask(other, minute - 43);
@@ -784,7 +804,7 @@ inline int exerciseNotifyLive(safarium::SafariumApp& app, lg::Renderer& renderer
     if (switched.size() != 1 || switched[0].id != reviewed.id || switched[0].aiDestination ||
         !switched[0].condition || switched[0].condition->number != 50)
         return fail("Local choice kept the previously saved AI method");
-    if(!bannerAction("Delete")||!persisted().empty())return fail("AI notification cleanup failed");
+    if(!deleteFromEditor()||!persisted().empty())return fail("AI notification cleanup failed");
     // Verify CLI argument separation (Describe Extension vs Notify Me) and friendly error formatting.
     {
         AIProviderConfiguration agyCfg{AIProvider::Antigravity,"gemini-4-neon-high","",""};

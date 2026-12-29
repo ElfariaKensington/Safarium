@@ -16,6 +16,7 @@ public:
     void openEditing(const NotifyMeTask& task, NotifyMeStore& store, double now);
     bool isOpen() const { return sheet_.isOpen(); }
     bool isAnimating() const {
+        if (!sheet_.isRendered()) return false;
         return methodAlert_.isAnimating() || sheet_.animating() || expandSpring_.moving() || timeRowSpring_.moving() ||
                modeThumbSpring_.moving() || animMoving_ ||
                (sheet_.isOpen() && (stage_ == Stage::Analyzing || stage_ == Stage::Saved));
@@ -50,7 +51,7 @@ private:
     lg::ModalSheet sheet_;
     lg::PopUpButton unitPopup_;
     PromptField promptArea_;
-    lg::GlassButton cancelBtn_{}, doneBtn_{};
+    lg::GlassButton deleteBtn_{}, cancelBtn_{}, doneBtn_{};
     lg::TextEditState interval_;
     lg::DatePicker date_{lg::DatePickerElements::YearMonthDay};
     lg::DatePicker timeField_{lg::DatePickerElements::HourMinute};
@@ -69,15 +70,18 @@ private:
     float promptFocusAnim_ = 0.f;
     float canSubmitAnim_ = 0.f;
     float errorAnim_ = 0.f;
+    float badgeAnim_ = -1.f, descriptionAnim_ = -1.f;
     float spinnerAnim_ = 0.f;
     float savedToastAnim_ = 0.f;
     float lastDrawTime_ = -1.f;
     uint64_t generation_ = 0;
     double now_ = 0, openedAt_ = 0, savedAt_ = 0;
     float width_ = 0, height_ = 0;
-    std::string url_, error_, submittedPrompt_;
+    std::string url_, error_, displayedError_, submittedPrompt_;
 
     void submit();
+    bool validateReminder();
+    void deleteReminder();
     void saveResolved(NotifyMeTask task);
     void setFocus(Focus, bool selectAll = false);
     lg::TextEditState* focusedField();

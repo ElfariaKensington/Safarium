@@ -346,6 +346,18 @@ int main(int argc, char** argv) {
     check(Store::buildSearchUrl(Engine::Kagi, "cats") == "https://kagi.com/search?q=cats" &&
           Store::buildSearchUrl(Engine::Perplexity, "cats") == "https://www.perplexity.ai/search?q=cats",
           "SafariShell search providers");
+    for (const auto& provider : Store::searchEngines()) {
+        const std::string query = "weather & tides + 5";
+        const auto url = Store::buildSearchUrl(provider.id, query);
+        check(SuggestionUsageStore::extractedSearchQuery(url) == query, "Recognize searches from every provider");
+    }
+    check(SuggestionUsageStore::extractedSearchQuery("https://www.google.co.uk/search?q=first&q=second") == "first",
+          "Regional search URLs use the first query parameter");
+    for (auto url : {"https://google.com.example.test/search?q=term", "https://search.brave.com/searching?q=term",
+                     "https://www.startpage.com/do/searching?q=term", "https://www.startpage.com.example.test/do/search?q=term",
+                     "https://kagi.com/search_settings?q=term", "https://www.google.com/search#?q=term"}) {
+        check(SuggestionUsageStore::extractedSearchQuery(url).empty(), "Only recognize provider hosts and search paths");
+    }
     {
         std::ofstream(dir / "settings-cpp.json") << R"({"startPageOrder":["readingList","unknown","readingList",5,"favorites"]})";
         const auto restored = Store().data().startPageOrder;
@@ -370,6 +382,13 @@ int main(int argc, char** argv) {
     BrowserSettingsStore settings;
     check(!Store::isNewInstallation() && !settings.data().welcomePending, "Skip setup on existing installations");
     check(settings.data().searchEngine == Engine::Brave, "Preserve provider in pre-migration profiles");
+    check(!settings.data().goldenGateSuggestionLayout, "Older profiles retain the default suggestion layout");
+    std::ofstream(dir / "settings-cpp.json") << R"({"safariSuggestionLayout":true})";
+    check(Store().data().goldenGateSuggestionLayout, "Preserve the previous suggestion layout selection");
+    settings.data().goldenGateSuggestionLayout = true;
+    check(settings.save() && Store().data().goldenGateSuggestionLayout, "GoldenGate suggestion layout survives restart");
+    settings.data().goldenGateSuggestionLayout = false;
+    check(settings.save() && !Store().data().goldenGateSuggestionLayout, "Can switch back from GoldenGate");
     settings.data().welcomePending = true;
     check(settings.save() && Store().data().welcomePending, "Resume an interrupted welcome without replaying the film");
     settings.data().welcomePending = false;
@@ -521,6 +540,13 @@ int main(int argc, char** argv) {
           "An evicted alias still matches through its longer prefix");
     reopenedUsage.removeURLs({"https://learned.example/notes?id=42"});
     check(SuggestionUsageStore().learnedURLCandidates("ln").empty(), "Removing history destination removes learned prefix candidates");
+    const auto otherResults = Store::buildSearchUrl(Engine::Brave, "Weather tomorrow");
+    reopenedUsage.removeURLs({"https://www.google.com/search?q=weather+tomorrow"}, {{otherResults}});
+    check(SuggestionUsageStore().learnedSearchSuggestions("weather") == learnedSearches,
+          "A remaining result from another provider keeps the same learned query");
+    reopenedUsage.removeURLs({otherResults});
+    check(SuggestionUsageStore().learnedSearchSuggestions("weather") == std::vector<std::string>{"weather seattle"},
+          "Deleting one search visit removes that query from learned suggestions and preserves other matches");
     reopenedUsage.removeEntries(0);
     check(SuggestionUsageStore().learnedSearchSuggestions("weather").empty(), "Clearing history removes learned searches");
     reopenedUsage.recordURLSelection("old", "https://old.example/", "Old", false, 1000);
@@ -531,6 +557,13 @@ int main(int argc, char** argv) {
     check(SuggestionUsageStore().learnedURLCandidates("old", 1000).empty(), "Clear all resets adaptive learning");
     auto typed = SuggestionEngine::suggest("journal.example/n", history, bookmarks, Engine::Google);
     check(typed.size() >= 2 && typed[0].url == "https://journal.example/n", "An explicit path wins over history");
+    for (const std::string input : {"localhost:8080/re", "[::1]:8080/re"}) {
+        const auto url = "http://" + input;
+        history.recordVisit(url + "port", "Longer");
+        auto local = SuggestionEngine::suggest(input, history, bookmarks, Engine::Google);
+        check(!local.empty() && local.front().kind == Kind::TopHit && local.front().url == url,
+              "A local address wins over a longer history match");
+    }
     auto unicode = SuggestionEngine::suggest("ÜNÏ", history, bookmarks, Engine::Google, 9, false,
                                              {{21, "Ünïcode Page", "https://unicode.example/", false}});
     check(unicode.size() == 3 && unicode.front().kind == Kind::TopHit && unicode[1].title == "Ünïcode Page",
@@ -573,6 +606,52 @@ int main(int argc, char** argv) {
         check(reopened.entries().size() == 2 && reopened.entries()[0].lastVisitedUnix == second &&
               reopened.entries()[1].lastVisitedUnix == first && reopened.clearSince(second) == 1 &&
               reopened.entries().front().title == "Earlier", "Restart preserves imported visit times and clear boundaries");
+        const auto file = fs::path(historyDir) / "browsing-history.json";
+        const auto previous = fs::path(historyDir) / "previous.json";
+        const auto revision = reopened.revision();
+        fs::rename(file, previous);
+        fs::create_directory(file);
+        check(reopened.clearSince(0) < 0 && reopened.revision() == revision &&
+              reopened.entries().size() == 1, "A failed clear keeps the saved history visible for retry");
+        fs::remove(file);
+        fs::rename(previous, file);
+        check(reopened.clearSince(0) == 1 && HistoryStore(historyDir).entries().empty(),
+              "Retrying Clear History removes the preserved visits on disk");
+    }
+    {
+        const auto folder = dir / "history-and-suggestions";
+        const auto name = folder.string();
+        const auto file = folder / "suggestion-usage.json";
+        const auto backup = folder / "saved-usage.json";
+        HistoryStore visits(name);
+        SuggestionUsageStore usage(name);
+        const std::string one = "https://library.example/first", two = "https://library.example/second";
+        visits.recordVisit(one, "First");
+        visits.recordVisit(two, "Second");
+        usage.recordURLSelection("first", one, "First", false);
+        usage.recordURLSelection("second", two, "Second", false);
+        const auto original = visits.revision();
+        fs::rename(file, backup);
+        fs::create_directory(file);
+        check(!visits.removeURLs({one}, &usage) && visits.entries().size() == 2 &&
+              HistoryStore(name).entries().size() == 2 && visits.revision() == original &&
+              !usage.learnedURLCandidates("first").empty(),
+              "Deleting a row must preserve both stores when the suggestions file is blocked");
+        check(visits.clearSince(0, &usage) < 0 && HistoryStore(name).entries().size() == 2 &&
+              visits.revision() == original && !usage.learnedURLCandidates("second").empty(),
+              "Clearing all visits cannot succeed with stale learned URLs");
+        fs::remove(file);
+        fs::rename(backup, file);
+        check(visits.removeURLs({one}, &usage) && HistoryStore(name).entries().size() == 1 &&
+              SuggestionUsageStore(name).learnedURLCandidates("first").empty() &&
+              !SuggestionUsageStore(name).learnedURLCandidates("second").empty(),
+              "A successful retry keeps the host's remaining learned page");
+        check(visits.removeURLs({two}, &usage) && HistoryStore(name).entries().empty() &&
+              SuggestionUsageStore(name).learnedBoost("second", two).totalScore == 0,
+              "The last visit must also remove the learned domain score");
+        usage.recordSearchSelection("sea", "Seattle", false);
+        check(visits.clearSince(0, &usage) == 0 && SuggestionUsageStore(name).learnedSearchSuggestions("sea").empty(),
+              "An empty history still clears learned search terms");
     }
 
     // AssetLoader.mergeImportedFavorites and mergeImportedReadingList.
@@ -632,6 +711,16 @@ int main(int argc, char** argv) {
           afterFavoriteDelete.all()[0].title == "Reading duplicate" &&
           afterFavoriteDelete.all()[1].title == "Folder duplicate" &&
           afterFavoriteDelete.all()[2].title == "Third", "Favorite deletion persists independently of other folders");
+    afterFavoriteDelete.addBookmark("Study copy", "https://third.example/", "Archive");
+    check(afterFavoriteDelete.moveFavorite(1, 0, "https://third.example/", "Archive") &&
+          afterFavoriteDelete.editFavorite(0, "https://third.example/", "Renamed in Archive", "", "Archive") &&
+          !afterFavoriteDelete.deleteFavorite(0, "https://first.example/", "Reading List"),
+          "Profile favorites reorder and edit only within the chosen folder");
+    const BookmarksStore savedFavorites;
+    check(savedFavorites.inFolder("Archive").front().title == "Renamed in Archive" &&
+          savedFavorites.inFolder("Favorites").front().title == "Third" &&
+          savedFavorites.inFolder("Reading List").front().title == "Reading duplicate",
+          "Changes to profile favorites survive restart without changing shared duplicate URLs");
 
     // A profile with a maximum visit count must not overflow on a repeat visit.
     std::ofstream(dir / "browsing-history.json")
@@ -672,6 +761,23 @@ int main(int argc, char** argv) {
     const int replacement = afterDelete.createGroup("Replacement");
     check(afterDelete.groups()[replacement].id != afterDelete.groups()[replacement - 1].id,
           "Creating a group right after deletion preserves distinct IDs");
+    {
+        const auto path = dir / "tab-groups-cpp.json", backup = dir / "before-groups.json";
+        const int active = afterDelete.activeIndex();
+        const auto last = afterDelete.groups()[replacement].id;
+        fs::rename(path, backup);
+        fs::create_directory(path);
+        check(!afterDelete.setActiveIndex(replacement) && afterDelete.activeIndex() == active &&
+              !afterDelete.updateGroupTabs(0, {}, 0) && afterDelete.groups()[0].tabs.size() == 2 &&
+              afterDelete.groups()[0].selectedIdx == 1, "Failed writes preserve the selected group and its tabs");
+        check(afterDelete.createGroup("Unsaved") < 0 && !afterDelete.removeGroup(active) &&
+              afterDelete.activeIndex() == active && afterDelete.indexForId(last) == replacement &&
+              afterDelete.groups()[active].name == "Current", "Failed group edits do not change order or selection");
+        fs::remove(path);
+        fs::rename(backup, path);
+        check(afterDelete.removeGroup(active) && afterDelete.activeIndex() == 0 &&
+              TabGroupStore().indexForId(last) == replacement - 1, "Group deletion retries after storage recovers");
+    }
 
     DownloadsStore downloads;
     downloads.recordDownload("file.pdf", "PDF Saved", "file.pdf", true);
@@ -832,6 +938,12 @@ int main(int argc, char** argv) {
         auto parsed = readImportedBookmarks(dir/"roundtrip.html");
         check(std::any_of(parsed.begin(),parsed.end(),[&](const auto& r){return r.url==url && r.title=="A & <B>";}),
             "Bookmark export import round trip");
+        check(entries.mergeImported({{"Site","https://service.example/","Bookmarks"},
+                                     {"Site","https://service.example:8443/","Bookmarks"},
+                                     {"Site","https://service.example:9443/","Bookmarks"},
+                                     {"Site","https://service.example:443/","Bookmarks"}}) &&
+              BookmarksStore().search("service.example", "Favorites").size() == 3,
+              "Import keeps homepages on different ports while merging the default port");
     }
     {
         const auto path = dir / "installed-extension";

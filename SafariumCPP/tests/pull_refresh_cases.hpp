@@ -161,6 +161,21 @@ inline void runPullRefreshTests() {
         pull.step(2);
         check(reloads == 1, "Wheel during a reload cannot retrigger");
         reset();
+        // An explicit reload or a new document can arrive before the
+        // wheel's idle deadline. Its pending pull belongs to the old page.
+        for (int i = 0; i < 4; ++i) wheel(tick, 2.01 + i * .02, top);
+        pull.step(2.10);
+        const float interrupted = pull.overscrollOffset();
+        pull.notifyPageLoadingStateChanged(true, 2.10);
+        check(interrupted > 0 && near(pull.overscrollOffset(), interrupted) && !pull.isOwningGesture(),
+              "An unrelated load must release the wheel without snapping the visible page");
+        pull.notifyPageLoadingStateChanged(false, 2.11);
+        pull.step(2.15);
+        check(pull.overscrollOffset() > 0 && pull.overscrollOffset() < interrupted,
+              "An interrupted wheel must return from its current height");
+        pull.step(3.1);
+        check(!reloads && !pull.isActive(), "Pending wheel reloaded the new document");
+        reset();
         wheel(tick, 3, top);
         pull.step(3.2);
         check(!reloads && !pull.isOwningGesture(), "A short wheel pull releases without refreshing");
@@ -278,11 +293,41 @@ inline void runPullRefreshTests() {
     checkPull(pull.overscrollOffset() / 104);
     check(send(0, Phase::MayBegin, .16, top).kind == Kind::consume, "Touch catches live recoil");
     const float caught = pull.overscrollOffset();
-    auto residual = send(-caught - 20, Phase::Changed, .17, top);
+    checkPull(caught / 104);
+    send(0, Phase::Began, .162, top);
+    checkPull(caught / 104);
+    send(-5, Phase::Changed, .165, top);
+    checkPull((caught - 5) / 104);
+    auto residual = send(-caught + 5 - 20, Phase::Changed, .17, top);
     check(residual.kind == Kind::forwardResidual && near(residual.deltaY, -20) && residual.synthesizeBegan &&
           !pull.isOwningGesture() && pull.overscrollOffset() == 0, "Crossing zero returns unconsumed delta");
     reset();
 
+    // Catching a visible preview must neither erase it nor arm a new pull.
+    send(60, Phase::Began, .01, top);
+    send(0, Phase::Ended, .03, top);
+    pull.step(.06);
+    const auto preview = pull.displayState().progress;
+    send(500, Phase::Began, .07, top);
+    check(pull.overscrollOffset() > PullRefreshController::triggerOffsetY, "Catch stretches beyond the threshold");
+    checkPull(preview);
+    send(0, Phase::Ended, .08, top);
+    pull.step(.09);
+    checkPull(preview);
+    pull.step(1.1);
+    check(!pull.isActive() && !reloads, "Caught preview settles without triggering refresh");
+    reset();
+
+    send(64, Phase::Began, 0, top);
+    pull.notifyPageLoadingStateChanged(true, .01);
+    send(420, Phase::Changed, .02, top);
+    send(0, Phase::Ended, .03, top);
+    pull.step(1);
+    check(!reloads && !pull.isActive(), "A held pull refreshed a replacement page");
+    send(64, Phase::Began, 1.1, top);
+    send(420, Phase::Changed, 1.2, top);
+    check(reloads == 1, "A separate pull after navigation must still refresh");
+    reset();
     send(64, Phase::Began, 0, top);
     send(280, Phase::Changed, .20, top);
     check(pull.overscrollOffset() > 100 && pull.overscrollOffset() < 104 && reloads == 0, "Below trigger does not reload");

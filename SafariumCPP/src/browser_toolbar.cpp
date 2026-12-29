@@ -24,6 +24,23 @@ constexpr auto regular = FontWeight::Regular;
 constexpr float longPressDelay = .35f;
 constexpr float compactTabLabelMinWidth = 84.f;
 constexpr float addressEditDuration = .155f;
+constexpr auto addressPrompt = "Search or enter website name";
+
+// Keep the placeholder's existing advance so the magnifier, truncation and
+// editor origin stay aligned when switching between focused and resting states.
+void styleAddressPrompt(Renderer& renderer, DrawList& out, size_t first) {
+    for (auto i = first; i < out.texts.size(); ++i) {
+        auto& run = out.texts[i];
+        if (run.text.empty() || run.text.starts_with("sf:")) continue;
+        const float width = renderer.measureTextWidth(run.text, run.sizePt, run.weight);
+        run.weight = FontWeight::Semibold;
+        const float boldWidth = renderer.measureTextWidth(run.text, run.sizePt, run.weight);
+        if (width > 0 && boldWidth > 0) {
+            if (run.drawScaleY <= 0) run.drawScaleY = run.drawScale;
+            run.drawScale *= width / boldWidth;
+        }
+    }
+}
 ToolbarButton symbol(std::string name, float size = 16) {
     ToolbarButton b;
     b.symbol = "sf:" + name;
@@ -122,7 +139,7 @@ Rect ToolbarGroup::cell(int i) const {
 int ToolbarGroup::hit(Vec2 p) const {
     if (frame.w <= 0 || !frame.contains(p)) return -1;
     for (int i = 0; i < int(buttons.size()); ++i)
-        if (buttons[i].enabled && cell(i).contains(p)) return i;
+        if (buttons[i].enabled && hitBounds(i).contains(p)) return i;
     return -1;
 }
 void ToolbarGroup::tick(float dt, int hovered, int pressed, std::optional<Vec2> pointer, bool reducedMotion) {
@@ -135,11 +152,11 @@ void ToolbarGroup::tick(float dt, int hovered, int pressed, std::optional<Vec2> 
     hovered_ = held ? -1 : hovered;
     pressed_ = held && pressed == hovered ? pressed : -1;
     if (held && pointer) {
-        const auto bounds = cell(pressed);
+        const auto bounds = hitBounds(pressed);
         if (!dragMotion_.captured) dragMotion_.onPointerDown(*pointer);
         dragMotion_.onPointerMove(*pointer, bounds.contains(*pointer), bounds);
     } else if (!held && dragMotion_.captured) {
-        const auto bounds = cell(shineCell_);
+        const auto bounds = hitBounds(shineCell_);
         const auto release = pointer.value_or(dragMotion_.pointer);
         dragMotion_.onPointerUp(release, bounds.contains(release), bounds);
     } else if (held || (shineCell_ < 0 && !dragMotion_.moving())) {
@@ -191,7 +208,7 @@ void ToolbarGroup::draw(const ElementContext &c, DrawList &out, float wiggleTime
         auto& shape = glass.shapes[0];
         dragMotion_.applyShinePoint(glass);
         if (!dragMotion_.shinePoint && shineCell_ >= 0 && shineCell_ < int(buttons.size())) {
-            const auto center = cell(shineCell_).center() + motion;
+            const auto center = hitBounds(shineCell_).center() + motion;
             glass.pointerX = center.x;
             glass.pointerY = center.y;
         }
@@ -238,17 +255,18 @@ void ToolbarGroup::draw(const ElementContext &c, DrawList &out, float wiggleTime
             drawToolbarDivider(c, out, {r.x - .5f, r.center().y - 10, 1, 20});
             out.uiMainRects.back().fillColor.w *= surfaceOpacity_ * clampf(r.w / 37.f, 0, 1);
         }
-        if (wiggleTime >= 0) r.x += customizeWiggle(wiggleTime + .14f * i);
+        if (wiggleTime >= 0) r.x += customizeWiggle(wiggleTime + (singleAction_ ? 0.f : .14f * i));
         if (!b.symbol.empty() && b.symbol.rfind("text:", 0) == 0) {
-            const bool hot = c.windowActive && i == hovered_;
-            const bool down = c.windowActive && i == pressed_;
+            const int action = singleAction_ ? 0 : i;
+            const bool hot = c.windowActive && action == hovered_;
+            const bool down = c.windowActive && action == pressed_;
             if (b.enabled && (hot || down)) {
                 const bool tintedActive = c.windowActive && material.variant && *material.variant == GlassVariant::Tinted;
                 const float alpha = down ? (tintedActive ? .16f : (c.darkMode ? .14f : .08f))
                                          : (tintedActive ? .10f : (c.darkMode ? .09f : .05f));
                 const Vec4 tint = (c.darkMode || tintedActive) ? Vec4::rgba(1.f, 1.f, 1.f, alpha)
                                                                : Vec4::rgba(0.f, 0.f, 0.f, alpha);
-                const Rect pillR = r.inset(2.f);
+                const Rect pillR = (singleAction_ ? surfaceFrame : r).inset(2.f);
                 out.uiMainRects.push_back(makeRectCmd(c, pillR, pillR.h * .5f, tint));
             }
             const std::string label = b.symbol.substr(5);
@@ -694,6 +712,7 @@ void BrowserToolbar::layout(float w, float h) {
     contentLeft_ = inset;
     if (resized || tabLayoutChanged || customizationChanged || closeOffsets_.size() != tabs.size()) {
         dropFromSlots_.clear();
+        reorderLift_.reset();
         if (externalDropIndex_ >= 0) {
             externalDropIndex_ = -1;
             externalDropSlots_.clear();
@@ -729,6 +748,7 @@ void BrowserToolbar::layout(float w, float h) {
         (!wantProfilePill && !wantPrivateLabel && !header && side_.buttons.size() != 2)) {
         sidebarHeader_ = header;
         sidebarPrivateLabel_ = wantPrivateLabel;
+        side_.singleAction_ = wantPrivateLabel;
         if (sidebarHeader_) {
             side_.buttons = {symbol("plus.square.on.square", 16), symbol("sidebar.left", 16)};
             side_.leadingWidth_ = 0;
@@ -738,6 +758,7 @@ void BrowserToolbar::layout(float w, float h) {
             sb.opticalOffset = {0.f, -.5f};
             sb.opacity = 1.f;
             sb.highlightDiameter = 34.f;
+            sb.hoverTint = sb.pressedTint = 0.f;
             ToolbarButton labelBtn;
             labelBtn.symbol = "text:Private";
             labelBtn.size = 13.5f;
@@ -800,11 +821,9 @@ void BrowserToolbar::layout(float w, float h) {
         // Keep full pill width while fading opacity so the icon, label, and chevron never squish.
         profile_.frame = {left, 8, fullPillW, 36};
         const float textMaxW = std::max(0.f, fullPillW - (profileBadge.symbol.empty() ? 32.f : 48.f));
-        std::string label = profileBadge.name;
-        if (lastRenderer_ && textMaxW > 10.f) {
-            while (label.size() > 2 && lastRenderer_->measureTextWidth(label, 12.5f, FontWeight::Medium) > textMaxW)
-                label.pop_back();
-        }
+        const std::string label = lastRenderer_ && textW > textMaxW
+            ? lastRenderer_->fitText(profileBadge.name, textMaxW, 12.5f, FontWeight::Medium)
+            : profileBadge.name;
         ToolbarButton btn;
         btn.symbol = "text:" + label;
         btn.size = 12.5f;
@@ -968,63 +987,86 @@ void BrowserToolbar::layout(float w, float h) {
     const float available = std::max(1.f, std::floor(right - left - gap));
     const float content = w - contentLeft_;
     const bool standalone = standaloneAddress();
-    const bool singleSlot = standalone || distractionControlActive_;
-    visible_ = singleSlot ? 1 : std::min(int(tabs.size()), std::max(1, 1 + int((available - 46) / 25)));
-    first_ = singleSlot ? selected : std::clamp(first_, std::max(0, selected - visible_ + 1),
-                        std::min(selected, int(tabs.size()) - visible_));
+    auto computeSpanTrack = [&](float nat) -> Rect {
+        const float span = std::min(available, nat);
+        const float travel = std::floor((available - span) / 2);
+        const float offset = std::round(contentLeft_ + content / 2 - (left + available / 2));
+        const float x = left + std::round((available - span) / 2 + clampf(offset, -travel, travel));
+        return {x, kControlTopY, span, kControlHeight};
+    };
+
+    // Always compute the normal (non-distraction) track & slots so entering/exiting
+    // Hide Distracting Items smoothly morphs between live geometry and the 428pt pill.
+    normalVisible_ = standalone ? 1 : std::min(int(tabs.size()), std::max(1, 1 + int((available - 46) / 25)));
+    normalFirst_ = standalone ? selected : std::clamp(first_, std::max(0, selected - normalVisible_ + 1),
+                                                      std::min(selected, int(tabs.size()) - normalVisible_));
     auto pinned = [&](int i) { return tabs[i].pinned && i != selected; };
     int pins = 0;
-    for (int i = first_; i < first_ + visible_; ++i) pins += pinned(i);
-    const int regularCount = visible_ - pins;
+    for (int i = normalFirst_; i < normalFirst_ + normalVisible_; ++i) pins += pinned(i);
+    const int regularCount = normalVisible_ - pins;
     const float gaps = (pins ? kTabPinnedGroupGap : 0) + (regularCount - 1) * kTabInterGap;
-    // SafariMetrics.standaloneAddressBarWidth: Separate and Vertical reserve only
-    // the full-size address control, not slots for the other tabs.
-    float natural = distractionControlActive_ ? 428.f : standalone ? clampf(std::round(content * .365f) + 40.f, 280.f, 540.f)
+    float normalNatural = standalone ? clampf(std::round(content * .365f) + 40.f, 280.f, 540.f)
                                      : pins * 36 + regularCount * compactNaturalTabWidth(content) + gaps;
 #if defined(_WIN32) && defined(SAFARIUM_SWIFT_BRIDGE)
     using SwiftTrackWidth = double (__cdecl *)(double, double, int32_t, int32_t, int32_t, int32_t);
     static const auto trackWidth = reinterpret_cast<SwiftTrackWidth>(safarium::swiftBridgeSymbol("safarium_compact_track_width"));
     if (trackWidth) {
-        const double result = trackWidth(content, available, visible_, pins, standalone, distractionControlActive_);
-        if (result >= 0) natural = float(result);
+        const double result = trackWidth(content, available, normalVisible_, pins, standalone, 0);
+        if (result >= 0) normalNatural = float(result);
     }
 #endif
-    const float span = std::min(available, natural);
-    const float travel = std::floor((available - span) / 2);
-    const float offset = std::round(contentLeft_ + content / 2 - (left + available / 2));
-    const float x = left + std::round((available - span) / 2 + clampf(offset, -travel, travel));
-    track_ = {x, kControlTopY, span, kControlHeight};
+    normalTrack_ = computeSpanTrack(normalNatural);
+    float distNatural = 428.f;
+#if defined(_WIN32) && defined(SAFARIUM_SWIFT_BRIDGE)
+    if (trackWidth) {
+        const double result = trackWidth(content, available, 1, 0, standalone, 1);
+        if (result >= 0) distNatural = float(result);
+    }
+#endif
+    distractionTrack_ = computeSpanTrack(distNatural);
 
     // CompactTabAddressBar.slotMetrics. Keep the same frames for paint and hit testing.
-    float pinWidth = pins ? clampf(std::floor((span - 120) / pins), 12, 36) : 0;
-    const float remaining = std::max(0.f, span - pins * pinWidth - gaps);
+    float pinWidth = pins ? clampf(std::floor((normalTrack_.w - 120) / pins), 12, 36) : 0;
+    const float remaining = std::max(0.f, normalTrack_.w - pins * pinWidth - gaps);
     const int others = regularCount - 1;
     const float equal = std::floor(remaining / regularCount);
     float active = others ? std::min(std::max(equal, remaining - 24 * others),
-                                     std::max(equal, compactActiveMinWidth(span))) : equal;
+                                     std::max(equal, compactActiveMinWidth(normalTrack_.w))) : equal;
     float other = others ? std::floor((remaining - active) / others) : 0;
 #if defined(_WIN32) && defined(SAFARIUM_SWIFT_BRIDGE)
     using SwiftMetrics = int32_t (__cdecl *)(double, int32_t, int32_t, int32_t, double*);
     static const auto metrics = reinterpret_cast<SwiftMetrics>(safarium::swiftBridgeSymbol("safarium_compact_tab_metrics"));
     double widths[3]{};
-    if (metrics && metrics(span, visible_, pins, 1, widths)) {
+    if (metrics && metrics(normalTrack_.w, normalVisible_, pins, 1, widths)) {
         if (pins) pinWidth = float(widths[0]);
         active = float(widths[1]);
         other = float(widths[2]);
     }
 #endif
     int remainder = int(remaining - active - others * other);
-    slots_.resize(visible_);
-    float cursor = x;
-    for (int j = 0; j < visible_; ++j) {
-        const int i = first_ + j;
+    normalSlots_.resize(normalVisible_);
+    float cursor = normalTrack_.x;
+    for (int j = 0; j < normalVisible_; ++j) {
+        const int i = normalFirst_ + j;
         float width = pinned(i) ? pinWidth : i == selected ? active : other;
         if (!pinned(i) && i != selected && remainder > 0) { ++width; --remainder; }
-        if (j == visible_ - 1) width = track_.right() - cursor;
-        slots_[j] = {cursor, track_.y, width, track_.h};
+        if (j == normalVisible_ - 1) width = normalTrack_.right() - cursor;
+        normalSlots_[j] = {cursor, normalTrack_.y, width, normalTrack_.h};
         cursor += width;
-        if (j + 1 < visible_ && !pinned(i + 1))
+        if (j + 1 < normalVisible_ && !pinned(i + 1))
             cursor += pinned(i) ? kTabPinnedGroupGap : kTabInterGap;
+    }
+
+    if (distractionControlActive_) {
+        visible_ = 1;
+        first_ = selected;
+        track_ = distractionTrack_;
+        slots_ = {distractionTrack_};
+    } else {
+        visible_ = normalVisible_;
+        first_ = normalFirst_;
+        track_ = normalTrack_;
+        slots_ = normalSlots_;
     }
     if (dragging_) {
         if (down_.i < first_ || down_.i >= first_ + visible_ || int(dragSlots_.size()) != visible_)
@@ -1060,12 +1102,14 @@ void BrowserToolbar::setDistractionControlMode(bool active, size_t sessionHidden
     if (active == distractionControlActive_) return;
     distractionControlActive_ = active;
     editing_ = false;
-    departing_ = -1;
+    if (active) departing_ = -1;
     addressSlide_.elapsed = 0;
     dismissTabPreview();
     menu_.close();
     cancel();
-    layout(width_,height_);
+    if (reducedMotion_) distractionMorph_.snap(active ? 1.f : 0.f);
+    else distractionMorph_.target = active ? 1.f : 0.f;
+    layout(width_, height_);
 }
 
 Rect BrowserToolbar::distractionButtonRect(Rect pill, bool done) const {
@@ -1077,6 +1121,15 @@ Rect BrowserToolbar::tabRect(int i) const {
 }
 int BrowserToolbar::tabAt(Vec2 point) const {
     if (!addressVisible()) return -1;
+    if (dragging_ || !dropFromSlots_.empty()) {
+        auto covers = [&](int index) {
+            const auto r = visualTabRect(index);
+            return index >= 0 && index < int(tabs.size()) && r.w > 0 && r.h > 0 && r.contains(point);
+        };
+        if (dragging_ && covers(down_.i)) return down_.i;
+        const int front = reorderLift_.landingWhere(covers, dragging_ ? -1 : selected);
+        if (front >= 0) return front;
+    }
     for (int i = first_; i < first_ + visible_ && i < int(tabs.size()); ++i) {
         const auto r = visualTabRect(i);
         if (r.w > 0 && r.h > 0 && r.contains(point)) return i;
@@ -1085,6 +1138,14 @@ int BrowserToolbar::tabAt(Vec2 point) const {
 }
 
 Rect BrowserToolbar::visualTabRect(int index) const {
+    const Rect r = reflowTabRect(index);
+    if (departing_ >= 0 && previousSlots_.size() == size_t(visible_) &&
+        index >= first_ && index < first_ + visible_)
+        return transition.interpolate(previousSlots_[index - first_], r, switchTime_);
+    return r;
+}
+
+Rect BrowserToolbar::reflowTabRect(int index) const {
     if (dragging_ && index >= first_ && index - first_ < int(dragSlots_.size())) {
         if (index == down_.i) return drag_.frame(dragHomeRect_, track_, origin_, mouse_).inset(-2.5f, -3.f);
         const Rect slot = dragSlots_[index - first_];
@@ -1126,6 +1187,7 @@ std::vector<Rect> BrowserToolbar::captureVisualTabRects() const {
 }
 
 void BrowserToolbar::beginDropReflow(std::vector<Rect> fromSlots, int insertedIndex, Rect incomingStart) {
+    reorderLift_.reset();
     if (reducedMotion_ || tabs.empty()) {
         dropFromSlots_.clear();
         return;
@@ -1215,6 +1277,8 @@ void BrowserToolbar::setExternalDrop(int insertionIndex, bool pinned,
     if (entering || externalDropSlots_.size() != size_t(visible_)) {
         externalDropSlots_.resize(visible_);
         for (int j = 0; j < visible_; ++j) externalDropSlots_[j] = visualTabRect(first_ + j);
+        departing_ = -1;
+        reorderLift_.reset();
     }
     externalDropIndex_ = clamped;
     externalDropPinned_ = pinned;
@@ -1345,9 +1409,8 @@ BrowserToolbar::Hit BrowserToolbar::hit(Vec2 p) const {
     if ((i = tools_.hit(p)) >= 0) return {Part::Tools, i};
     if ((i = privacy_.hit(p)) >= 0) return {Part::Privacy, i};
     if (!addressVisible()) return {};
-    for (int j = first_; j < first_ + visible_; ++j) {
+    if (int j = tabAt(p); j >= 0) {
         auto r = visualTabRect(j);
-        if (!r.contains(p)) continue;
         if (distractionControlActive_ && j == selected) {
             const auto pill = r.inset(standaloneAddress() ? 0.f : 3.f);
             if (distractionButtonRect(pill,false).contains(p)) return {Part::DistractionCancel,j};
@@ -1417,6 +1480,7 @@ ToolbarGroup BrowserToolbar::customizationButton(CustomToolbarItem item) const {
         lifted.buttons = group.buttons;
         lifted.separators = group.separators;
         lifted.leadingWidth_ = group.leadingWidth_;
+        lifted.singleAction_ = group.singleAction_;
         lifted.glassStyle = group.glassStyle;
     } else if (auto hit = actionHit(item); auto group = actionGroupFor(hit.part)) {
         lifted.frame = group->cell(hit.i);
@@ -1536,7 +1600,8 @@ void BrowserToolbar::cancel() {
     edit_.handleMouseUp();
 }
 Rect BrowserToolbar::selectionRect() const {
-    Rect pill = visualTabRect(selected).inset(standaloneAddress() ? 0.f : 3.f);
+    // The pill has its own origin. Interpolate it only once, like each slot.
+    Rect pill = reflowTabRect(selected).inset(standaloneAddress() ? 0.f : 3.f);
     if (departing_ < 0) return pill;
     return transition.interpolate(previousPill_, pill, switchTime_);
 }
@@ -1545,14 +1610,16 @@ void BrowserToolbar::beginSwitch(int i) {
     cancelPagePress();
     dismissTabPreview();
     previousPill_ = selectionRect();
-    departing_ = -1;
+    std::vector<Rect> liveSlots;
     if (!reducedMotion_ && !standaloneAddress() && visible_ > 1 && selected >= first_ && selected < first_ + visible_ && i >= first_ &&
         i < first_ + visible_ && closeOffsets_.size() == tabs.size()) {
-        previousSlots_.resize(visible_);
-        for (int j = 0; j < visible_; ++j)
-            previousSlots_[j] = tabRect(first_ + j);
+        liveSlots.resize(visible_);
+        for (int j = 0; j < visible_; ++j) liveSlots[j] = visualTabRect(first_ + j);
+        previousSlots_ = std::move(liveSlots);
         departing_ = selected;
         switchTime_ = 0;
+    } else {
+        departing_ = -1;
     }
     addressSlide_.elapsed = 0;
     selected = i;
@@ -1566,6 +1633,7 @@ void BrowserToolbar::setReducedMotion(bool reduced) {
     dropFromSlots_.clear();
     loadProgressWidth_.snap(loadProgressTarget_);
     loadProgressOpacity_.snap(loadProgressVisible_ ? 1.f : 0.f);
+    distractionMorph_.snap(distractionControlActive_ ? 1.f : 0.f);
     departing_ = -1;
     addressSlide_.elapsed = editing_ ? AddressSlide::duration : 0.f;
     if (previewTab_ >= 0) previewFrame_ = tabPreviewTarget(previewTab_);
@@ -1644,8 +1712,11 @@ void BrowserToolbar::drawAddressEditor(const ElementContext &c, DrawList &out, R
         for (size_t i = first; i < out.texts.size(); ++i) out.texts[i].snapToPixels = false;
         return;
     }
-    drawAddressText(c, out, renderer, field, edit_, "Search or enter website name",
+    const auto first = out.texts.size();
+    const auto prompt = edit_.empty() ? fitToolbarLabel(renderer, addressPrompt, field.w) : std::string{};
+    drawAddressText(c, out, renderer, field, edit_, prompt,
                     addressSelectionColor, addressCompletion.suffix, addressCompletion.suffixSelected);
+    if (edit_.empty()) styleAddressPrompt(renderer, out, first);
 }
 
 void BrowserToolbar::setAddressCompletion(std::string fullText, size_t selectFromByte,
@@ -1834,7 +1905,7 @@ static std::string tabHost(const std::string& url) {
 
 std::string BrowserToolbar::displayAddress(const BrowserTab& tab) const {
     if (tab.address.empty()) return "Start Page";
-    if (tab.address.starts_with("safarium://")) return "Search or enter website name";
+    if (tab.address.starts_with("safarium://")) return addressPrompt;
     if (showFullWebsiteAddress) return tab.address;
     auto host = tabHost(tab.address);
     if (host.empty()) return tab.address;
@@ -2284,6 +2355,8 @@ bool BrowserToolbar::input(const InputEvent &e) {
         menu_.input(e);
         return false;
     }
+    if (e.type == E::GestureContacts || e.type == E::Magnify || e.type == E::SmartMagnify)
+        return false;
     if (e.type != E::MouseMove || (hover_.part != Part::Tab && (mouse_ - Vec2{e.x, e.y}).lenSq() > 4))
         dwell_ = 0;
     if (e.type != E::KeyDown) mouse_ = {e.x, e.y};
@@ -2339,11 +2412,10 @@ bool BrowserToolbar::input(const InputEvent &e) {
         if (distractionControlActive_) return h.part == Part::DistractionStatus || h.part == Part::DistractionCancel || h.part == Part::DistractionDone;
         if (standaloneAddress() || !addressVisible() || down_.part != Part::Empty) return false;
         // Capture the tab, including its accessories, without selecting it.
-        for (int i = first_; i < first_ + visible_; ++i) {
-            if (tabRect(i).contains(mouse_) && !tabs[i].pinned && tabs.size() > 1) {
-                down_ = {Part::MiddleClose, i};
-                return true;
-            }
+        const int i = tabAt(mouse_);
+        if (i >= 0 && !tabs[i].pinned && tabs.size() > 1) {
+            down_ = {Part::MiddleClose, i};
+            return true;
         }
         return false;
     }
@@ -2351,7 +2423,7 @@ bool BrowserToolbar::input(const InputEvent &e) {
         if (down_.part != Part::MiddleClose) return false;
         int i = down_.i;
         cancel();
-        if (i < int(tabs.size()) && tabs.size() > 1 && !tabs[i].pinned && tabRect(i).contains(mouse_)) closeTab(i);
+        if (i < int(tabs.size()) && tabs.size() > 1 && !tabs[i].pinned && tabAt(mouse_) == i) closeTab(i);
         return true;
     }
     if (e.type == E::KeyDown) {
@@ -2531,7 +2603,7 @@ bool BrowserToolbar::input(const InputEvent &e) {
                 }
                 dragTrack_ = track_;
                 dropFromSlots_.clear();
-                reorderLift_.begin(reducedMotion_);
+                reorderLift_.begin(reducedMotion_, down_.i);
                 dragging_ = true;
                 target_ = down_.i;
                 addressSlide_.elapsed = 0;
@@ -2576,7 +2648,7 @@ bool BrowserToolbar::input(const InputEvent &e) {
         if (drag) {
             if (!detached) {
                 moveTab(pressed.i, to);
-                if (!releaseFrames.empty()) reorderLift_.land(to);
+                if (!releaseFrames.empty()) reorderLift_.land(to, pressed.i);
                 dropFromSlots_ = std::move(releaseFrames);
                 dropElapsed_ = 0;
                 dropDuration_ = .27f;
@@ -2658,7 +2730,7 @@ void BrowserToolbar::dismissTabPreview() {
 Rect BrowserToolbar::tabPreviewAnchor(int index) const {
     if (tabLayout == "separate" && separateTabRect) return separateTabRect(index);
     if (standaloneAddress()) return {};
-    return tabRect(index);
+    return visualTabRect(index);
 }
 
 Rect BrowserToolbar::tabPreviewTarget(int index) const {
@@ -2896,7 +2968,7 @@ float BrowserToolbar::readerAvailableHintAlpha(int tabIndex) const {
 }
 
 bool BrowserToolbar::hasActiveAnimation() const {
-    if (readerHintTab_ >= 0 || menu_.isAnimatingClose()) return true;
+    if (readerHintTab_ >= 0 || menu_.isAnimatingClose() || downloads.animating()) return true;
     if (customizing && !reducedMotion_) return true;
     if (dragging_ || reorderLift_.settling() || down_.part != Part::Empty || previewPressed_) return true;
     if (navigationTarget_ >= 0 && navigationTarget_ != navigationButtonCount()) return true;
@@ -2908,6 +2980,8 @@ bool BrowserToolbar::hasActiveAnimation() const {
                                   !activeReaderNow && !overviewActive && !distractionControlActive_;
     if (translateTarget_ >= 0 && translateTarget_ != (wantTranslateNow ? 1 : 0)) return true;
     if (profileReveal_.running() || translateReveal_.running() || translateBusy_) return true;
+    if (distractionMorph_.moving() ||
+        std::fabs(distractionMorph_.value - (distractionControlActive_ ? 1.f : 0.f)) > 1e-3f) return true;
     if (!dropFromSlots_.empty() || departing_ >= 0) return true;
     if (loadProgressActive_ || loadProgressVisible_ || loadProgressWidth_.running() || loadProgressOpacity_.running())
         return true;
@@ -2946,7 +3020,6 @@ double BrowserToolbar::nextIdleWakeSeconds(float currentTime) const {
 }
 
 void BrowserToolbar::tick(float dt) {
-    reorderLift_.tick(dt);
     bool reflow = false;
     for (auto& surface : surfaces_) {
         if (surface.travel.remaining <= 0) continue;
@@ -2979,6 +3052,17 @@ void BrowserToolbar::tick(float dt) {
         translateTarget_ = trTarget;
     }
     if (translateReveal_.running()) translateReveal_.tick(dt);
+    const float distTarget = distractionControlActive_ ? 1.f : 0.f;
+    if (reducedMotion_) {
+        distractionMorph_.snap(distTarget);
+    } else if (distractionMorph_.moving() || std::fabs(distractionMorph_.value - distTarget) > 0.001f) {
+        distractionMorph_.target = distTarget;
+        distractionMorph_.step(dt);
+        if (std::fabs(distractionMorph_.value - distTarget) < 0.001f &&
+            std::fabs(distractionMorph_.velocity) < 0.002f) {
+            distractionMorph_.snap(distTarget);
+        }
+    }
     if (editing_ && active_ && addressPanelHeight > 0) {
         syncAddressScroll(addressPanel());
         if (wheelReleaseTime_ > 0 && time_ >= wheelReleaseTime_) {
@@ -2993,6 +3077,7 @@ void BrowserToolbar::tick(float dt) {
         dropElapsed_ += dt;
         if (dropElapsed_ >= dropDuration_) dropFromSlots_.clear();
     }
+    reorderLift_.tick(dt, dragging_ || !dropFromSlots_.empty());
     stepLoadingProgress(dt);
     if (readerHintTab_ >= 0) {
         if (readerHintTab_ != selected || editing_ || overviewActive ||
@@ -3009,7 +3094,7 @@ void BrowserToolbar::tick(float dt) {
     }
     menu_.tick(dt);
     if (!menu_.isOpen()) recentMenu_ = false;
-    downloads.tick(dt);
+    downloads.tick(dt, reducedMotion_);
     auto previousHover = hover_;
     hover_ = (!active_ || menu_.isOpen() || downloads.isOpen()) ? Hit{} : hit(mouse_);
     updateTabPreview(dt);
@@ -3216,7 +3301,7 @@ void BrowserToolbar::updateButtonTracking(float dt) {
         const int pressed = down_.part == part ? down_.i : -1;
         int i = down_.part == Part::Empty && hover_.part == part ? hover_.i : -1;
         if (&g == pressedGroup && pressed >= 0 && pressed < int(g.buttons.size()) && g.buttons[pressed].enabled) {
-            const Rect bounds = g.cell(pressed).inset(tracksMenu && hold_ < longPressDelay ? -4.f : 0.f);
+            const Rect bounds = g.hitBounds(pressed).inset(tracksMenu && hold_ < longPressDelay ? -4.f : 0.f);
             if (bounds.contains(mouse_)) i = pressed;
         }
         if (part == trigger.part) {
@@ -3405,17 +3490,19 @@ void BrowserToolbar::drawTab(const ElementContext &c, DrawList &out, Renderer &r
     };
     const bool start = (current && overviewActive) || tab.address.empty() || tab.address.starts_with("safarium://");
     if (current && start && !c.windowActive) {
-        const std::string prompt = "Search or enter website name";
-        float w = renderer.measureTextWidth(prompt, 13, FontWeight::Medium);
+        const auto prompt = fitToolbarLabel(renderer, addressPrompt, r.w - 42);
+        const float w = renderer.measureTextWidth(prompt, 13, regular);
         float x = std::max(r.x + 13, r.center().x - (w + 21) * .5f);
         const float promptAlpha = privateCurrent ? .76f : .50f;
         putTextCmd(c, out, "sf:magnifyingglass", x + 6, cy, 12, regular, toolbarInk(c, promptAlpha), 1);
-        putTextCmd(c, out, prompt, x + 19, cy - .5f, 13, FontWeight::Medium, toolbarInk(c, promptAlpha), 0, 1,
+        const auto first = out.texts.size();
+        putTextCmd(c, out, prompt, x + 19, cy - .5f, 13, regular, toolbarInk(c, promptAlpha), 0, 1,
                    {r.x + 10, r.y, r.w - 20, r.h});
+        styleAddressPrompt(renderer, out, first);
         return;
     }
     bool page = current && !start;
-    std::string label = current ? (overviewActive ? "Search or enter website name" : displayAddress(tab)) : tab.title;
+    std::string label = current ? (overviewActive ? addressPrompt : displayAddress(tab)) : tab.title;
     if (current && !overviewActive && tab.address.starts_with("chrome-extension://") && !tab.title.empty()) label = tab.title;
     const bool hasAccessory = bool(tab.pageIndicator) || badge || translate;
     auto layout = layoutTabLabel(renderer, r, label, current, !start, i == first_, current && !editor && hasAccessory,
@@ -3541,6 +3628,7 @@ void BrowserToolbar::drawTab(const ElementContext &c, DrawList &out, Renderer &r
     if (hintAlpha < 0.995f) {
         const size_t beforeTxt = out.texts.size();
         drawTabLabel(c, out, label, titleX, cy, left, right, current);
+        if (current && start) styleAddressPrompt(renderer, out, beforeTxt);
         if (hintAlpha > 0.005f) {
             for (size_t ti = beforeTxt; ti < out.texts.size(); ++ti) out.texts[ti].color.w *= (1.f - hintAlpha);
         }
@@ -3654,7 +3742,7 @@ void BrowserToolbar::drawStandaloneAddress(const ElementContext &c, DrawList &ou
     const float left = page ? pageEnd + (indicator ? 24.f : 0.f) + (badge ? 24.f : 0.f) : r.x + 12.f;
     const float right = r.right() - (reload ? (translate ? 58.f : 34.f) : 12.f);
     const float available = right - left;
-    const std::string title = (overviewActive || (!page && !c.windowActive)) ? "Search or enter website name" :
+    const std::string title = (overviewActive || (!page && !c.windowActive)) ? addressPrompt :
         (tab.address.starts_with("chrome-extension://") && !tab.title.empty() ? tab.title : displayAddress(tab));
     const std::string label = fitToolbarLabel(renderer, title, available - 22.f);
     const float labelWidth = renderer.measureTextWidth(label, 13, FontWeight::Regular);
@@ -3693,6 +3781,7 @@ void BrowserToolbar::drawStandaloneAddress(const ElementContext &c, DrawList &ou
         if (hintAlpha < 0.995f) {
             const size_t beforeTxt = out.texts.size();
             drawTabLabel(addressContext, out, label, titleX, cy, left, right, true);
+            if (!page) styleAddressPrompt(renderer, out, beforeTxt);
             if (hintAlpha > 0.005f) {
                 for (size_t ti = beforeTxt; ti < out.texts.size(); ++ti) out.texts[ti].color.w *= (1.f - hintAlpha);
             }
@@ -3736,8 +3825,11 @@ void BrowserToolbar::drawDistractionControls(const ElementContext& c, DrawList& 
 
 void BrowserToolbar::drawTabs(const ElementContext &c, DrawList &out, Renderer &renderer) {
     const bool darkFrost = c.darkMode && c.frostedToolbar && !c.custom;
-    const bool darkWebTab = c.darkMode && !c.custom && !privateMode && !overviewActive &&
+    const bool darkWebTab = c.darkMode && !c.custom && !overviewActive &&
                             !tabs[selected].address.empty();
+    // On dark pages the compact selection already has a dark glass face.
+    // The additional private tint would cover the page reflection.
+    const bool privateTint = privateMode && !darkWebTab;
     auto drawTrack = [&](Rect bounds) {
         const auto first = out.glassMain.size();
         const auto firstBackdrop = out.backdropRects.size();
@@ -3799,6 +3891,10 @@ void BrowserToolbar::drawTabs(const ElementContext &c, DrawList &out, Renderer &
         }
     };
     GlassStyleOverride selectionStyle = safarium::darkTabSelectionStyle(c);
+    if (privateMode && darkWebTab) {
+        selectionStyle.hdrRestingExposure = 1.f;
+        selectionStyle.hdrMaxHeadroom = 1.f;
+    }
     if (darkWebTab && !editing_) {
         // The refractive track is darker. Match the same #363839 face on a
         // #17191a page in both modes while keeping backdrop transmission equal.
@@ -3807,21 +3903,90 @@ void BrowserToolbar::drawTabs(const ElementContext &c, DrawList &out, Renderer &
         selectionStyle.faceWhite = .96f;
         selectionStyle.maxLuma = .36f;
     }
-    if (distractionControlActive_) {
-        const auto pill = tabRect(selected).inset(standaloneAddress() ? 0.f : 3.f);
-        auto context = selectedAddressContext(c,false);
+    const float distT = clampf(distractionMorph_.value, 0.f, 1.f);
+    auto applySliceAlphaAndClip = [&](size_t rectStart, size_t imgStart, size_t textStart, float alpha, Rect clipBox) {
+        const Vec4 clipV{clipBox.x, clipBox.y, std::max(0.f, clipBox.w), std::max(0.f, clipBox.h)};
+        auto intersect = [&](Vec4& c) {
+            if (clipV.z <= 0.f || clipV.w <= 0.f) return;
+            if (c.z <= 0.f || c.w <= 0.f) { c = clipV; return; }
+            const float x0 = std::max(c.x, clipV.x), y0 = std::max(c.y, clipV.y);
+            const float x1 = std::min(c.x + c.z, clipV.x + clipV.z), y1 = std::min(c.y + c.w, clipV.y + clipV.w);
+            c = (x1 > x0 && y1 > y0) ? Vec4{x0, y0, x1 - x0, y1 - y0} : Vec4{-2.f, -2.f, 1.f, 1.f};
+        };
+        for (size_t j = rectStart; j < out.uiMainRects.size(); ++j) {
+            out.uiMainRects[j].fillColor.w *= alpha;
+            out.uiMainRects[j].borderColor.w *= alpha;
+            out.uiMainRects[j].shadowColor.w *= alpha;
+            intersect(out.uiMainRects[j].clipRect);
+        }
+        for (size_t j = imgStart; j < out.images.size(); ++j) {
+            if (out.images[j].style.layer == ImageLayer::Main) {
+                out.images[j].style.opacity *= alpha;
+                intersect(out.images[j].style.clipRect);
+            }
+        }
+        for (size_t j = textStart; j < out.texts.size(); ++j) {
+            if (out.texts[j].tier == 1) {
+                out.texts[j].color.w *= alpha;
+                intersect(out.texts[j].clipRect);
+            }
+        }
+    };
+    if (distT > 0.002f) {
+        const bool standalone = standaloneAddress();
+        const Rect dTrack = distractionTrack_.w > 1.f ? distractionTrack_ : track_;
+        const Rect nTrack = normalTrack_.w > 1.f ? normalTrack_ : track_;
+        auto lerpR = [](Rect a, Rect b, float t) -> Rect {
+            return {lerpf(a.x, b.x, t), lerpf(a.y, b.y, t), lerpf(a.w, b.w, t), lerpf(a.h, b.h, t)};
+        };
+        const Rect curTrack = lerpR(nTrack, dTrack, distT);
+        const Rect nPill = standalone
+            ? nTrack
+            : ((selected >= normalFirst_ && selected - normalFirst_ < int(normalSlots_.size()))
+                   ? normalSlots_[selected - normalFirst_].inset(3.f)
+                   : nTrack.inset(3.f));
+        const Rect dPill = dTrack.inset(standalone ? 0.f : 3.f);
+        const Rect curPill = lerpR(nPill, dPill, distT);
+
+        auto context = selectedAddressContext(c, false);
         if (privateMode) context.darkMode = true;
-        if (standaloneAddress()) {
+        if (standalone) {
             const auto fg = out.glassMain.size(), fr = out.uiMainRects.size();
-            drawToolbarSurface(context, out, pill);
+            drawToolbarSurface(context, out, curPill);
             if (privateMode) applyPrivatePillSurface(c, out, fg, fr);
         } else {
-            drawTrack(track_);
+            drawTrack(curTrack);
+            const float inactiveAlpha = clampf(1.f - distT / 0.45f, 0.f, 1.f);
+            if (inactiveAlpha > 0.002f && normalSlots_.size() == size_t(normalVisible_)) {
+                const Rect trackClip{curTrack.x + 2.f, curTrack.y, std::max(0.f, curTrack.w - 4.f), curTrack.h};
+                const size_t r0 = out.uiMainRects.size(), i0 = out.images.size(), t0 = out.texts.size();
+                for (int i = normalFirst_ + 1; i < normalFirst_ + normalVisible_; ++i) {
+                    if (i == selected || i - 1 == selected || tabs[i].pinned || tabs[i - 1].pinned) continue;
+                    drawTabDivider(c, out, {normalSlots_[i - normalFirst_].x, curTrack.center().y}, .15f);
+                }
+                for (int i = normalFirst_; i < normalFirst_ + normalVisible_; ++i) {
+                    if (i == selected) continue;
+                    drawTab(c, out, renderer, i, normalSlots_[i - normalFirst_], false, false);
+                }
+                applySliceAlphaAndClip(r0, i0, t0, inactiveAlpha, trackClip);
+            }
             const auto fg = out.glassMain.size(), fr = out.uiMainRects.size();
-            drawTabSurface(context, out, pill, false, false, false, false, selectionStyle);
-            if (privateMode) applyPrivatePillSurface(c, out, fg, fr);
+            drawTabSurface(context, out, curPill, false, false, false, false, selectionStyle);
+            if (privateTint) applyPrivatePillSurface(c, out, fg, fr);
         }
-        drawDistractionControls(context,out,renderer,pill);
+        const float addrAlpha = clampf(1.f - distT / 0.42f, 0.f, 1.f);
+        if (addrAlpha > 0.002f) {
+            const size_t r0 = out.uiMainRects.size(), i0 = out.images.size(), t0 = out.texts.size();
+            const Rect pillSlot = standalone ? curPill : curPill.inset(-3.f);
+            drawTab(context, out, renderer, selected, pillSlot, false, true);
+            applySliceAlphaAndClip(r0, i0, t0, addrAlpha, curPill);
+        }
+        const float ctrlAlpha = clampf((distT - 0.36f) / 0.64f, 0.f, 1.f);
+        if (ctrlAlpha > 0.002f) {
+            const size_t r0 = out.uiMainRects.size(), i0 = out.images.size(), t0 = out.texts.size();
+            drawDistractionControls(context, out, renderer, curPill);
+            applySliceAlphaAndClip(r0, i0, t0, ctrlAlpha, curPill);
+        }
         return;
     }
     if (standaloneAddress()) {
@@ -3839,11 +4004,26 @@ void BrowserToolbar::drawTabs(const ElementContext &c, DrawList &out, Renderer &
             track = {first.x, track.y, last.right() - first.x, track.h};
     }
     drawTrack(track);
+    const bool switching = departing_ >= 0 && previousSlots_.size() == size_t(visible_);
+    const int landing = !dragging_ && !dropFromSlots_.empty() ? selected : -1;
+    const float swFrac = switching && transition.duration > 0.f ? clampf(switchTime_ / transition.duration, 0.f, 1.f) : 1.f;
+    const float swEase = transition.curve ? transition.curve(swFrac) : (swFrac * swFrac * (3.f - 2.f * swFrac));
     for (int i = first_ + 1; i < first_ + visible_; ++i) {
-        if (i == selected || i - 1 == selected || tabs[i].pinned || tabs[i-1].pinned || dragging_) continue;
-        drawTabDivider(c, out, {visualTabRect(i).x, track_.center().y},
-                       .15f *
-                           (hoveredTab_ == i || hoveredTab_ == i - 1 ? 0.f : 1.f));
+        if (tabs[i].pinned || tabs[i-1].pinned || dragging_) continue;
+        const bool nextToSelected = (i == selected || i - 1 == selected);
+        const bool nextToDeparting = switching && (i == departing_ || i - 1 == departing_);
+        float divOpacity = 1.f;
+        if (nextToSelected && !switching) continue;
+        if (nextToSelected) divOpacity = 1.f - swEase;
+        else if (nextToDeparting) divOpacity = swEase;
+        if (hoveredTab_ == i || hoveredTab_ == i - 1) divOpacity = 0.f;
+        if (divOpacity <= 0.004f) continue;
+        const float divX = visualTabRect(i).x;
+        if (reorderLift_.landingWhere([&](int index) {
+            const auto cover = visualTabRect(index);
+            return divX > cover.x && divX < cover.right();
+        }, landing) >= 0) continue;
+        drawTabDivider(c, out, {divX, track_.center().y}, .15f * divOpacity);
     }
     if (!dragging_ || down_.i != selected) {
         Rect pill = dragging_ ? dragSlots_[selected - first_].inset(3, 3) : selectionRect();
@@ -3857,7 +4037,7 @@ void BrowserToolbar::drawTabs(const ElementContext &c, DrawList &out, Renderer &
         const auto firstRect = out.uiMainRects.size();
         drawTabSurface(addressContext, out, pill, !dragging_ && departing_ < 0 && actionsVisible_, editing_, compactHover,
                        (overviewActive || tabs[selected].address.empty()), selectionStyle);
-        if (!privateMode && !addressContext.windowActive && !c.custom && out.uiMainRects.size() > firstRect) {
+        if (!privateTint && !addressContext.windowActive && !c.custom && out.uiMainRects.size() > firstRect) {
             out.uiMainRects[firstRect].fillColor = addressContext.darkMode
                 ? Vec4::rgba(1.f, 1.f, 1.f, .10f)
                 : Vec4::rgba(1.f, 1.f, 1.f, .24f);
@@ -3898,7 +4078,7 @@ void BrowserToolbar::drawTabs(const ElementContext &c, DrawList &out, Renderer &
                 g.hdrRestingRimStrength = .20f;
             }
         }
-        if (privateMode) applyPrivatePillSurface(c, out, firstGlass, firstRect);
+        if (privateTint) applyPrivatePillSurface(c, out, firstGlass, firstRect);
         if (selection_.contains(selected))
             out.uiMainRects.push_back(makeRectCmd(c, pill, 15, {}, toolbarInk(c, c.darkMode ? .36f : .26f), 1.5f));
         safarium::drawSafariAddressFocusRing(c, out, pill, addressProgress());
@@ -3907,7 +4087,7 @@ void BrowserToolbar::drawTabs(const ElementContext &c, DrawList &out, Renderer &
                dragDepartingTab_ != down_.i && dragMorphElapsed_ < .15f) {
         const float fade = 1.f - clampf(dragMorphElapsed_ / .15f, 0.f, 1.f);
         const Rect oldPill = dragSlots_[dragDepartingTab_ - first_].inset(3, 3);
-        const Vec4 ghostFill = privateMode
+        const Vec4 ghostFill = privateTint
             ? Vec4::rgba(.34f, .34f, .36f, .42f * fade * fade)
             : (c.darkMode ? Vec4::hex(0xffffff, .16f * fade * fade)
                           : Vec4::hex(0xffffff, .44f * fade * fade));
@@ -3916,38 +4096,28 @@ void BrowserToolbar::drawTabs(const ElementContext &c, DrawList &out, Renderer &
     for (int i = first_; i < first_ + visible_; ++i) {
         if (dragging_ && down_.i == i) continue;
         Rect r = dragging_ ? dragSlots_[i - first_] : visualTabRect(i);
-        // The selection slides continuously. Keep outgoing text at its old
-        // anchor and cross through zero before revealing the new title or URL.
+        // Glide every slot continuously while crossfading active/inactive typography
+        // cleanly without freezing or blinking out mid-transition.
         bool current = i == selected;
-        float opacity = 1;
-        if (departing_ >= 0 && previousSlots_.size() == size_t(visible_)) {
-            const Rect old = previousSlots_[i - first_];
+        float opacity = 1.f;
+        if (switching) {
             if (i == departing_ || current) {
-                const bool longHop = departing_ >= first_ && departing_ - first_ < int(previousSlots_.size()) &&
-                    std::abs(tabRect(selected).x - previousSlots_[departing_ - first_].x) > 110.f;
-                const float dur = std::max(.01f, transition.duration);
-                const float outDur = std::min(.07f, dur * .30f);
-                const float inDelay = longHop ? std::min(.11f, dur * .44f) : std::min(.08f, dur * .32f);
-                const float inDur = std::max(.08f, std::min(.13f, dur - inDelay));
-                if (switchTime_ < outDur) {
-                    current = i == departing_;
-                    r = old;
-                    float u = clampf(switchTime_ / outDur, 0.f, 1.f);
+                const float split = 0.36f;
+                if (swFrac < split) {
+                    current = (i == departing_);
+                    const float u = clampf(swFrac / split, 0.f, 1.f);
                     opacity = (1.f - u) * (1.f - u);
-                } else if (switchTime_ < inDelay) {
-                    opacity = 0.f;
                 } else {
-                    float u = clampf((switchTime_ - inDelay) / inDur, 0.f, 1.f);
+                    const float u = clampf((swFrac - split) / (1.f - split), 0.f, 1.f);
                     opacity = 1.f - (1.f - u) * (1.f - u);
                 }
-            } else {
-                r = transition.interpolate(old, r, switchTime_);
             }
         }
         const auto rectStart = out.uiMainRects.size(), textStart = out.texts.size(), imageStart = out.images.size();
         ElementContext tabCtx = c;
         if (current && privateMode) tabCtx.darkMode = true;
-        const ScopedPopoverTransform settle(out, {r.center(), reorderLift_.landingScale(i), 1.f});
+        const auto clip = reorderLift_.landingClip(i, r, [this](int n) { return visualTabRect(n); }, landing);
+        const ScopedPopoverTransform settle(out, {r.center(), reorderLift_.landingScale(i), 1.f}, clip);
         drawTab(tabCtx, out, renderer, i, r, false, current);
         if (opacity < 1) {
             for (auto j = rectStart; j < out.uiMainRects.size(); ++j) {
@@ -4144,6 +4314,14 @@ void BrowserToolbar::resetAddressScroll() {
     wheelReleaseTime_ = 0;
 }
 
+void BrowserToolbar::resetAddressPanelScroll(float scrollY) {
+    resetAddressScroll();
+    if (scrollY > 0.f) {
+        addressScroll_.updateMetrics({.scrollY = scrollY, .contentHeight = addressPanelHeight,
+                                      .viewportHeight = addressPanel().h, .synchronousPosition = true}, true, time_);
+    }
+}
+
 void BrowserToolbar::syncAddressScroll(Rect panel) {
     addressScroll_.reducedMotion = reducedMotion_;
     addressScroll_.updateMetrics({.scrollY = addressScroll_.estimatedScrollY(),
@@ -4190,7 +4368,7 @@ bool BrowserToolbar::scrollAddressPanel(const InputEvent &event) {
 Rect BrowserToolbar::addressPanel() const {
     // Exact AddressBarPopoverView.swift: 576pt Compact, 652pt Separate/Vertical, 12pt margin, 5/8pt gap.
     const bool standalone = standaloneAddress();
-    const float targetW = standalone ? 652.f : 576.f;
+    const float targetW = goldenGateSuggestions ? 438.f : standalone ? 652.f : 576.f;
     const float minX = contentLeft_ + 12.f;
     const float maxW = std::max(0.f, width_ - minX - 12.f);
     const float w = std::min(targetW, maxW);
@@ -4370,7 +4548,7 @@ void BrowserToolbar::drawPreviewCard(const ElementContext& c, DrawList& out, Ren
                regular, domainInk, 0, 2, clip);
 }
 void BrowserToolbar::drawWindowLights(const ElementContext& c, DrawList& out) const {
-    // Native AppKit windows own their entire button group, including hover.
+    // AppKit handles clicks even when we paint the background window's discs.
     if (!lights.visible) return;
     const int pressed = down_.part == Part::Light && down_ == hover_ ? down_.i : -1;
     auto draw = [&](bool glyphs, float opacity) {
@@ -4434,10 +4612,10 @@ void BrowserToolbar::draw(ElementContext c, DrawList &out, Renderer &renderer, c
     }
     for (auto i = firstText; i < out.texts.size(); ++i)
         out.texts[i].toolbarCoverage = c.windowActive || out.texts[i].color.w < .999f;
-    // The toolbar follows the page tint. A bright page must not turn a
-    // dark window's popovers light.
+    // A dark toolbar needs dark popovers even in a light window. Keep the
+    // dark window appearance when a bright page lightens the toolbar.
     auto overlay = c;
-    overlay.darkMode = darkWindow.value_or(c.darkMode);
+    overlay.darkMode = c.darkMode || darkWindow.value_or(false);
     overlay.blackBackdrop = false;
     if (addressVisible() && addressProgress() > .001f && drawAddressContent && !menu_.isOpen() && !downloads.isOpen()) {
         Rect box = addressPanel();
@@ -4481,7 +4659,8 @@ void BrowserToolbar::draw(ElementContext c, DrawList &out, Renderer &renderer, c
         }
     }
     menu_.glassStyle = savedGlass;
-    drawTabPreview(overlay, out, renderer);
+    // The hover card always follows the tab underneath it.
+    drawTabPreview(c, out, renderer);
     drawToolTip(overlay, out, renderer);
     for (auto i = overlayTextStart; i < out.texts.size(); ++i)
         out.texts[i].toolbarCoverage = c.windowActive || out.texts[i].color.w < .999f;

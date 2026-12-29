@@ -1,6 +1,9 @@
 #include "safarium_app.hpp"
 #include "local_extension_install.hpp"
 #include "described_extension_installation.hpp"
+#ifdef __APPLE__
+#include "extension_runtime_mac.hpp"
+#endif
 #include <algorithm>
 #include <cctype>
 #include <filesystem>
@@ -38,6 +41,9 @@ std::string extensionCreationDate(double installedAt) {
 
 std::string formatShortcutDisplay(const std::string& raw) {
 #ifdef __APPLE__
+    // Chromium already formats active macOS bindings with modifier glyphs.
+    // Byte-wise case conversion can corrupt those UTF-8 sequences.
+    if (raw.find('+') == std::string::npos) return raw;
     bool control = false, option = false, shift = false, command = false;
     std::string key;
     size_t start = 0;
@@ -102,7 +108,15 @@ void syncExtensionDetails(const std::shared_ptr<ExtensionDetailState>& state,
 }
 
 std::string shortcutFromKey(const InputEvent& ev) {
-    const auto ch = static_cast<unsigned char>(ev.ch);
+    auto ch = static_cast<unsigned char>(ev.ch);
+#ifdef __APPLE__
+    // AppKit's charactersIgnoringModifiers still includes Shift (e.g. ⇧9 is '(').
+    if (ev.shift && !std::isalnum(ch)) {
+        constexpr uint32_t digits[] = {29, 18, 19, 20, 21, 23, 22, 26, 28, 25};
+        for (int i = 0; i < 10; ++i)
+            if (ev.keyCode == digits[i]) ch = '0' + i;
+    }
+#endif
     if (!std::isalnum(ch) || !(ev.cmd || ev.ctrl || ev.alt)) return {};
     std::string key;
 #ifdef __APPLE__
@@ -121,6 +135,51 @@ float extBtnWidth(Renderer* renderer, const std::string& label, float minW = 72.
     return std::ceil(std::max(minW, renderer->measureTextWidth(label, 13.f, FontWeight::Regular) + 26.f));
 }
 } // namespace
+
+#ifdef __APPLE__
+bool SafariumApp::handleExtensionShortcut(const InputEvent& ev) {
+    if (extensions::shortcuts().empty() || !(ev.cmd || ev.ctrl || ev.alt) ||
+        auxiliaryWindow_ != AuxiliaryWindow::None || privateLocked_ || welcome_ ||
+        tabOverviewOpen_ || overviewAnimating_ || hasActiveGlassOverlay() || findBarFocused_ ||
+        bookmarkSearchFocused_ || historySearchFocused_ || isFileDialogOpen() ||
+        (profile_->nativeLifecycle && profile_->activeKeyWindow != this)) return false;
+    const auto key = formatShortcutDisplay(shortcutFromKey(ev));
+    if (key.empty()) return false;
+    for (const auto& binding : extensions::shortcuts()) {
+        if (binding.key != key) continue;
+        const auto& installed = extensionStore_.extensions();
+        auto ext = std::find_if(installed.begin(), installed.end(), [&](const auto& item) {
+            return item.id == binding.id;
+        });
+        if (ext == installed.end() || !ext->enabled || profile_->pendingExtensionChanges.contains(ext->id) ||
+            (privateMode_ ? !ext->allowInPrivate : !profile_->profiles.isExtensionEnabled(activeProfileId_, ext->id)))
+            continue;
+        if (extensions::repeatingShortcut()) return true;
+        const auto& name = binding.command;
+        if (!ext->popupPath.empty() &&
+            (name == "_execute_action" || name == "_execute_browser_action" || name == "_execute_page_action")) {
+            auto slot = std::find(toolbarExtIDs_.begin(), toolbarExtIDs_.end(), ext->id);
+            if (slot == toolbarExtIDs_.end()) {
+                // A hidden toolbar item can still have an assigned shortcut.
+                if (bar_.selected < 0 || bar_.selected >= int(bar_.tabs.size())) return false;
+                auto anchor = bar_.tabRect(bar_.selected);
+                if (anchor.w <= 0) return false;
+                return showNativeExtensionPanel(*ext, anchor);
+            }
+            setExtensionPopoverIdx(int(slot - toolbarExtIDs_.begin()));
+            return true;
+        }
+        if (bar_.selected < 0 || bar_.selected >= int(webTabs_.size()) || !bar_.tabs[bar_.selected].isWebPage())
+            return false;
+        auto& slot = webTabs_[bar_.selected];
+        if (!slot.tab) return false;
+        // A key can arrive between selection and the next paint.
+        extensions::setTab(slot.tab->browserIdentifier(), slot.url, slot.pageTitle, privateMode_, slot.isLoading, slot.frame);
+        return extensions::sendCommand(ext->id, name, privateMode_);
+    }
+    return false;
+}
+#endif
 
 void SafariumApp::promptLocalExtension(bool archive) {
     if (privateLocked_ || fileDialogPending() || profile_->localExtensionInstall) return;
@@ -668,12 +727,10 @@ void SafariumApp::drawExtensionSettingsPane(const ElementContext& ctx, DrawList&
     }
     const float btnY = std::max(artwork.bottom() - 12, y + 3);
     auto headerButton = [&](GlassButton& button, const std::string& label, float left, bool destructive = false) {
-        configureGlassCapsuleButton(button, label);
-        button.config.labelColor = destructive ? Vec4::hex(0xff3b30) : tc.textPrimary;
-        if (destructive) {
-            button.config.glass.variant = GlassVariant::Tinted;
-            button.config.glass.tintColor = Vec4::hex(0xff3b30, .20f);
-            button.drawOverlay = {};
+        if (destructive) configureDestructiveGlassCapsuleButton(button, label);
+        else {
+            configureGlassCapsuleButton(button, label);
+            button.config.labelColor = tc.textPrimary;
         }
         button.frame = {left, btnY, extBtnWidth(rendererRef_, label, 54), 25};
         button.setEnabled(!profile_->pendingExtensionChanges.contains(ext.id));

@@ -18,9 +18,16 @@ inline void runPageTranslateTests() {
     check(normalizeTranslateLanguageCode("FR_ca") == "fr", "FR_ca normalizes to fr");
     check(normalizeTranslateLanguageCode("zh-Hans-CN") == "zh-CN", "Simplified Chinese normalizes to zh-CN");
     check(normalizeTranslateLanguageCode("zh-Hant-TW") == "zh-TW", "Traditional Chinese normalizes to zh-TW");
+    check(normalizeTranslateLanguageCode(" zh_Hans_HK ") == "zh-CN", "An explicit script overrides the region");
+    check(normalizeTranslateLanguageCode("zh-Hant-CN") == "zh-TW", "Traditional script overrides the region");
+    check(normalizeTranslateLanguageCode("zh-HK") == "zh-TW", "Region supplies a missing script");
+    check(normalizeTranslateLanguageCode("zh-x-hant") == "zh-CN", "Private-use subtags do not specify a script");
     check(normalizeTranslateLanguageCode("nb-NO") == "no", "Norwegian Bokmal maps to no");
     check(normalizeTranslateLanguageCode("iw") == "he", "Legacy Hebrew maps to he");
     check(normalizeTranslateLanguageCode("auto").empty(), "auto normalizes to empty");
+    check(normalizeTranslateLanguageCode("und-US").empty(), "Undetermined language remains unknown with a region");
+    check(normalizeTranslateLanguageCode("zxx-Latn").empty(), "Nonlinguistic content has no source language");
+    check(normalizeTranslateLanguageCode("e n").empty(), "Whitespace cannot join a broken language code");
     check(normalizeTranslateLanguageCode("123").empty(), "Invalid lang tag rejected");
     check(sameTranslateLanguage("en-GB", "en"), "Base language equivalence");
     check(!sameTranslateLanguage("en", "fr"), "Distinct languages do not match");
@@ -32,6 +39,7 @@ inline void runPageTranslateTests() {
     check(isPreferredPageLanguage("FR_ca", languages), "Secondary preferred languages suppress offers");
     check(isPreferredPageLanguage("zh-Hant", languages), "Preferences beyond the menu limit count");
     check(!isPreferredPageLanguage("zh-Hans", languages), "Distinct writing systems remain translatable");
+    check(!isPreferredPageLanguage("zh-Hans-TW", languages), "A region cannot suppress an offer for another script");
     check(!isPreferredPageLanguage("ja", languages), "Non-preferred languages remain translatable");
     check(!isPreferredPageLanguage("", languages), "Unspecified languages retain manual translation");
 
@@ -98,11 +106,25 @@ inline void runPageTranslateTests() {
     down.y = tr.center().y;
     check(bar.input(down), "Clicking Translate button opens popover");
     check(prepared == 1 && bar.menuOpen(), "Translate popover opens and runs prepareTranslateMenu");
+    ElementContext toolbar{};
+    toolbar.vpW = 1200; toolbar.vpH = 800;
+    toolbar.windowActive = toolbar.darkMode = true;
+    Renderer renderer;
+    auto darkTranslate = [&] {
+        DrawList frame;
+        bar.draw(toolbar, frame, renderer, nullptr, false);
+        return std::any_of(frame.glassOverlay.begin(), frame.glassOverlay.end(),
+            [](const auto& g) { return g.menuSurface && g.darkMode; });
+    };
+    for (int i = 0; i < 30; ++i) bar.tick(1.f / 60);
+    check(darkTranslate(), "Translate matches the dark toolbar in a light window");
 
     InputEvent esc = InputEvent::signal(InputEvent::KeyDown);
     esc.keyCode = KeyCode::Escape;
     bar.input(esc);
     check(!bar.menuOpen(), "Escape dismisses Translate popover");
+    bar.tick(1.f / 60);
+    check(darkTranslate(), "Translate stays dark while closing");
 
     // Standalone address bar layout (separate tabs) also exposes Translate button
     bar.tabLayout = "separate";

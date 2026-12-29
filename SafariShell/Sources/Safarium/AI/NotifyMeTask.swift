@@ -225,6 +225,50 @@ struct NotifyMeTask: Codable, Equatable, Identifiable {
         return url
     }
 
+    /// Match the desktop store's sameNotifyPage. Keep the actual URL for
+    /// navigation and analysis, including every parameter and the fragment.
+    struct PageKey: Hashable {
+        private let page: String
+        private let query: [String]
+        private static let searchMetadata: Set<String> = [
+            "client", "channel", "sca_esv", "sxsrf", "source", "sourceid", "ei", "sei", "iflsig",
+            "uact", "oq", "gs_lp", "gs_lcp", "gs_lcrp", "sclient", "fbs", "ved", "ictx", "biw", "bih", "dpr"
+        ]
+
+        init(_ url: URL) {
+            guard var parts = URLComponents(url: url, resolvingAgainstBaseURL: true) else {
+                page = url.absoluteString
+                query = []
+                return
+            }
+            let raw = parts.percentEncodedQuery ?? ""
+            parts.percentEncodedQuery = nil
+            if parts.percentEncodedPath.hasSuffix("/") { parts.percentEncodedPath.removeLast() }
+            page = parts.string ?? url.absoluteString
+            let search = BrowserSettings.normalizedHost(from: url) == "google.com" &&
+                         parts.percentEncodedPath.hasSuffix("/search")
+            func decoded(_ value: Substring) -> String {
+                let text = value.replacingOccurrences(of: "+", with: " ")
+                return text.removingPercentEncoding ?? text
+            }
+            // Sort by name only so repeated values keep their original order.
+            var parameters: [(name: Substring, raw: String)] = []
+            // Like the desktop parser, preserve unnamed fields between
+            // separators and ignore the final separator alone.
+            var pairs = raw.split(separator: "&", omittingEmptySubsequences: false)
+            if pairs.last?.isEmpty == true { pairs.removeLast() }
+            for pair in pairs {
+                let name = pair.prefix { $0 != "=" }
+                let key = decoded(name)
+                if key.hasPrefix("utm_") || ["gclid", "fbclid", "msclkid"].contains(key) ||
+                   (search && Self.searchMetadata.contains(key)) { continue }
+                let value = search && pair.hasPrefix("q=") ? "q=" + decoded(pair.dropFirst(2)) : String(pair)
+                parameters.append((name, value))
+            }
+            query = parameters.sorted { $0.name < $1.name }.map(\.raw)
+        }
+    }
+
     func evaluation(of sample: NotifyMeSample) -> (notify: Bool, matching: Bool)? {
         guard let condition, let matches = condition.matches(sample, previousDigest: previousDigest) else { return nil }
         // A one-off check reports what holds at its moment; a repeating one alerts when the condition starts holding.

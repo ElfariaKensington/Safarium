@@ -148,14 +148,17 @@ struct NotifyMeBellBadge: View {
 struct NotifyMeView: View {
     let onCancel: () -> Void
     let onDone: () -> Void
+    private let deleteReminder: (() throws -> Void)?
     let onSave: (String, NotifyMeSchedule) async throws -> Void
 
     init(task: NotifyMeTask?, editingSchedule: Bool = false,
          onCancel: @escaping () -> Void, onDone: @escaping () -> Void,
+         onDelete: @escaping (NotifyMeTask) throws -> Void,
          onSave: @escaping (String, NotifyMeSchedule) async throws -> Void) {
         _isEditingSchedule = State(initialValue: editingSchedule)
         self.onCancel = onCancel
         self.onDone = onDone
+        self.deleteReminder = task.map { reminder in { try onDelete(reminder) } }
         self.onSave = onSave
         if let task {
             _promptText = State(initialValue: task.prompt)
@@ -553,6 +556,23 @@ struct NotifyMeView: View {
 
     private var footerBar: some View {
         HStack(spacing: 8) {
+            if let deleteReminder, !showSavedToast {
+                Button(role: .destructive) {
+                    guard analysisTask == nil else { return }
+                    do {
+                        try deleteReminder()
+                        onDone()
+                    } catch {
+                        withAnimation(.easeOut(duration: 0.18)) { errorMessage = error.localizedDescription }
+                    }
+                } label: {
+                    secondaryButtonLabel("Delete", color: .red)
+                }
+                .buttonStyle(.plain)
+                .disabled(analysisTask != nil)
+                .padding(.leading, 22)
+            }
+
             Spacer()
 
             if showSavedToast {
@@ -567,6 +587,15 @@ struct NotifyMeView: View {
         }
     }
 
+    private func secondaryButtonLabel(_ title: LocalizedStringKey, color: Color) -> some View {
+        Text(title)
+            .font(.system(size: 13.5, weight: .medium))
+            .foregroundStyle(color)
+            .frame(width: 72, height: 28)
+            .background(Capsule(style: .circular).fill(Color.black.opacity(0.075)))
+            .contentShape(Capsule(style: .circular))
+    }
+
     private var footerButtons: some View {
         HStack(spacing: 8) {
             Button {
@@ -577,14 +606,7 @@ struct NotifyMeView: View {
                     onCancel()
                 }
             } label: {
-                Text("Cancel")
-                    .font(.system(size: 13.5, weight: .medium))
-                    .foregroundStyle(Color(white: 0.12))
-                    .frame(width: 72, height: 28)
-                    .background(
-                        Capsule(style: .circular)
-                            .fill(Color.black.opacity(0.075))
-                    )
+                secondaryButtonLabel("Cancel", color: Color(white: 0.12))
             }
             .buttonStyle(.plain)
             .keyboardShortcut(.cancelAction)

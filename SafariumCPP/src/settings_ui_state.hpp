@@ -99,6 +99,7 @@ struct SettingsUIState {
     // Search pane (1)
     lg::Checkbox samePrivateSearchCheck{};
     lg::Checkbox searchSuggestionsCheck{};
+    lg::PopUpButton suggestionLayoutPopup{};
     lg::Checkbox showFavoritesInSearchCheck{};
 
     // Privacy pane (2)

@@ -75,13 +75,13 @@ private:
     void touchLru(const std::string& key);
     void enqueueDiskWrite(const std::string& key, const lg::Image& thumb,
                           std::shared_ptr<const std::vector<uint8_t>> encoded = {}, bool history = false);
+    void waitForDiskWrites(const std::string& key);
     void diskWriterLoop();
     static void pruneDiskDir(const std::string& dir, size_t maxEntries, bool history = false);
 
     std::string cacheDir_;
     size_t maxMemoryEntries_ = 48;
     size_t maxDiskEntries_ = 120;
-    size_t writesSincePrune_ = 0;
     std::unordered_map<std::string, lg::Image> memory_;
     std::deque<std::string> lru_;
 
@@ -96,7 +96,7 @@ private:
     std::mutex ioMu_;
     std::condition_variable ioCv_;
     std::deque<PendingWrite> ioQueue_;
-    bool ioInFlight_ = false;
+    std::string ioInFlightKey_;
     bool ioStop_ = false;
     std::thread ioThread_;
 };

@@ -46,6 +46,9 @@ class ToolbarGroup {
 
   private:
     friend class BrowserToolbar;
+    // A label and icon can share capture while retaining separate artwork cells.
+    bool singleAction_ = false;
+    lg::Rect hitBounds(int i) const { return singleAction_ ? frame : cell(i); }
     float leadingWidth_ = 0, surfaceOpacity_ = 1;
     lg::Vec2 edgeOffsets_{};
     float fixedButtonOffset_ = 0;
@@ -174,6 +177,7 @@ class BrowserToolbar {
     std::string displayAddress(const BrowserTab& tab) const;
     lg::Rect addressPanel() const;
     float addressPanelScrollY() const;
+    void resetAddressPanelScroll(float scrollY = 0.f);
     struct AddressInlineCompletion {
         std::string suffix;
         bool suffixSelected = false;
@@ -197,6 +201,7 @@ class BrowserToolbar {
     // The host can supply its system text selection color.
     std::optional<lg::Vec4> addressSelectionColor;
     float addressPanelHeight = 560;
+    bool goldenGateSuggestions = false;
     bool showTabPreviews = true;
     bool nativeToolbarBackdrop = false;
     void setReducedMotion(bool reduced);
@@ -308,6 +313,10 @@ class BrowserToolbar {
     bool sidebarPrivateLabel_ = false;
     bool distractionControlActive_ = false;
     size_t distractionHiddenSessionCount_ = 0, hiddenDistractingItemsCount_ = 0;
+    lg::Spring1D distractionMorph_{0.f, 0.28f, 0.90f};
+    lg::Rect normalTrack_{}, distractionTrack_{};
+    std::vector<lg::Rect> normalSlots_;
+    int normalFirst_ = 0, normalVisible_ = 1;
     bool translateAvailable_ = false, translateActive_ = false, translateBusy_ = false;
     std::string previousTabLayout_ = "compact";
     bool snapOverviewNavigation_ = false;
@@ -432,6 +441,7 @@ class BrowserToolbar {
     lg::Rect externalDropSlot_{};
     std::vector<lg::Rect> externalDropSlots_, externalDropTargets_;
     void recomputeExternalDropTargets();
+    lg::Rect reflowTabRect(int index) const;
     lg::Rect visualTabRect(int index) const;
     void layoutReorderSlots();
     void updateDrag();

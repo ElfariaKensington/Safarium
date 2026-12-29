@@ -104,9 +104,14 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Location", "fixture-app://connector/oauth_callback?state=return-marker%2B1&scope=a%20b#done")
             self.end_headers()
             return
-        if self.path == "/redirect":
+        if self.path in ("/redirect", "/via-redirect", "/blocked-redirect"):
             self.send_response(302)
-            self.send_header("Location", "/attachment")
+            if self.path == "/blocked-redirect":
+                self.server.blocked_redirect = True
+                location = f"http://localhost:{self.server.server_port}/preflight"
+            else:
+                location = "/redirect" if self.path == "/via-redirect" else "/attachment"
+            self.send_header("Location", location)
             self.end_headers()
             return
         if self.path == "/preflight":
@@ -221,6 +226,7 @@ def main(command):
         profile = os.path.realpath(profile)
         with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
             server.unapproved_request = False
+            server.blocked_redirect = False
             server.named_requests = 0
             server.canceled_bytes = []
             server.blank_bytes = []
@@ -246,7 +252,10 @@ def main(command):
                 if not result and env.get("SAFARIUM_TEST_READER_ONLY"):
                     if server.reader_failed or server.reader_requests != 4:
                         raise SystemExit(f"Unexpected Reader payload or request count: {server.reader_requests}")
-                if not result and env.get("SAFARIUM_TEST_DOWNLOAD_NAME"):
+                if not result and env.get("SAFARIUM_TEST_DOWNLOAD_SAVE_AS"):
+                    if not server.blocked_redirect or server.unapproved_request:
+                        raise SystemExit("Failed to exercise a redirect to a blocked download destination")
+                elif not result and env.get("SAFARIUM_TEST_DOWNLOAD_NAME"):
                     if server.unapproved_request or server.named_requests != 2:
                         raise SystemExit("Unexpected network request count for renderer downloads")
                 elif not result and env.get("SAFARIUM_TEST_DOWNLOADS_ONLY"):

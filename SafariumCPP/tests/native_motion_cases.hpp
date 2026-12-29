@@ -42,9 +42,13 @@ inline int exerciseNativePageMotion(SafariumApp& app, lg::Renderer& renderer,
     const auto nextPage = dir / "wheel-next.html";
     std::ofstream(pullPage) << R"HTML(<!doctype html><title>Wheel</title>
         <body style="height:3600px;background:linear-gradient(red,blue)">
-        <script>document.title = performance.getEntriesByType("navigation")[0].type === "reload"
-            ? "Reloaded" : "Wheel";</script>)HTML";
-    std::ofstream(nextPage) << "<!doctype html><title>Next</title><body style='background:green'>";
+        <script>if (performance.getEntriesByType("navigation")[0].type === "reload") {
+            sessionStorage.wheelReloads = Number(sessionStorage.wheelReloads || 0) + 1;
+            document.title = "Reloaded " + sessionStorage.wheelReloads;
+        }</script>)HTML";
+    std::ofstream(nextPage) << R"HTML(<!doctype html><title>Next</title><body style='background:green'>
+        <script>if (performance.getEntriesByType("navigation")[0].type === "reload")
+            document.title = "Unexpected reload";</script>)HTML";
     auto title = [&]{return app.toolbar().tabs.at(app.toolbar().selected).title;};
     app.navigateActiveTab("file://" + pullPage.string());
     if (!wait([&]{return title() == "Wheel" && slot().viewport.contentHeight > 3000;}))
@@ -73,15 +77,26 @@ inline int exerciseNativePageMotion(SafariumApp& app, lg::Renderer& renderer,
     });
     if (!spinner) return fail("Continued mouse input at the top showed no pull spinner");
     for (int i = 0; i < 2; ++i) { draw(); app.onInput(mouse); }
-    if (!wait([&]{return title() == "Reloaded" && !app.isActiveWebLoading();}))
+    if (!wait([&]{return title() == "Reloaded 1" && !app.isActiveWebLoading();}))
         return fail("Releasing the mouse pull did not reload");
     for (int i = 0; i < 80; ++i) draw();
+    for (int i = 0; i < 4; ++i) app.onInput(mouse);
+    auto reload = InputEvent::signal(InputEvent::KeyDown);
+    reload.cmd = true;
+    reload.ch = 'r';
+    app.onInput(reload);
+    if (!wait([&]{return title() == "Reloaded 2" && !app.isActiveWebLoading();}))
+        return fail("Explicit reload did not take over the pending pull");
+    for (int i = 0; i < 45; ++i) draw();
+    if (title() != "Reloaded 2") return fail("The old wheel timer fired a second reload");
+    for (int i = 0; i < 4; ++i) app.onInput(mouse);
     app.navigateActiveTab("file://" + nextPage.string());
     if (!wait([&]{return title() == "Next" && app.toolbar().canGoBack;}))
         return fail("Mouse navigation fixture did not load");
     mouse.shift = true;
     for (bool back : {true, false}) {
         for (int i = 0; i < 45; ++i) draw();
+        if (back && title() != "Next") return fail("The old wheel timer reloaded the destination");
         mouse.dy = back ? 12 : 0;
         mouse.dx = back ? 0 : -12;
         const auto from = title();

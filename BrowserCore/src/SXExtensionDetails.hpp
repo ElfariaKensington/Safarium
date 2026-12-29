@@ -4,10 +4,26 @@
 // The request is a JSON string literal produced by the host, never page script.
 inline constexpr char kSXExtensionDetails[] = R"JS(
 async request => {
-    const {id, access, bindings, host} = JSON.parse(request);
     const api = chrome.developerPrivate;
+    const shortcuts = list => list.filter(item => item.state === "ENABLED")
+        .flatMap(item => item.commands.filter(cmd => cmd.isActive && cmd.keybinding)
+            .map(cmd => [item.id, cmd.name, cmd.keybinding]));
+    const {id, access, bindings, host, shortcutIDs} = JSON.parse(request);
+    if (shortcutIDs) {
+        // reload() can complete while a large worker's extension is still
+        // missing from getExtensionsInfo. Wait only for those registry entries,
+        // never for a nonempty binding (users may clear every shortcut).
+        let entries;
+        for (const delay of [0, 50, 150, 400, 1000]) {
+            if (delay) await new Promise(resolve => setTimeout(resolve, delay));
+            entries = await api.getExtensionsInfo({includeDisabled:true});
+            if (shortcutIDs.every(id => entries.some(e => e.id === id && e.state === "ENABLED"))) break;
+        }
+        return {shortcuts:shortcuts(entries)};
+    }
+    let list;
     const read = async () => {
-        const list = await api.getExtensionsInfo({includeDisabled:true});
+        list = await api.getExtensionsInfo({includeDisabled:true});
         const item = list.find(entry => entry.id === id);
         if (!item) throw new Error("Extension is no longer installed.");
         return item;
@@ -31,6 +47,8 @@ async request => {
     }
     if (access || bindings.length) item = await read();
     return {
+        // Assigning a key can clear that shortcut on another extension.
+        ...(bindings.length ? {shortcuts:shortcuts(list)} : {}),
         access:item.permissions?.runtimeHostPermissions?.hostAccess || "",
         hosts:item.permissions?.runtimeHostPermissions?.hosts || [],
         bindings:item.commands.map(({name,keybinding}) => [name,keybinding])

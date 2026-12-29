@@ -3,8 +3,8 @@
 #include "toolbar_menu_style.hpp"
 #include <cctype>
 #include <functional>
+#include <optional>
 #include <set>
-#include <unordered_map>
 
 namespace safarium {
 
@@ -26,6 +26,19 @@ class DownloadPopover {
         std::function<void()> cancel;
         std::function<void()> retry;
         std::function<void()> onResumeAttempt;
+        // Restored downloads and exported PDFs don't have a Chromium ID.
+        // Keep animation state on the row so it also follows those files.
+        std::optional<float> visualY;
+        float displayedProgress = -1.f;
+        // A Chromium transfer ID is local to the originating browser
+        // context. Rows in other windows retain the same owner.
+        uint64_t sourceWindow = 0;
+
+        float fraction() const {
+            if (totalBytes > 0) return lg::clampf(float(receivedBytes) / float(totalBytes), 0.f, 1.f);
+            if (percentComplete >= 0) return lg::clampf(float(percentComplete) / 100.f, 0.f, 1.f);
+            return lg::clampf(progress, 0.f, 1.f);
+        }
     };
 
     float activeProgress(bool &outUnknownSize) const {
@@ -36,9 +49,7 @@ class DownloadPopover {
             if (complete(e) || e.paused || e.canceled) continue;
             ++active;
             if (e.totalBytes <= 0 && e.percentComplete < 0) outUnknownSize = true;
-            if (e.totalBytes > 0) sum += lg::clampf(float(e.receivedBytes) / float(e.totalBytes), 0.f, 1.f);
-            else if (e.percentComplete >= 0) sum += lg::clampf(float(e.percentComplete) / 100.f, 0.f, 1.f);
-            else sum += lg::clampf(e.progress, 0.f, 1.f);
+            sum += e.fraction();
         }
         return active > 0 ? lg::clampf(sum / float(active), 0.f, 1.f) : -1.f;
     }
@@ -46,20 +57,96 @@ class DownloadPopover {
     lg::GlassStyleOverride glassStyle;
     std::vector<Entry> entries;
     std::function<void(int index, const std::string &action)> onAction;
-    std::function<bool(const std::string& path, const lg::Image& icon)> onDragFile;
+    std::function<bool(const std::vector<std::string>& paths, const lg::Image& icon)> onDragFiles;
+
+    int transferRow(uint64_t sourceWindow, uint32_t id) const {
+        if (id) for (int i = 0; i < int(entries.size()); ++i)
+            if (entries[i].sourceWindow == sourceWindow && entries[i].id == id) return i;
+        return -1;
+    }
+
+    // Keep progress smoothing, selection, and drag state local to each
+    // panel. A retry replaces the stopped item in its original position.
+    void updateTransfer(Entry entry, uint32_t retryOf) {
+        int row = transferRow(entry.sourceWindow, entry.id);
+        if (row < 0) row = transferRow(entry.sourceWindow, retryOf);
+        entry.visualY.reset();
+        entry.displayedProgress = -1.f;
+        if (row < 0) {
+            prepend(std::move(entry));
+            return;
+        }
+        entry.visualY = entries[row].visualY;
+        if (entry.id == entries[row].id) entry.displayedProgress = entries[row].displayedProgress;
+        entries[row] = std::move(entry);
+    }
+
+    // Apply a removal without dispatching another cancel or a second
+    // remove action back to the window where the user initiated it.
+    void eraseRow(int index) {
+        if (!valid(index)) return;
+        resetPress();
+        if (open_) exiting_.push_back({entries[index], rowOffset(index), kRowHeight, 1.f});
+        if (lift_.row == index) lift_ = {};
+        else if (lift_.row > index) --lift_.row;
+        if (menuRow_ == index) menu_.close();
+        auto adjust = [index](int& row) {
+            if (row == index) row = -1;
+            else if (row > index) --row;
+        };
+        adjust(menuRow_);
+        adjust(selected_);
+        adjust(selectionAnchor_);
+        std::set<int> remaining;
+        for (int row : selectedRows_) if (row != index) remaining.insert(row > index ? row - 1 : row);
+        selectedRows_.swap(remaining);
+        hovered_ = lastHoverId_ = lastPressId_ = -1;
+        entries.erase(entries.begin() + index);
+        scrollTarget_ = lg::clampf(scrollTarget_, 0.f, maxScroll());
+        scroll_ = lg::clampf(scroll_, 0.f, maxScroll());
+        if (!open_) animHeight_.snap(targetHeight());
+    }
+
+    void prepend(Entry entry) {
+        // A new transfer can arrive between pointer events or while a menu
+        // is open. A release must never operate on the incoming file.
+        resetPress();
+        hovered_ = -1;
+        if (lastHoverId_ >= PrimaryBase) ++lastHoverId_;
+        if (lastPressId_ >= PrimaryBase) ++lastPressId_;
+        if (lift_.row >= 0) ++lift_.row;
+        if (menu_.isOpen() && menuRow_ >= 0) ++menuRow_;
+        if (selected_ >= 0) ++selected_;
+        if (selectionAnchor_ >= 0) ++selectionAnchor_;
+        std::set<int> shifted;
+        for (int row : selectedRows_) shifted.insert(row + 1);
+        selectedRows_.swap(shifted);
+        if (open_ && !entries.empty())
+            entry.visualY = entries.front().visualY.value_or(0.f) - kRowHeight;
+        entries.insert(entries.begin(), std::move(entry));
+        rowsMoving_ = open_;
+    }
 
     bool isOpen() const { return open_; }
+    bool animating() const {
+        return lift_.row >= 0 || reveal_.moving() ||
+               (open_ && (rowsMoving_ || animHeight_.moving() || !exiting_.empty() || scroll_ != scrollTarget_));
+    }
     void toggle() {
         if (open_)
             close();
         else {
             open_ = true;
+            lift_ = {};
             clearSelection();
             hovered_ = -1;
             scroll_ = scrollTarget_ = 0.0f;
             exiting_.clear();
             animHeightInitialized_ = false;
-            shownProgress_.clear();
+            for (auto& entry : entries) {
+                entry.visualY.reset();
+                entry.displayedProgress = -1.f;
+            }
             hoverLerp_ = pressLerp_ = 0.f;
             lastHoverId_ = lastPressId_ = -1;
         }
@@ -69,16 +156,14 @@ class DownloadPopover {
         clearMotion_ = {};
         menu_.close();
         menuRow_ = -1;
-        dragPath_.clear();
-        pressed_ = -1;
+        resetPress();
         hovered_ = -1;
     }
     void layout(lg::Vec2 anchor, float vpW, float vpH) {
         if (viewport_.x != vpW || viewport_.y != vpH) {
             clearMotion_ = {};
             menu_.close();
-            dragPath_.clear();
-            pressed_ = -1;
+            resetPress();
         }
         anchor_ = anchor;
         viewport_ = {std::max(0.0f, vpW), std::max(0.0f, vpH)};
@@ -96,7 +181,25 @@ class DownloadPopover {
             close();
             return true;
         }
-        if (ev.type != lg::InputEvent::MouseMove) dragPath_.clear();
+        if (lift_.tracking) {
+            if (ev.type == lg::InputEvent::Scroll) return true;
+            if (ev.type == lg::InputEvent::KeyDown && ev.keyCode == lg::KeyCode::Escape) {
+                resetPress();
+                return true;
+            }
+        }
+        // A leave or trackpad contact is not a release. Only another action
+        // or cancellation can supersede the primary pointer's capture.
+        switch (ev.type) {
+        case lg::InputEvent::MouseDown:
+        case lg::InputEvent::MiddleMouseDown:
+        case lg::InputEvent::ContextMenu:
+        case lg::InputEvent::Scroll:
+        case lg::InputEvent::KeyDown:
+            resetPress();
+            break;
+        default: break;
+        }
         if (menu_.isOpen()) {
             int id = menu_.input(ev);
             if (id > 0) perform(menuRow_, id);
@@ -115,15 +218,29 @@ class DownloadPopover {
         switch (ev.type) {
         case lg::InputEvent::MouseMove:
             hovered_ = hit(point);
-            if (!dragPath_.empty() && (point - dragOrigin_).lenSq() >= kDragThreshold * kDragThreshold) {
-                // A transfer can insert a new row while the mouse is down.
-                // Disarm before calling the system, which may consume mouse-up.
-                const int row = pressed_;
-                pressed_ = -1;
-                std::string path;
-                path.swap(dragPath_);
-                if (valid(row) && canDrag(entries[row]) && entries[row].path == path &&
-                    onDragFile && onDragFile(path, entryIcon(entries[row]))) close();
+            if (!pickup_.empty() && (lift_.tracking || (point - dragOrigin_).lenSq() >= kDragThreshold * kDragThreshold)) {
+                hovered_ = -1;
+                if (!pickupMatches()) {
+                    resetPress();
+                    return true;
+                }
+                if (!lift_.tracking) {
+                    if (lift_.row != pressed_) lift_ = {};
+                    lift_.row = pressed_;
+                    lift_.id = entries[pressed_].id;
+                    lift_.path = entries[pressed_].path;
+                    const auto travel = point - dragOrigin_;
+                    lift_.pickup.snap(travel * (-kDragThreshold / std::sqrt(travel.lenSq())));
+                    lift_.pickup.setTarget({});
+                    lift_.tracking = true;
+                    lift_.grab = dragOrigin_ - lift_.offset.value();
+                    lift_.amount.target = 1.f;
+                    scrollTarget_ = scroll_;
+                }
+                lift_.offset.snap(point - lift_.grab);
+                // Keep the row under the pointer until it leaves the panel,
+                // including moves over other rows or the Downloads heading.
+                if (!inside) startFileDrag();
             }
             return true;
         case lg::InputEvent::PointerLeave:
@@ -187,10 +304,6 @@ class DownloadPopover {
                 return true;
             }
             hovered_ = pressed_ = hit(point);
-            if (valid(pressed_) && canDrag(entries[pressed_]) && !ev.shift && !ev.cmd && !ev.ctrl) {
-                dragOrigin_ = point;
-                dragPath_ = entries[pressed_].path;
-            }
             if (pressed_ == ClearHit) {
                 clearShine_ = {};
                 clearMotion_.onPointerDown(point);
@@ -219,7 +332,7 @@ class DownloadPopover {
                         const int hi = std::max(selectionAnchor_, row);
                         for (int r = lo; r <= hi; ++r) selectedRows_.insert(r);
                         selected_ = row;
-                    } else {
+                    } else if (!isSelected(row) || selectedRows_.size() == 1 || pressed_ != row || !canDrag(entries[row])) {
                         selectedRows_.clear();
                         selectedRows_.insert(row);
                         selected_ = selectionAnchor_ = row;
@@ -228,10 +341,19 @@ class DownloadPopover {
                     clearSelection();
                 }
             }
+            if (valid(pressed_) && canDrag(entries[pressed_]) && !ev.shift && !ev.cmd && !ev.ctrl) {
+                dragOrigin_ = point;
+                for (int i : selectedRows_)
+                    if (valid(i) && canDrag(entries[i]))
+                        pickup_.push_back({i, entries[i].id, entries[i].path});
+            }
             return true;
         case lg::InputEvent::MouseUp: {
-            int target = hit(point);
-            if (target == pressed_) {
+            const int target = hit(point);
+            const bool click = !lift_.tracking && target == pressed_ && pickupMatches();
+            const bool collapse = !pickup_.empty() && selectedRows_.size() > 1;
+            resetPress();
+            if (click) {
                 if (target == ClearHit)
                     clearCompleted();
                 else if (target >= RevealBase) {
@@ -245,8 +367,12 @@ class DownloadPopover {
                     }
                 } else if (valid(target) && ev.clickCount >= 2 && complete(entries[target]))
                     perform(target, Open);
+                else if (collapse && valid(target)) {
+                    selectedRows_.clear();
+                    selectedRows_.insert(target);
+                    selected_ = selectionAnchor_ = target;
+                }
             }
-            pressed_ = -1;
             return true;
         }
         case lg::InputEvent::Scroll:
@@ -278,13 +404,37 @@ class DownloadPopover {
         }
     }
 
-    void tick(float dt) {
+    void tick(float dt, bool reducedMotion = false) {
         if (dt <= 0.0f) return;
         // The system panel starts at the tip and grows through full width,
         // with a small overshoot. Preserve velocity on a quick reversal.
         reveal_.target = open_ ? 1.f : 0.f;
         reveal_.response = open_ ? .31f : .32f;
         reveal_.dampingRatio = open_ ? .74f : .89f;
+        if (reducedMotion) reveal_.snap(reveal_.target);
+        if (lift_.row >= 0 && (!valid(lift_.row) || entries[lift_.row].id != lift_.id ||
+                               entries[lift_.row].path != lift_.path)) {
+            if (lift_.tracking) resetPress();
+            lift_ = {};
+        }
+        if (lift_.row >= 0) {
+            if (lift_.exporting) {
+                lift_.transition += dt / .12f;
+                if (reducedMotion || lift_.transition >= 1.f) lift_ = {};
+            } else if (reducedMotion) {
+                if (!lift_.tracking) lift_ = {};
+                else {
+                    lift_.amount.snap(1.f);
+                    lift_.pickup.snap({});
+                }
+            } else {
+                lift_.pickup.step(dt);
+                lift_.amount.step(dt);
+                lift_.offset.step(dt);
+                if (!lift_.tracking && !lift_.amount.moving() && !lift_.offset.x.moving() && !lift_.offset.y.moving())
+                    lift_ = {};
+            }
+        }
         int steps = std::clamp(int(std::ceil(dt * 240)), 1, 12);
         for (int i = 0; i < steps; ++i)
             reveal_.step(dt / steps);
@@ -292,13 +442,17 @@ class DownloadPopover {
 
         // Smooth popover height resize on add/remove/clear.
         const float th = targetHeight();
-        if (!animHeightInitialized_ || !open_) {
+        if (reducedMotion || !animHeightInitialized_ || !open_) {
             animHeight_.snap(th);
             animHeightInitialized_ = (viewport_.y > 0.f);
         } else {
             animHeight_.target = th;
             for (int i = 0; i < steps; ++i)
                 animHeight_.step(dt / steps);
+            // At panel-scale coordinates a float can stop changing before
+            // the spring's default velocity threshold, keeping frames alive.
+            if (std::abs(animHeight_.value - th) < .01f && std::abs(animHeight_.velocity) < .1f)
+                animHeight_.snap(th);
         }
 
         // Smooth scroll easing.
@@ -324,20 +478,20 @@ class DownloadPopover {
             if (pressLerp_ < 0.01f) { pressLerp_ = 0.f; lastPressId_ = -1; }
         }
 
-        // Smooth progress bar fill interpolation (snaps down on in-place Retry).
+        // Smooth progress and reflow files when rows are inserted or removed.
         const float progEase = 1.0f - std::exp(-dt * 10.0f);
+        const float rowEase = 1.0f - std::exp(-dt * 18.0f);
+        rowsMoving_ = false;
         for (int i = 0; i < static_cast<int>(entries.size()); ++i) {
-            const auto &e = entries[i];
-            const uint32_t key = e.id != 0 ? e.id : (0x80000000u + uint32_t(i));
-            const float targetFrac = e.totalBytes > 0
-                ? lg::clampf(float(e.receivedBytes) / float(e.totalBytes), 0.f, 1.f)
-                : (e.percentComplete >= 0 ? lg::clampf(float(e.percentComplete) / 100.f, 0.f, 1.f)
-                                          : lg::clampf(e.progress, 0.f, 1.f));
-            auto [it, inserted] = shownProgress_.emplace(key, targetFrac);
-            if (!inserted) {
-                if (targetFrac < it->second - 0.15f) it->second = targetFrac;
-                else it->second += (targetFrac - it->second) * progEase;
-            }
+            auto &e = entries[i];
+            const float target = e.fraction();
+            if (e.displayedProgress < 0.f || target < e.displayedProgress - .15f) e.displayedProgress = target;
+            else e.displayedProgress += (target - e.displayedProgress) * progEase;
+            const float y = kRowHeight * i;
+            if (reducedMotion || !open_ || !e.visualY) e.visualY = y;
+            else *e.visualY += (y - *e.visualY) * rowEase;
+            if (std::abs(y - *e.visualY) < .1f) e.visualY = y;
+            else rowsMoving_ = true;
         }
 
         // Decay removed rows smoothly.
@@ -350,22 +504,11 @@ class DownloadPopover {
             else ++it;
         }
 
-        // Smooth row vertical reflow when items above are removed or inserted.
-        const float rowEase = 1.0f - std::exp(-dt * 18.0f);
-        for (int i = 0; i < static_cast<int>(entries.size()); ++i) {
-            const uint32_t key = entries[i].id != 0 ? entries[i].id : (0x80000000u + uint32_t(i));
-            const float targetOff = kRowHeight * i;
-            auto [it, inserted] = rowVisualY_.emplace(key, targetOff);
-            if (!inserted) {
-                it->second += (targetOff - it->second) * rowEase;
-                if (std::abs(targetOff - it->second) < 0.1f) it->second = targetOff;
-            }
-        }
-
         menu_.tick(dt);
     }
 
     bool isContextMenuOpen() const { return menu_.isOpen(); }
+    lg::Rect bounds() const { return frame(); }
     lg::Rect contextMenuBounds() const { return menu_.bounds(); }
 
     void draw(const lg::ElementContext &ctx, lg::DrawList &parent, lg::Renderer &renderer) {
@@ -381,8 +524,20 @@ class DownloadPopover {
         bool detached = rightRoom_ > 0 && box.right() > viewport_.x - 13;
         lg::DrawList &out = detached ? *parent.popupTarget : parent;
         if (detached) {
-            // Leave space for the animated silhouette and shadow.
-            auto area = box.inset(-56);
+            // A closing child panel must not cover the page's drop target.
+            if (!open_) out.popupIgnoresMouse = true;
+            // A row fits vertically in the existing shadow margin. Extending
+            // the frame above the menu bar makes AppKit shift the entire
+            // child window down, leaving the pointer and hit testing behind.
+            constexpr float shadow = 56.f;
+            // Reserve the row's horizontal travel from the first frame.
+            // Resizing the window at pickup or release can briefly stretch
+            // the previous drawable before the new frame is presented.
+            auto area = box.inset(-shadow - box.w, -shadow);
+            if (area.y < 0.f) {
+                area.h += area.y;
+                area.y = 0.f;
+            }
             if (menu_.isOpen()) {
                 lg::Rect menu = menu_.bounds();
                 float x = std::min(area.x, menu.x - 32);
@@ -460,22 +615,23 @@ class DownloadPopover {
                 lg::drawPopoverText(ctx, out, exf, truncateTail(renderer, ex.entry.detail, textW, 11.f, lg::FontWeight::Regular),
                                 textX, exRow.y + detailY, 11.0f, lg::FontWeight::Regular, subCol, 0, bodyClip);
             }
-            for (int i = 0; i < static_cast<int>(entries.size()); ++i) {
+            auto drawRow = [&](int i, lg::Rect row, lg::PopoverTransform xf, lg::Vec4 bodyClip, float lift) {
                 const auto &entry = entries[i];
-                const uint32_t key = entry.id != 0 ? entry.id : (0x80000000u + uint32_t(i));
-                lg::Rect row = visualRowRect(i, key);
-                if (row.bottom() <= body.y || row.y >= body.bottom()) continue;
+                const float textX = row.x + kTextX - (ctx.darkMode ? 2.f : 0.f);
                 bool selected = isSelected(i);
                 bool active = inProgress(entry);
                 bool showPrimary = hasPrimaryButton(entry);
-                if (selected)
-                    lg::drawPopoverRect(ctx, out, xf, row.inset(kSelectionInsetX, 0.0f), kSelectionRadius, accent, bodyClip);
+                if (selected) {
+                    const auto selection = xf.rect(row.inset(kSelectionInsetX, 0.f));
+                    out.uiOverlayRects.push_back(lg::makeRectCmd(ctx, selection, kSelectionRadius * xf.scale,
+                        xf.fade(accent), {}, 0, xf.fade(lg::Vec4::hex(0, .23f * lift)), 12.f * lift, 4.f * lift, bodyClip));
+                }
                 if (i > 0 && !isSelected(i - 1) && !isSelected(i)) {
                     float sepX = box.x + kSeparatorX;
                     float sepW = std::max(0.0f, box.w - kSeparatorX - kSeparatorRightInset);
                     lg::drawPopoverRect(ctx, out, xf, {sepX, row.y + 0.1f, sepW, 1.0f}, 0, sepColor, bodyClip);
                 }
-                drawEntryIcon(ctx, out, entry, {box.x + 36.f, row.y + kButtonCenterY}, xf, bodyClip);
+                drawEntryIcon(ctx, out, entry, {row.x + 36.f, row.y + kButtonCenterY}, xf, bodyClip);
                 lg::Rect primaryBtn = primaryButtonRect(i, row);
                 lg::Rect revealBtn = revealButtonRect(i, row);
                 float primaryX = primaryBtn.center().x;
@@ -483,7 +639,7 @@ class DownloadPopover {
                 float rightLimit = (showPrimary ? primaryX : revealX) - kButtonPointSize * 0.5f - kTextToButtonGap;
                 if (rightLimit > textX) {
                     float textW = rightLimit - textX;
-                    lg::Rect labelBounds = xf.rect({textX, body.y, textW, body.h});
+                    lg::Rect labelBounds = xf.rect({textX, bodyClip.w > 0 ? body.y : row.y, textW, bodyClip.w > 0 ? body.h : row.h});
                     lg::Vec4 labelClip{labelBounds.x, labelBounds.y, labelBounds.w, labelBounds.h};
                     lg::Vec4 nameColor = selected ? lg::Vec4::hex(0xffffff)
                         : (ctx.darkMode ? lg::Vec4::rgba(1.f, 1.f, 1.f, .96f) : theme.textPrimary);
@@ -510,12 +666,7 @@ class DownloadPopover {
                         out.uiOverlayRects.push_back(
                             lg::makeRectCmd(ctx, xf.rect(bar), bar.h * 0.5f * xf.scale, xf.fade(trackFill),
                                         xf.fade(trackRim), 0.5f * xf.scale, {}, 0.f, 0.f, bodyClip));
-                        float targetFrac = entry.totalBytes > 0
-                            ? lg::clampf(float(entry.receivedBytes) / float(entry.totalBytes), 0.f, 1.f)
-                            : (entry.percentComplete >= 0 ? lg::clampf(float(entry.percentComplete) / 100.f, 0.f, 1.f)
-                                                          : lg::clampf(entry.progress, 0.f, 1.f));
-                        auto pit = shownProgress_.find(key);
-                        float frac = (pit != shownProgress_.end()) ? lg::clampf(pit->second, 0.f, 1.f) : targetFrac;
+                        const float frac = entry.displayedProgress >= 0.f ? entry.displayedProgress : entry.fraction();
                         lg::Rect inner = bar.inset(0.5f, 0.5f);
                         float fillW = std::max(inner.h, inner.w * frac);
                         lg::drawPopoverRect(ctx, out, xf, {inner.x, inner.y, fillW, inner.h}, inner.h * 0.5f,
@@ -542,6 +693,34 @@ class DownloadPopover {
                     float prs = (lastPressId_ == RevealBase + i) ? pressLerp_ : 0.f;
                     drawCircleAction(ctx, out, revealBtn.center(), "sf:magnifyingglass", false, selT, hov, prs, accent, xf, bodyClip);
                 }
+            };
+            for (int i = 0; i < int(entries.size()); ++i) {
+                const auto row = rowRect(i);
+                if (row.bottom() <= body.y || row.y >= body.bottom()) continue;
+                if (lift_.row != i) drawRow(i, row, xf, bodyClip, 0.f);
+            }
+            if (valid(lift_.row)) {
+                // Draw the same row, with its own overlay group so other rows'
+                // text and icons cannot bleed through it during the lift.
+                const lg::DrawList::ScopedOverlayGroup lifted(out, lg::DrawList::OverlayLayer::Popover);
+                const auto delta = lift_.offset.value() + lift_.pickup.value();
+                auto row = rowRect(lift_.row);
+                row.x += delta.x;
+                row.y += delta.y;
+                const float amount = lg::clampf(lift_.amount.value, 0.f, 1.f);
+                const float t = lift_.transition;
+                const float fade = (1.f - t) * (1.f - t);
+                const float scale = (ctx.reducedMotion ? 1.f : 1.f + .035f * amount) * (.15f + .85f * fade);
+                const auto anchor = lift_.grab + delta;
+                lg::PopoverTransform pose{anchor, scale, fade};
+                if (!lift_.exporting) {
+                    const auto shift = xf.pt(anchor.x, anchor.y) - anchor;
+                    pose.scale *= xf.scale;
+                    row.x += shift.x / pose.scale;
+                    row.y += shift.y / pose.scale;
+                    pose.opacity *= xf.opacity;
+                }
+                drawRow(lift_.row, row, pose, {}, amount);
             }
         }
         if (menu_.isOpen()) menu_.draw(contextMenuAppearance(ctx), out, &renderer);
@@ -586,7 +765,58 @@ class DownloadPopover {
     lg::Spring1D animHeight_{kHeaderHeight + kBottomPadding + kRowHeight, .24f, .86f};
     lg::Vec2 anchor_, viewport_;
     lg::Vec2 dragOrigin_;
-    std::string dragPath_;
+    struct RowLift {
+        int row = -1;
+        uint32_t id = 0;
+        std::string path;
+        bool tracking = false, exporting = false;
+        lg::Spring2D pickup{{}, .15f, .9f};
+        lg::Vec2 grab{};
+        lg::Spring2D offset{{}, .24f, .86f};
+        lg::Spring1D amount{0.f, .22f, .85f};
+        float transition = 0.f;
+    } lift_;
+    struct PickupFile {
+        int row;
+        uint32_t id;
+        std::string path;
+    };
+    std::vector<PickupFile> pickup_;
+    void resetPress() {
+        if (lift_.tracking) {
+            lift_.tracking = false;
+            lift_.offset.snap(lift_.offset.value() + lift_.pickup.value());
+            lift_.pickup.snap({});
+            lift_.amount.target = 0.f;
+            lift_.offset.setTarget({});
+        }
+        pressed_ = -1;
+        pickup_.clear();
+    }
+    bool pickupMatches() const {
+        return std::all_of(pickup_.begin(), pickup_.end(), [&](const auto& file) {
+            if (!valid(file.row)) return false;
+            const auto& entry = entries[file.row];
+            return canDrag(entry) && entry.id == file.id && entry.path == file.path;
+        });
+    }
+    void startFileDrag() {
+        if (!onDragFiles || !valid(pressed_)) {
+            resetPress();
+            return;
+        }
+        const auto& icon = entryIcon(entries[pressed_]);
+        std::vector<std::string> paths;
+        std::set<std::string> seen;
+        for (const auto& file : pickup_)
+            if (seen.insert(file.path).second) paths.push_back(file.path);
+        // AppKit can deliver the release synchronously, or consume it entirely.
+        resetPress();
+        if (onDragFiles(paths, icon)) {
+            lift_.exporting = true;
+            close();
+        }
+    }
     float preferredWidth_ = 292.f;
     int selected_ = -1, selectionAnchor_ = -1, hovered_ = -1, pressed_ = -1, menuRow_ = -1;
     std::set<int> selectedRows_;
@@ -596,8 +826,7 @@ class DownloadPopover {
     float hoverLerp_ = 0.0f, pressLerp_ = 0.0f;
     float scroll_ = 0.0f, scrollTarget_ = 0.0f, rightRoom_ = 0;
     std::vector<ExitingRow> exiting_;
-    std::unordered_map<uint32_t, float> rowVisualY_;
-    std::unordered_map<uint32_t, float> shownProgress_;
+    bool rowsMoving_ = false;
     lg::ContextMenu menu_;
     lg::Renderer* lastRenderer_ = nullptr;
 
@@ -808,15 +1037,12 @@ class DownloadPopover {
         lg::Rect box = frame();
         return {box.x, box.y + kHeaderHeight, box.w, std::max(0.0f, box.h - kHeaderHeight - kBottomPadding)};
     }
+    float rowOffset(int index) const {
+        return valid(index) ? entries[index].visualY.value_or(kRowHeight * index) : kRowHeight * index;
+    }
     lg::Rect rowRect(int index) const {
         lg::Rect body = bodyRect();
-        return {body.x, body.y + kRowHeight * index - scroll_, body.w, kRowHeight};
-    }
-    lg::Rect visualRowRect(int index, uint32_t key) const {
-        lg::Rect body = bodyRect();
-        auto it = rowVisualY_.find(key);
-        float off = (it != rowVisualY_.end()) ? it->second : (kRowHeight * index);
-        return {body.x, body.y + off - scroll_, body.w, kRowHeight};
+        return {body.x, body.y + rowOffset(index) - scroll_, body.w, kRowHeight};
     }
     lg::Rect primaryButtonRect(int index) const { return primaryButtonRect(index, rowRect(index)); }
     lg::Rect primaryButtonRect(int, lg::Rect row) const {
@@ -834,8 +1060,13 @@ class DownloadPopover {
     int rowAt(lg::Vec2 p) const {
         lg::Rect body = bodyRect();
         if (!body.contains(p)) return -1;
-        int index = static_cast<int>((p.y - body.y + scroll_) / kRowHeight);
-        return valid(index) ? index : -1;
+        // During reflow the last drawn row owns any overlapping area.
+        const float y = p.y - body.y + scroll_;
+        for (int i = int(entries.size()) - 1; i >= 0; --i) {
+            const float top = rowOffset(i);
+            if (y >= top && y < top + kRowHeight) return i;
+        }
+        return -1;
     }
     void trackShine(lg::Vec2 point) {
         if (pressed_ == ClearHit) {
@@ -901,20 +1132,8 @@ class DownloadPopover {
             }
             break;
         case Retry:
-            if (entries[index].retry) {
-                auto &ent = entries[index];
-                auto retryFn = ent.retry;
-                ent.canceled = false;
-                ent.paused = false;
-                ent.progress = 0.0f;
-                ent.receivedBytes = 0;
-                ent.totalBytes = 0;
-                ent.percentComplete = -1;
-                ent.detail = "Starting…";
-                const uint32_t key = ent.id != 0 ? ent.id : (0x80000000u + uint32_t(index));
-                shownProgress_[key] = 0.0f;
-                retryFn();
-            }
+            // A blocked or abandoned restart leaves the existing file intact.
+            if (auto retry = entries[index].retry) retry();
             break;
         case Cancel:
             if (!complete(entries[index]) && !entries[index].canceled) {
@@ -933,18 +1152,9 @@ class DownloadPopover {
                 auto cancelFn = entries[index].cancel;
                 cancelFn();
             }
-            const uint32_t remKey = entries[index].id != 0 ? entries[index].id : (0x80000000u + uint32_t(index));
-            auto yit = rowVisualY_.find(remKey);
-            const float yOff = (yit != rowVisualY_.end()) ? yit->second : (kRowHeight * index);
-            if (open_) {
-                exiting_.push_back({entries[index], yOff, kRowHeight, 1.0f});
-            }
-            rowVisualY_.erase(remKey);
-            shownProgress_.erase(remKey);
             notify(index, "remove");
-            entries.erase(entries.begin() + index);
+            eraseRow(index);
             clearSelection();
-            hovered_ = -1;
             break;
         }
         }

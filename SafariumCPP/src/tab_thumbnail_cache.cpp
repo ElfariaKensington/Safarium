@@ -288,7 +288,8 @@ TabThumbnailCache::~TabThumbnailCache() {
 }
 
 void TabThumbnailCache::setCacheDirectory(std::string cacheDir) {
-    flushDiskWrites();
+    if (cacheDir == cacheDir_) return;
+    clearMemory();
     cacheDir_ = std::move(cacheDir);
 }
 
@@ -333,13 +334,22 @@ void TabThumbnailCache::enqueueDiskWrite(const std::string& key, const lg::Image
 }
 
 void TabThumbnailCache::flushDiskWrites() {
+    waitForDiskWrites({});
+}
+
+void TabThumbnailCache::waitForDiskWrites(const std::string& key) {
     std::unique_lock<std::mutex> lk(ioMu_);
     if (!ioThread_.joinable()) return;
-    ioCv_.wait(lk, [&] { return ioQueue_.empty() && !ioInFlight_; });
+    ioCv_.wait(lk, [&] {
+        if (key.empty()) return ioQueue_.empty() && ioInFlightKey_.empty();
+        // An older file may still exist while its replacement is queued.
+        // A swipe shouldn't have to wait for unrelated captures to finish.
+        return ioInFlightKey_ != key && std::none_of(ioQueue_.begin(), ioQueue_.end(),
+            [&](const PendingWrite& job) { return job.key == key; });
+    });
 }
 
 void TabThumbnailCache::diskWriterLoop() {
-    size_t writesSincePrune = 0;
     for (;;) {
         PendingWrite job;
         {
@@ -351,7 +361,7 @@ void TabThumbnailCache::diskWriterLoop() {
             }
             job = std::move(ioQueue_.front());
             ioQueue_.pop_front();
-            ioInFlight_ = true;
+            ioInFlightKey_ = job.key;
         }
         const auto png = job.encoded ? std::vector<uint8_t>{} : encodeThumbnailPng(job.image);
         const auto& data = job.encoded ? *job.encoded : png;
@@ -368,11 +378,7 @@ void TabThumbnailCache::diskWriterLoop() {
                 if (out) {
                     fs::rename(tmp, target, ec);
                     if (ec) fs::remove(tmp, ec);
-                    else if (job.history) pruneDiskDir(job.dir, job.maxDiskEntries, true);
-                    else if (++writesSincePrune >= 16) {
-                        writesSincePrune = 0;
-                        pruneDiskDir(job.dir, job.maxDiskEntries);
-                    }
+                    else pruneDiskDir(job.dir, job.maxDiskEntries, job.history);
                 } else {
                     fs::remove(tmp, ec);
                 }
@@ -380,7 +386,7 @@ void TabThumbnailCache::diskWriterLoop() {
         }
         {
             std::lock_guard<std::mutex> lk(ioMu_);
-            ioInFlight_ = false;
+            ioInFlightKey_.clear();
         }
         ioCv_.notify_all();
     }
@@ -394,7 +400,7 @@ lg::Image TabThumbnailCache::get(const std::string& url) {
         return it->second;
     }
     if (cacheDir_.empty()) return {};
-    flushDiskWrites();
+    waitForDiskWrites(key);
     std::error_code ec;
     const fs::path path = fs::path(cacheDir_) / (key + ".png");
     if (!fs::exists(path, ec)) return {};
@@ -435,10 +441,9 @@ void TabThumbnailCache::saveHistoryPreview(const std::string& visit, const std::
 
 lg::Image TabThumbnailCache::historyPreview(const std::string& visit, const std::string& url) {
     if (visit.empty() || url.empty() || cacheDir_.empty()) return {};
-    const auto path = fs::path(cacheDir_) / (cacheKey(visit + '\n' + url) + ".preview");
-    std::error_code ec;
-    if (!fs::exists(path, ec)) flushDiskWrites();
-    return lg::loadImageFile(path);
+    const auto key = cacheKey(visit + '\n' + url);
+    waitForDiskWrites(key);
+    return lg::loadImageFile(fs::path(cacheDir_) / (key + ".preview"));
 }
 
 void TabThumbnailCache::clearHistoryPreviews() {
@@ -452,13 +457,22 @@ void TabThumbnailCache::pruneDiskDir(const std::string& dir, size_t maxEntries, 
     struct Entry { fs::path path; fs::file_time_type mtime; uintmax_t bytes; };
     std::vector<Entry> files;
     uintmax_t total = 0;
-    for (const auto& de : fs::directory_iterator(dir, ec)) {
-        if (ec) break;
-        if (!de.is_regular_file(ec) || de.path().extension() != (history ? ".preview" : ".png")) continue;
-        const auto bytes = history ? de.file_size(ec) : 0;
-        if (ec) continue;
+    for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
+        const auto& de = *it;
+        if (de.path().extension() != (history ? ".preview" : ".png")) continue;
+        // Only cacheKey() filenames belong to this cache.
+        const auto stem = de.path().stem().native();
+        if (stem.size() != 32 || !std::all_of(stem.begin(), stem.end(), [](auto ch) {
+                return (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f');
+            })) continue;
+        std::error_code fileError;
+        if (!fs::is_regular_file(de.symlink_status(fileError))) continue;
+        const auto bytes = history ? de.file_size(fileError) : 0;
+        if (fileError) continue;
+        const auto modified = de.last_write_time(fileError);
+        if (fileError) continue;
         total += bytes;
-        files.push_back({de.path(), de.last_write_time(ec), bytes});
+        files.push_back({de.path(), modified, bytes});
     }
     if (files.size() <= maxEntries && total <= historyBudget) return;
     std::sort(files.begin(), files.end(), [](const Entry& a, const Entry& b) { return a.mtime < b.mtime; });

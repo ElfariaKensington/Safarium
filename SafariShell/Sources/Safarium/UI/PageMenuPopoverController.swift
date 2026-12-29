@@ -12,7 +12,7 @@ final class PageMenuPopoverController: NSObject, NSPopoverDelegate {
         var isDistractionControlAvailable: Bool = true
         var canDescribeExtension: Bool = false
         var canNotifyMe: Bool = false
-        var isNotifyMeBannerDismissed: Bool = false
+        var hasNotifyMeTask: Bool = false
     }
 
     var onDescribeExtension: (() -> Void)?
@@ -340,7 +340,7 @@ final class PageMenuContentViewController: NSViewController {
         showHiddenRow.isHidden = !(state.isDistractionControlAvailable && state.hiddenItemCount > 0)
         describeRow.isHidden = !state.canDescribeExtension
         notifyMeRow.isHidden = !state.canNotifyMe
-        notifyMeRow.setTitle(state.isNotifyMeBannerDismissed ? "Show Notify Me Banner" : "Notify Me…")
+        notifyMeRow.setTitle(state.hasNotifyMeTask ? "Edit Notify Me…" : "Notify Me…")
         distractionSeparatorWrap.isHidden = !state.isDistractionControlAvailable && !state.canDescribeExtension && !state.canNotifyMe
         hideDistractingRow.setTrailingValue(
             state.hiddenItemCount > 0 ? "\(state.hiddenItemCount)" : "",

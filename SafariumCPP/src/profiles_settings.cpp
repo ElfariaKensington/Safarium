@@ -15,9 +15,17 @@ std::vector<std::string> wrapProfileLines(Renderer& renderer, const std::string&
     while (!rem.empty()) {
         size_t n = rem.size();
         while (n > 1 && renderer.measureTextWidth(rem.substr(0, n), size, weight) > maxW) {
-            auto sp = rem.rfind(' ', n - 1);
-            if (sp == std::string::npos || sp == 0) break;
-            n = sp;
+            const auto space = rem.rfind(' ', n - 1);
+            if (space != std::string::npos && space != 0) {
+                n = space;
+                continue;
+            }
+            // A profile name may have no spaces. Wrap it at a UTF-8
+            // boundary so the confirmation still shows the complete name.
+            size_t end = n - 1;
+            while (end && (rem[end] & 0xc0) == 0x80) --end;
+            if (!end) break;
+            n = end;
         }
         lines.push_back(rem.substr(0, n));
         rem.erase(0, std::min(rem.size(), n + (n < rem.size() && rem[n] == ' ' ? 1u : 0u)));
@@ -277,7 +285,8 @@ void ProfilesSettingsPane::syncSelectedFields(ProfileStore& store, const Bookmar
         if (!b.folder.empty() && b.folder != "Favorites" && b.folder != "Reading List")
             folders.insert(b.folder);
     }
-    if (!prof->favoritesFolder.empty()) folders.insert(prof->favoritesFolder);
+    if (!prof->favoritesFolder.empty() && prof->favoritesFolder != "Favorites" && prof->favoritesFolder != "Reading List")
+        folders.insert(prof->favoritesFolder);
     int selectedFavIdx = 1;
     for (const auto& f : folders) {
         folderOptions_.push_back(f);
@@ -285,7 +294,7 @@ void ProfilesSettingsPane::syncSelectedFields(ProfileStore& store, const Bookmar
         favoritesPopup_.addItem(f, idx);
         if (f == prof->favoritesFolder) selectedFavIdx = idx;
     }
-    if (folders.find(prof->name) == folders.end() && !prof->isPersonal()) {
+    if (!prof->isPersonal() && prof->name != "Reading List" && prof->name != "Favorites" && !folders.contains(prof->name)) {
         folderOptions_.push_back(prof->name);
         favoritesPopup_.addItem("Create \"" + prof->name + "\"", int(folderOptions_.size()));
     }
@@ -908,7 +917,9 @@ void ProfilesSettingsPane::draw(const ElementContext& c, DrawList& out, Renderer
             if (!p.symbol.empty()) {
                 text(p.symbol, row.x + 14.f, row.center().y, iconColor, 1, 12.f, FontWeight::Regular, listClip);
             }
-            const std::string displayName = p.isPersonal() ? (p.name + " (Default)") : p.name;
+            const std::string suffix = p.isPersonal() ? " (Default)" : "";
+            const float available = row.w - 36.f - renderer.measureTextWidth(suffix, 12.5f, labelWeight);
+            const std::string displayName = renderer.fitText(p.name, available, 12.5f, labelWeight) + suffix;
             text(displayName, row.x + 28.f, row.center().y, labelColor, 0, 12.5f, labelWeight, listClip);
         }
 
@@ -1106,7 +1117,10 @@ void ProfilesSettingsPane::draw(const ElementContext& c, DrawList& out, Renderer
                 // Extensions sub-tab
                 Vec4 subCol = tc.textSecondary;
                 subCol.w *= tabEase;
-                text("Choose which extensions are enabled for \"" + cur->name + "\":",
+                const std::string prefix = "Choose which extensions are enabled for \"", suffix = "\":";
+                const float available = card.w - 28.f
+                    - renderer.measureTextWidth(prefix + suffix, 12.5f, FontWeight::Regular);
+                text(prefix + renderer.fitText(cur->name, available, 12.5f, FontWeight::Regular) + suffix,
                      card.x + 20.f + tabSlideX, fy, subCol, 0, 12.5f, FontWeight::Regular, cardClip);
                 fy += 20.f;
                 Rect box{card.x + 16.f + tabSlideX, fy, card.w - 32.f, std::max(100.f, card.bottom() - fy - 16.f)};

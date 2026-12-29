@@ -165,18 +165,19 @@ inline const lg::Image& notifyBellGlyphImage(float badgeSizePt) {
 }
 
 inline void drawNotifyMeBellBadge(const lg::ElementContext& ctx, lg::DrawList& dl, lg::Rect badge,
-                                  lg::Vec4 clipRect, bool overlay) {
+                                  lg::Vec4 clipRect, bool overlay, float opacity = 1.f) {
     const float scale = badge.w / 64.f;
     auto& rects = overlay ? dl.uiOverlayRects : dl.uiMainRects;
     rects.push_back(lg::makeRectCmd(ctx, badge, badge.w * 0.25f,
-                                    lg::Vec4::rgba(0.f, 0.f, 0.f, 0.02f),
-                                    lg::Vec4::rgba(0.f, 0.f, 0.f, 0.075f),
+                                    lg::Vec4::rgba(0.f, 0.f, 0.f, 0.02f * opacity),
+                                    lg::Vec4::rgba(0.f, 0.f, 0.f, 0.075f * opacity),
                                     0.85f * scale, {}, 0.f, 0.f, clipRect));
     const lg::Image& glyph = notifyBellGlyphImage(badge.w);
     const float glyphDraw = 38.f * scale * 1.16f;
     const lg::Rect dst{badge.center().x - glyphDraw * 0.5f, badge.center().y - glyphDraw * 0.5f,
                        glyphDraw, glyphDraw};
     lg::ImageStyle st;
+    st.opacity = opacity;
     st.layer = overlay ? lg::ImageLayer::Overlay : lg::ImageLayer::Main;
     st.scale = lg::ImageScale::Stretch;
     st.clipRect = clipRect;

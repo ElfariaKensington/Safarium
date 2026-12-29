@@ -84,7 +84,7 @@ void NotifyPanel::open(std::string url, NotifyMeStore& store, double now) {
     focus_ = Focus::Prompt;
     expanded_ = oneOff_ = false;
     editing_.reset();
-    error_.clear(); submittedPrompt_.clear();
+    error_.clear(); displayedError_.clear(); submittedPrompt_.clear();
     promptArea_ = PromptField{};
     promptArea_.placeholder = "Describe a change…";
     promptArea_.config.fillColor = Vec4::rgba(0.f, 0.f, 0.f, 0.f);
@@ -103,6 +103,7 @@ void NotifyPanel::open(std::string url, NotifyMeStore& store, double now) {
     promptFocusAnim_ = 1.f;
     canSubmitAnim_ = 0.f;
     errorAnim_ = 0.f;
+    badgeAnim_ = descriptionAnim_ = -1.f;
     spinnerAnim_ = 0.f;
     savedToastAnim_ = 0.f;
     animMoving_ = false;
@@ -148,6 +149,11 @@ void NotifyPanel::openEditing(const NotifyMeTask& task, NotifyMeStore& store, do
     open(task.url, store, now);
     if (!isOpen()) return;
     editing_ = task;
+    configureDestructiveGlassCapsuleButton(deleteBtn_, "Delete", 28.f);
+    deleteBtn_.config.fontWeight = FontWeight::Medium;
+    deleteBtn_.config.onClick = [this] { deleteReminder(); };
+    deleteBtn_.frame = {};
+    deleteBtn_.setEnabled(true);
     promptArea_.setValue(task.prompt);
     schedule_ = task.schedule;
     frequencyUnit_ = task.schedule.unit;
@@ -164,15 +170,35 @@ void NotifyPanel::dismiss(bool notifyClosed) {
     unitPopup_.close();
     sheet_.dismiss();
     pressed_ = PressTarget::None;
+    deleteBtn_.blur();
     cancelBtn_.blur();
     cancelBtn_.setEnabled(true);
     doneBtn_.blur();
     store_ = nullptr;
     focus_ = Focus::None;
-    editing_.reset();
+    // Keep the editor footer intact during the sheet's closing animation.
+    // open() clears the saved task before starting another session.
     methodAlert_.dismiss();
     url_.clear();
     if (notifyClosed && wasOpen && onDismiss) onDismiss();
+}
+
+bool NotifyPanel::validateReminder() {
+    if (!store_) return false;
+    const auto* current = store_->taskForURL(url_);
+    if (editing_ ? current && current->sameConfiguration(*editing_) : !current) return true;
+    error_ = "This alert has changed. Close the editor and try again.";
+    stage_ = Stage::Edit;
+    return false;
+}
+
+void NotifyPanel::deleteReminder() {
+    if (!isOpen() || stage_ != Stage::Edit || !editing_ || !validateReminder()) return;
+    if (!store_->removeTask(editing_->id)) {
+        error_ = "This alert could not be deleted. Try again.";
+        return;
+    }
+    dismiss(true);
 }
 
 void NotifyPanel::tick(double now) {
@@ -270,13 +296,14 @@ void NotifyPanel::openUnitMenu() {
 }
 
 void NotifyPanel::submit() {
-    if (stage_ != Stage::Edit || !store_) return;
+    if (stage_ != Stage::Edit || !validateReminder()) return;
     auto prompt = trim(promptArea_.value());
     if (prompt.empty()) return;
     error_.clear();
     setFocus(Focus::None);
     if (!readSchedule(true)) return;
     submittedPrompt_ = std::move(prompt);
+    deleteBtn_.setEnabled(false);
     stage_ = Stage::Analyzing;
     ++generation_;
     if (onAnalyze) onAnalyze(submittedPrompt_);
@@ -349,7 +376,8 @@ void NotifyPanel::resolveError(uint64_t generation, std::string message) {
 }
 
 void NotifyPanel::saveResolved(NotifyMeTask task) {
-    if (!store_) return;
+    // Setup may finish after a different window edited or deleted this alert.
+    if (!validateReminder()) return;
     auto saved = store_->saveTask(std::move(task), now_);
     if (!saved) {
         error_ = "This notification could not be saved. Try again.";
@@ -375,11 +403,16 @@ bool NotifyPanel::input(const InputEvent& e, double now) {
     if (e.type == E::FocusLost || e.type == E::Cancel) {
         unitPopup_.close();
         pressed_ = PressTarget::None;
+        deleteBtn_.input(e);
         cancelBtn_.input(e);
         doneBtn_.input(e);
         if (auto* field = focusedField()) field->handleMouseUp();
         date_.input(e); timeField_.input(e);
         return false;
+    }
+    if (e.type == E::ContextMenu) {
+        deleteBtn_.blur();
+        return true;
     }
     if (unitPopup_.isOpen()) {
         ElementContext popupCtx{};
@@ -423,12 +456,14 @@ bool NotifyPanel::input(const InputEvent& e, double now) {
         return true;
     }
     if (e.type == E::PointerLeave) {
+        if (editing_) deleteBtn_.input(e);
         cancelBtn_.input(e);
         doneBtn_.input(e);
         date_.input(e); timeField_.input(e);
         return true;
     }
     if (e.type == E::MouseMove) {
+        if (editing_) deleteBtn_.input(e);
         cancelBtn_.input(e);
         doneBtn_.input(e);
         date_.input(e); timeField_.input(e);
@@ -446,6 +481,7 @@ bool NotifyPanel::input(const InputEvent& e, double now) {
             cancelBtn_.setEnabled(true);
             doneBtn_.config.onClick = [this] { submit(); };
             doneBtn_.setEnabled(canSubmit);
+            if (editing_ && deleteBtn_.input(e)) { pressed_ = PressTarget::None; return true; }
             if (cancelBtn_.input(e)) { pressed_ = PressTarget::None; return true; }
             if (canSubmit && doneBtn_.input(e)) { pressed_ = PressTarget::None; return true; }
             auto target = std::exchange(pressed_, PressTarget::None);
@@ -471,6 +507,7 @@ bool NotifyPanel::input(const InputEvent& e, double now) {
     cancelBtn_.setEnabled(true);
     doneBtn_.config.onClick = [this] { submit(); };
     doneBtn_.setEnabled(canSubmit);
+    if (editing_ && stage_ == Stage::Edit && !e.ctrl && deleteBtn_.input(e)) return true;
     if (layout_.cancel.w && layout_.cancel.contains(mouse)) { cancelBtn_.input(e); pressed_ = PressTarget::Cancel; return true; }
     if (canSubmit && layout_.done.w && layout_.done.contains(mouse)) { doneBtn_.input(e); pressed_ = PressTarget::Done; return true; }
     if (layout_.done.w && layout_.done.contains(mouse)) return true;
@@ -531,15 +568,22 @@ void NotifyPanel::draw(const ElementContext& ctx, DrawList& out, Renderer& rende
     expandSpring_.target = expanded ? 1.f : 0.f;
     timeRowSpring_.target = showsTime ? 1.f : 0.f;
     modeThumbSpring_.target = oneOff_ ? 0.f : 1.f;
-    if (dt > 0.f) {
+    if (ctx.reducedMotion) {
+        expandSpring_.snap(expandSpring_.target);
+        timeRowSpring_.snap(timeRowSpring_.target);
+        modeThumbSpring_.snap(modeThumbSpring_.target);
+    } else if (dt > 0.f) {
         expandSpring_.step(dt);
         timeRowSpring_.step(dt);
         modeThumbSpring_.step(dt);
-        cancelBtn_.tick(dt, false);
-        doneBtn_.tick(dt, false);
+    }
+    if (dt > 0.f) {
+        deleteBtn_.tick(dt, ctx.reducedMotion);
+        cancelBtn_.tick(dt, ctx.reducedMotion);
+        doneBtn_.tick(dt, ctx.reducedMotion);
     }
     auto stepEase = [&](float& val, float goal, float dur) {
-        if (dt <= 0.f || dur <= 0.f) { val = goal; return; }
+        if (ctx.reducedMotion || dt <= 0.f || dur <= 0.f) { val = goal; return; }
         const float step = dt / dur;
         if (val < goal) val = std::min(goal, val + step);
         else if (val > goal) val = std::max(goal, val - step);
@@ -549,7 +593,7 @@ void NotifyPanel::draw(const ElementContext& ctx, DrawList& out, Renderer& rende
     stepEase(errorAnim_, error_.empty() ? 0.f : 1.f, error_.empty() ? 0.15f : 0.18f);
     stepEase(spinnerAnim_, stage_ == Stage::Analyzing ? 1.f : 0.f, stage_ == Stage::Analyzing ? 0.12f : 0.20f);
     stepEase(savedToastAnim_, stage_ == Stage::Saved ? 1.f : 0.f, 0.20f);
-    animMoving_ = cancelBtn_.needsAnimation() || doneBtn_.needsAnimation() ||
+    animMoving_ = deleteBtn_.needsAnimation() || cancelBtn_.needsAnimation() || doneBtn_.needsAnimation() ||
                   (std::abs(promptFocusAnim_ - (promptFocusedNow ? 1.f : 0.f)) > 1e-3f) ||
                   (std::abs(canSubmitAnim_ - (canSubmitNow ? 1.f : 0.f)) > 1e-3f) ||
                   (std::abs(errorAnim_ - (error_.empty() ? 0.f : 1.f)) > 1e-3f) ||
@@ -561,7 +605,9 @@ void NotifyPanel::draw(const ElementContext& ctx, DrawList& out, Renderer& rende
     const auto tc = makeThemeColors(false);
     const float textWidth = std::max(120.f, std::min(kPanelWidth, ctx.vpW - 16) - 64);
     const auto description = wrap(renderer, "Safari can let you know when a website updates the content you’re interested in.", textWidth, 15.5f, FontWeight::Medium);
-    const auto errors = wrap(renderer, error_, textWidth - 8, 12.f, FontWeight::Regular);
+    // Keep the outgoing lines and their space until the error fade ends.
+    if (!error_.empty() || errorAnim_ <= .001f) displayedError_ = error_;
+    const auto errors = wrap(renderer, displayedError_, textWidth - 8, 12.f, FontWeight::Regular);
     const auto summary = wrap(renderer, (readSchedule(false), schedule_.summary(now_)), textWidth - (expanded ? 0 : 31), 14, FontWeight::Regular, 3);
     const float rowsHeight = expT * (40.f + 40.f * timeT);
     const float extraError = errors.empty() ? 0.f : (8.f + 16.f * errors.size()) * errorAnim_;
@@ -583,19 +629,45 @@ void NotifyPanel::draw(const ElementContext& ctx, DrawList& out, Renderer& rende
         auto text = [&](const std::string& value, float tx, float y, float size, FontWeight weight, Vec4 color, int align = 0) {
             putTextCmd(c, dl, value, tx, y, size, weight, color, align, 2, clip(r));
         };
-        auto lines = [&](const std::vector<std::string>& values, float& y, float size, float stride, FontWeight weight, Vec4 color, float ox = 0.f) {
-            for (const auto& value : values) { text(value, x + ox, y + stride / 2, size, weight, color); y += stride; }
+        auto lines = [&](const std::vector<std::string>& values, float& y, float size, float stride, FontWeight weight,
+                         Vec4 color, float ox = 0.f, float progress = 1.f) {
+            // Reveal each line only as the sheet makes space for it.
+            float rows = progress * values.size();
+            for (const auto& value : values) {
+                if (rows <= 0) break;
+                const float visible = std::min(1.f, rows);
+                auto tint = color;
+                tint.w *= visible;
+                text(value, x + ox, y + stride / 2, size, weight, tint);
+                y += stride * visible;
+                rows -= 1;
+            }
         };
         rect(r, 36, Vec4::rgba(0.925f, 0.925f, 0.925f, 1.f), Vec4::rgba(0,0,0,.12f), .75f);
         dl.beginOverlayGroup(DrawList::OverlayLayer::Panel);
         const float shortage = std::max(0.f, desiredHeight - r.h);
         float y = r.y + 34.f - std::min(18.f, shortage);
-        if (shortage <= 18.f) {
-            drawNotifyMeBellBadge(c, dl, {x, y, 64, 64}, clip(r), true);
-            y += 85;
+        // A short window can cross either header threshold mid-spring. Reuse
+        // the current height on reversal, and never borrow room from the footer.
+        auto headerPart = [&](float& progress, bool show) {
+            const float goal = show ? 1.f : 0.f;
+            if (progress < 0.f) progress = goal;
+            stepEase(progress, goal, .18f);
+            animMoving_ |= progress != goal;
+        };
+        headerPart(badgeAnim_, shortage <= 18.f);
+        headerPart(descriptionAnim_, shortage <= 103.f);
+        const float descriptionH = 20.f * description.size();
+        const float room = std::max(0.f, 85.f + descriptionH - std::max(0.f, shortage - 18.f));
+        const float desc = std::min(descriptionAnim_, room / std::max(1.f, descriptionH));
+        const float badgeH = std::clamp(room - desc * descriptionH, 0.f, 85.f * badgeAnim_);
+        if (badgeH > 48.f) {
+            const float opacity = (badgeH - 48.f) / 37.f;
+            drawNotifyMeBellBadge(c, dl, {x, y - (1.f - opacity) * 16.f, 64, 64}, clip(r), true, opacity);
         }
+        y += badgeH;
         text("Notify Me", x, y + 15, 24, FontWeight::Bold, ink); y += 36;
-        if (shortage <= 103.f) lines(description, y, 15.5f, 20, FontWeight::Medium, descInk);
+        lines(description, y, 15.5f, 20, FontWeight::Medium, descInk, 0.f, desc);
         y += 22;
         text("What should Safari look for?", x, y + 9, 15, FontWeight::Semibold, muted); y += 32;
 
@@ -635,20 +707,24 @@ void NotifyPanel::draw(const ElementContext& ctx, DrawList& out, Renderer& rende
             }
         }
         y += layout_.prompt.h;
-        if (!errors.empty() && errorAnim_ > 0.01f) {
+        if (!errors.empty()) {
             y += 8.f * errorAnim_;
-            float errY = y - (1.f - errorAnim_) * 4.f;
-            lines(errors, errY, 12.f, 16.f, FontWeight::Regular,
-                  Vec4::rgba(0.54f, 0.19f, 0.19f, errorAnim_), 4.f);
-            y += 16.f * errors.size() * errorAnim_;
+            lines(errors, y, 12.f, 16.f, FontWeight::Regular,
+                  Vec4::rgba(0.54f, 0.19f, 0.19f, errorAnim_), 4.f, errorAnim_);
         }
         y += 18;
         auto drawPicker = [&](DatePicker& picker, Rect frame, float alpha) {
             rect(frame, 7, Vec4::rgba(0,0,0,.055f * alpha));
-            if (alpha > 0.25f) picker.draw(c, dl, renderer, frame, true);
+            const auto first = dl.texts.size();
+            picker.draw(c, dl, renderer, frame, true);
+            for (size_t i = first; i < dl.texts.size(); ++i) dl.texts[i].color.w *= alpha;
         };
-        if (expT > 0.01f) {
-            const float a = expT;
+        // Keep the summary on the existing spring. Reveal the two controls
+        // in sequence so full-size pickers never overlap it or one another.
+        const float rowTop = y;
+        auto rowOpacity = [&](float start) { return clampf((rowsHeight - start - 20.f) / 20.f, 0.f, 1.f); };
+        if (const float a = rowOpacity(0); a > 0.f) {
+            y = rowTop - (1.f - a) * 6.f;
             const Vec4 pillFill = Vec4::rgba(0.f, 0.f, 0.f, 0.055f * a);
             const Vec4 pillInk = Vec4::rgba(0.22f, 0.22f, 0.22f, a);
             const Vec4 rowInk = Vec4::rgba(0.13f, 0.13f, 0.13f, a);
@@ -701,10 +777,8 @@ void NotifyPanel::draw(const ElementContext& ctx, DrawList& out, Renderer& rende
                 intervalPill.focusBorderColor = Vec4::rgba(0.42f, 0.66f, 0.96f, 0.85f * a);
                 intervalPill.borderWidth = 0.f;
                 intervalPill.focusBorderWidth = 1.f;
-                if (a > 0.25f) {
-                    drawTextField(c, dl, renderer, tc, layout_.interval, interval_, "1", focus_ == Focus::Interval,
-                                  clip(r), -1, 7, -1, -1, 1, true, "", &intervalPill);
-                }
+                drawTextField(c, dl, renderer, tc, layout_.interval, interval_, "1", focus_ == Focus::Interval,
+                              clip(r), -1, 7, -1, -1, 1, true, "", &intervalPill);
 
                 // Frequency unit dropdown: flat NotifyMePill matching NotifyMeView.swift
                 if (!unitPopup_.isOpen()) openUnitMenu();
@@ -715,17 +789,15 @@ void NotifyPanel::draw(const ElementContext& ctx, DrawList& out, Renderer& rende
                 text("sf:chevron.up.chevron.down", layout_.unit.right() - 12.f, layout_.unit.center().y,
                      9.f, FontWeight::Semibold, rowMuted, 1);
             }
-            y += 40.f * expT;
-            if (timeT > 0.01f) {
-                const float ta = expT * timeT;
-                const float timeY = y - (1.f - timeT) * 6.f;
+            if (const float ta = rowOpacity(40.f); ta > 0.f) {
+                const float timeY = rowTop + 40.f - (1.f - ta) * 6.f;
                 text("Time", x, timeY + 13, 14, FontWeight::Regular, Vec4::rgba(0.13f, 0.13f, 0.13f, ta));
                 float pickerWidth = timeField_.measureIntrinsicSize(renderer).x;
                 layout_.time = {right - pickerWidth, timeY, pickerWidth, kControlHeight};
                 drawPicker(timeField_, layout_.time, ta);
-                y += 40.f * expT * timeT;
             }
         }
+        y = rowTop + rowsHeight;
         const float summaryStartY = y;
         lines(summary, y, 14, 18, FontWeight::Regular, lerp4(muted, Vec4::rgba(0.42f, 0.42f, 0.42f, 1.f), expT));
         if (!expanded && expT < 0.5f) {
@@ -759,6 +831,11 @@ void NotifyPanel::draw(const ElementContext& ctx, DrawList& out, Renderer& rende
             doneBtn_.frame = layout_.done;
             doneBtn_.setEnabled(canSubmitNow);
             const size_t g0 = dl.glassOverlay.size(), t0 = dl.texts.size();
+            if (editing_) {
+                deleteBtn_.frame = {r.x + 22, footerY, 72, 28};
+                deleteBtn_.setEnabled(stage_ == Stage::Edit);
+                deleteBtn_.draw(c, dl);
+            }
             cancelBtn_.draw(c, dl);
             doneBtn_.draw(c, dl);
             if (btnA < 0.999f) {

@@ -189,7 +189,7 @@ public:
     void stopFinding()override{if(callbacks_.onFindResult)callbacks_.onFindResult(0,0);}
     void executeJavaScript(const std::string&)override{}
     void executeJavaScriptInAllFrames(const std::string&)override{}
-    void startDownload(const std::string&)override{}
+    void startDownload(const std::string&, WebDownloadOptions)override{}
     void setFocus(bool)override{}
     void close()override{loading_=false;callbacks_={};}
 private:

@@ -88,12 +88,15 @@ constexpr std::array<LangEntry, 36> kCommonLanguages{{
 } // namespace
 
 std::string normalizeTranslateLanguageCode(const std::string& raw) {
-    std::string s;
-    for (char c : raw) {
-        if (c == ' ' || c == '\t' || c == '\r' || c == '\n') continue;
-        s.push_back(c == '_' ? '-' : char(std::tolower(static_cast<unsigned char>(c))));
+    const auto first = raw.find_first_not_of(" \t\r\n");
+    if (first == std::string::npos) return {};
+    std::string s = raw.substr(first, raw.find_last_not_of(" \t\r\n") - first + 1);
+    for (char& c : s) {
+        if (c == '_') c = '-';
+        else if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
+        else if (c != '-' && !(c >= 'a' && c <= 'z') && !(c >= '0' && c <= '9')) return {};
     }
-    if (s.empty() || s == "auto" || s == "und" || s == "zxx") return {};
+    if (s.back() == '-') return {};
 
     // Split BCP-47 subtags by '-'
     std::vector<std::string> parts;
@@ -104,22 +107,27 @@ std::string normalizeTranslateLanguageCode(const std::string& raw) {
             parts.push_back(s.substr(pos));
             break;
         }
-        if (dash > pos) parts.push_back(s.substr(pos, dash - pos));
+        if (dash == pos) return {};
+        parts.push_back(s.substr(pos, dash - pos));
         pos = dash + 1;
     }
     if (parts.empty()) return {};
 
     const std::string& primary = parts[0];
-    if (primary.size() < 2 || primary.size() > 3) return {};
+    if (primary.size() < 2 || primary.size() > 3 || primary == "und" || primary == "zxx") return {};
     for (char c : primary) {
         if (c < 'a' || c > 'z') return {};
     }
 
     if (primary == "zh") {
+        // An explicit script takes precedence over the region. Extensions
+        // and private-use subtags never identify the page's writing system.
         for (size_t i = 1; i < parts.size(); ++i) {
-            if (parts[i] == "hant" || parts[i] == "tw" || parts[i] == "hk" || parts[i] == "mo") {
-                return "zh-TW";
-            }
+            const auto& tag = parts[i];
+            if (tag.size() == 1) break;
+            if (tag == "hans") return "zh-CN";
+            if (tag == "hant" || tag == "tw" || tag == "hk" || tag == "mo") return "zh-TW";
+            if (tag.size() == 2) break;
         }
         return "zh-CN";
     }
@@ -274,24 +282,22 @@ const char* pageTranslateScript() {
   ]);
 
   let activeTarget = '';
-  let nodeCounter = 1;
-  const nodeMap = new Map();       // id -> { node, orig, lead, core, trail }
-  const nodeIdByRef = new WeakMap();
-  const translatedNodes = new WeakSet();
-  const pendingBatches = new Map(); // batchId -> { titleWanted, groups: [ [nodeId, ...], ... ] }
+  const nodeMap = new Map();       // text node -> current translation record
+  const pendingBatches = new Map(); // batchId -> { titleWanted, groups of records }
   let nextBatchId = 1;
   let originalTitle = null;
+  let appliedTitle = null;
   let titleTranslated = false;
   let observer = null;
-  let dirtyNodes = new Set();
-  let hasDynamicPending = false;
+  const dirtyNodes = new Set();
+  let scanComplete = false;
 
   function isSkippedElement(el) {
     let cur = el;
     while (cur && cur.nodeType === 1) {
-      if (SKIP_TAGS.has(cur.tagName)) return true;
+      if (SKIP_TAGS.has(cur.localName.toUpperCase())) return true;
       if (cur.isContentEditable) return true;
-      const tr = cur.getAttribute && cur.getAttribute('translate');
+      const tr = (cur.getAttribute('translate') || '').toLowerCase();
       if (tr === 'no' || tr === 'false') return true;
       if (cur.classList && (cur.classList.contains('notranslate') || cur.classList.contains('skiptranslate'))) return true;
       if (cur.id === 'safarium-reader-overlay') return false;
@@ -303,7 +309,7 @@ const char* pageTranslateScript() {
   function hasTranslatableLetters(str) {
     if (!str || str.length > 2400) return false;
     // Skip pure numbers, punctuation, URLs, or single-symbol controls
-    if (/^(https?:\/\/|www\.|[0-9.,:%+\-\/\s()[\]{}|•·—–]+)$/i.test(str)) return false;
+    if (/^(?:https?:\/\/|www\.)\S+$/i.test(str)) return false;
     return /[\p{L}]/u.test(str);
   }
 
@@ -371,15 +377,19 @@ const char* pageTranslateScript() {
         if (!activeTarget) return;
         for (let i = 0; i < mutations.length; i++) {
           const m = mutations[i];
-          if (m.type === 'childList' && m.addedNodes && m.addedNodes.length) {
-            for (let j = 0; j < m.addedNodes.length; j++) {
-              dirtyNodes.add(m.addedNodes[j]);
-            }
-            hasDynamicPending = true;
+          if (m.type === 'characterData') {
+            const rec = nodeMap.get(m.target);
+            // Ignore our own writes. A page edit invalidates any outstanding
+            // response for this node and becomes its new original.
+            if (rec && m.target.nodeValue === (rec.applied ?? rec.orig)) continue;
+            nodeMap.delete(m.target);
+            dirtyNodes.add(m.target);
+          } else {
+            for (const node of m.addedNodes) dirtyNodes.add(node);
           }
         }
       });
-      observer.observe(document.body, { childList: true, subtree: true });
+      observer.observe(document.body, { childList: true, characterData: true, subtree: true });
     } catch (_) {}
   }
 
@@ -389,7 +399,7 @@ const char* pageTranslateScript() {
       observer = null;
     }
     dirtyNodes.clear();
-    hasDynamicPending = false;
+    scanComplete = false;
   }
 
   function restoreOriginal() {
@@ -397,34 +407,28 @@ const char* pageTranslateScript() {
     stopObserver();
     pendingBatches.clear();
     nodeMap.forEach(function(rec) {
-      // The same DOM nodes can be translated again after restore or a
-      // language switch. Their old IDs no longer have entries in nodeMap.
-      nodeIdByRef.delete(rec.node);
-      translatedNodes.delete(rec.node);
       try {
-        if (rec.node && rec.node.isConnected !== false) {
+        if (rec.applied !== null && rec.node.isConnected && rec.node.nodeValue === rec.applied) {
           rec.node.nodeValue = rec.orig;
         }
       } catch (_) {}
     });
     nodeMap.clear();
-    if (originalTitle !== null) {
+    if (appliedTitle !== null && document.title === appliedTitle) {
       try { document.title = originalTitle; } catch (_) {}
-      originalTitle = null;
     }
+    originalTitle = null;
+    appliedTitle = null;
     titleTranslated = false;
     return true;
   }
 
   function beginTranslation(targetLang) {
-    if (activeTarget && activeTarget !== targetLang) {
-      restoreOriginal();
-    }
+    // Retrying the current language must also discard an unfinished batch.
+    if (activeTarget) restoreOriginal();
     activeTarget = targetLang || '';
     if (!activeTarget) return false;
-    if (originalTitle === null) {
-      originalTitle = document.title || '';
-    }
+    originalTitle = document.title || '';
     titleTranslated = false;
     startObserver();
     return true;
@@ -441,51 +445,36 @@ const char* pageTranslateScript() {
     const offView = [];
     const vh = window.innerHeight || 900;
 
+    const visitText = function(node) {
+      if (nodeMap.has(node)) return;
+      const parent = node.parentElement;
+      if (!parent || isSkippedElement(parent)) return;
+      const raw = node.nodeValue || '';
+      const parts = splitWhitespace(raw);
+      if (!hasTranslatableLetters(parts[1])) return;
+      let visible = false;
+      try {
+        const r = parent.getBoundingClientRect();
+        visible = (r.width > 0 || r.height > 0) && r.bottom >= -180 && r.top <= vh + 500;
+      } catch (_) {}
+      (visible ? inView : offView).push([node, raw, parts[0], parts[1], parts[2]]);
+    };
     const visitRoot = function(root) {
-      if (!root) return;
-      if (root.nodeType === 3) {
-        if (translatedNodes.has(root)) return;
-        const parent = root.parentElement;
-        if (!parent || isSkippedElement(parent)) return;
-        const raw = root.nodeValue || '';
-        const parts = splitWhitespace(raw);
-        if (!hasTranslatableLetters(parts[1])) return;
-        let visible = false;
-        try {
-          const r = parent.getBoundingClientRect();
-          visible = (r.width > 0 || r.height > 0) && r.bottom >= -180 && r.top <= vh + 500;
-        } catch (_) {}
-        (visible ? inView : offView).push([root, raw, parts[0], parts[1], parts[2]]);
-        return;
-      }
+      if (!root.isConnected) return;
+      if (root.nodeType === 3) return visitText(root);
       if (root.nodeType !== 1) return;
       const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
       let n;
-      while ((n = walker.nextNode())) {
-        if (translatedNodes.has(n)) continue;
-        const parent = n.parentElement;
-        if (!parent || isSkippedElement(parent)) continue;
-        const raw = n.nodeValue || '';
-        const parts = splitWhitespace(raw);
-        if (!hasTranslatableLetters(parts[1])) continue;
-        let visible = false;
-        try {
-          const r = parent.getBoundingClientRect();
-          visible = (r.width > 0 || r.height > 0) && r.bottom >= -180 && r.top <= vh + 500;
-        } catch (_) {}
-        (visible ? inView : offView).push([n, raw, parts[0], parts[1], parts[2]]);
-      }
+      while ((n = walker.nextNode())) visitText(n);
     };
 
-    if (dirtyNodes.size > 0 && nodeMap.size > 0) {
-      const roots = Array.from(dirtyNodes);
-      dirtyNodes.clear();
-      hasDynamicPending = false;
-      for (let i = 0; i < roots.length; i++) visitRoot(roots[i]);
+    // A mutation between batches must not hide the unvisited page tail.
+    if (scanComplete && dirtyNodes.size > 0) {
+      dirtyNodes.forEach(visitRoot);
     } else {
-      hasDynamicPending = false;
       visitRoot(document.body);
     }
+    dirtyNodes.clear();
 
     const ordered = inView.concat(offView);
     const strings = [];
@@ -508,6 +497,7 @@ const char* pageTranslateScript() {
     for (let i = 0; i < ordered.length; i++) {
       const item = ordered[i];
       const node = item[0], raw = item[1], lead = item[2], core = item[3], trail = item[4];
+      if (nodeMap.has(node)) continue; // Overlapping mutation roots.
       const existingGroup = strToGroup.get(core);
       if (existingGroup === undefined) {
         if (strings.length >= maxUnique || (strings.length > 0 && totalChars + core.length > maxChars)) {
@@ -520,15 +510,11 @@ const char* pageTranslateScript() {
         totalChars += core.length;
       }
       const gIdx = strToGroup.get(core);
-      let id = nodeIdByRef.get(node);
-      if (!id) {
-        id = nodeCounter++;
-        nodeIdByRef.set(node, id);
-        nodeMap.set(id, { node: node, orig: raw, lead: lead, core: core, trail: trail });
-      }
-      translatedNodes.add(node);
-      groups[gIdx].push(id);
+      const rec = { node, orig: raw, lead, trail, applied: null };
+      nodeMap.set(node, rec);
+      groups[gIdx].push(rec);
     }
+    scanComplete = consumedAll;
 
     if (strings.length === 0) {
       return { batchId: 0, strings: [], hasMore: false };
@@ -545,21 +531,24 @@ const char* pageTranslateScript() {
     if (!batch || !Array.isArray(translations)) return false;
     if (!activeTarget) return false;
 
-    if (batch.titleWanted && typeof translations[0] === 'string' && translations[0].length > 0) {
-      try { document.title = translations[0]; } catch (_) {}
+    if (batch.titleWanted && document.title === originalTitle &&
+        typeof translations[0] === 'string' && translations[0].length > 0) {
+      try {
+        document.title = translations[0];
+        appliedTitle = document.title;
+      } catch (_) {}
     }
 
     for (let g = 0; g < batch.groups.length && g < translations.length; g++) {
       const translated = translations[g];
       if (typeof translated !== 'string' || !translated.length) continue;
-      const ids = batch.groups[g];
-      for (let k = 0; k < ids.length; k++) {
-        const rec = nodeMap.get(ids[k]);
-        if (!rec || !rec.node) continue;
+      for (const rec of batch.groups[g]) {
+        const node = rec.node;
+        if (nodeMap.get(node) !== rec || !node.isConnected || node.nodeValue !== rec.orig ||
+            isSkippedElement(node.parentElement)) continue;
         try {
-          if (rec.node.isConnected !== false) {
-            rec.node.nodeValue = rec.lead + translated + rec.trail;
-          }
+          rec.applied = rec.lead + translated + rec.trail;
+          node.nodeValue = rec.applied;
         } catch (_) {}
       }
     }
@@ -572,7 +561,7 @@ const char* pageTranslateScript() {
     collectBatch: collectBatch,
     applyBatch: applyBatch,
     restoreOriginal: restoreOriginal,
-    hasDynamicPending: function() { return !!activeTarget && hasDynamicPending; },
+    hasDynamicPending: function() { return !!activeTarget && dirtyNodes.size > 0; },
     activeTarget: function() { return activeTarget; }
   };
   return true;

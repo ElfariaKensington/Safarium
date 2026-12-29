@@ -147,7 +147,55 @@ inline int exercisePageTool(SafariumApp& app, const std::filesystem::path& page,
     app.restoreOriginalActiveTab();
     app.executeActiveTabJs(R"JS(document.title = document.title === 'Original' && one.textContent === ' Hello ' &&
         two.textContent === 'Hello' && !window.__sxTranslate.activeTarget() ? 'Restored' : 'Restore failed')JS");
-    return waitFor([&] { return title() == "Restored"; }) ? 0 : fail("Original page was not restored");
+    if (!waitFor([&] { return title() == "Restored"; })) return fail("Original page was not restored");
+
+    // Keep the provider offline while exercising asynchronous edits, retries
+    // and late replies against real text nodes and the mutation observer.
+    app.executeActiveTabJs(R"JS((async () => {
+        const t = window.__sxTranslate;
+        const check = (ok, reason) => { if (!ok) throw Error(reason); };
+        const a = one.firstChild, b = two.firstChild;
+        t.beginTranslation('fr');
+        const stale = t.collectBatch();
+        t.beginTranslation('fr');
+        const retry = t.collectBatch();
+        check(retry.strings.join('|') === 'Restored|Hello', 'retry skipped text');
+        check(!t.applyBatch(stale.batchId, ['Stale', 'Stale']), 'accepted stale reply');
+        a.nodeValue = 'Edited';
+        document.title = 'Updated';
+        t.applyBatch(retry.batchId, ['Titre', 'Bonjour']);
+        check(a.nodeValue === 'Edited' && b.nodeValue === 'Bonjour' && document.title === 'Updated',
+              'late reply overwrote edits');
+        await Promise.resolve();
+        check(t.hasDynamicPending(), 'missed text edit');
+        const edit = t.collectBatch();
+        check(edit.strings.join('|') === 'Edited', 'invalid edit batch');
+        t.applyBatch(edit.batchId, ['Modifié']);
+        await Promise.resolve();
+        check(a.nodeValue === 'Modifié' && !t.hasDynamicPending(), 'requeued translated text');
+        b.nodeValue = 'New';
+        t.restoreOriginal();
+        check(a.nodeValue === 'Edited' && b.nodeValue === 'New' && document.title === 'Updated',
+              'restore overwrote edits');
+
+        t.beginTranslation('fr');
+        const first = t.collectBatch(2);
+        check(first.hasMore && first.strings.join('|') === 'Updated|Edited', 'missing page tail');
+        t.applyBatch(first.batchId, ['Titre', 'Modifié']);
+        document.title = 'Next';
+        const p = document.createElement('p');
+        p.innerHTML = 'Added<span translate="NO">Excluded</span><span>https://example.com</span>' +
+                      '<svg><text>Vector label</text></svg>';
+        document.body.appendChild(p);
+        await Promise.resolve();
+        const tail = t.collectBatch();
+        check(tail.strings.join('|') === 'New|Added' && !tail.hasMore, 'lost tail or translated excluded text');
+        t.restoreOriginal();
+        check(document.title === 'Next' && !t.hasDynamicPending(), 'restore changed the new title');
+        document.title = 'Translation checks passed';
+    })().catch(e => { document.title = 'Translation checks failed ' + e.message; }))JS");
+    return waitFor([&] { return title().starts_with("Translation checks "); }) &&
+                   title() == "Translation checks passed" ? 0 : fail("Dynamic translation failed");
 }
 
 } // namespace safarium

@@ -485,10 +485,8 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
     }
 
     func springLoadingActivated(_ activated: Bool, draggingInfo: NSDraggingInfo) {
-        let targetID = springLoadTargetTabID
+        // Keep the native drop highlight without activating the hovered tab.
         clearSpringLoadState()
-        guard activated, let targetID, targetID != activeTabID else { return }
-        onSelectTab?(targetID)
     }
 
     func springLoadingExited(_ draggingInfo: NSDraggingInfo) {

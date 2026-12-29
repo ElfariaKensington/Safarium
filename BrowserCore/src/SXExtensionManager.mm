@@ -2580,6 +2580,11 @@ static NSArray<SXExtensionContextMenuItem *> *SXBuildContextMenuTree(
   std::condition_variable _bridgeCV;
   std::unordered_map<std::string, SXLiveBadgeState> _liveBadges;
   std::unordered_map<std::string, std::deque<std::string>> _pendingMenuClicks;
+  struct PendingCommand {
+    std::string name;
+    std::chrono::steady_clock::time_point expires;
+  };
+  std::unordered_map<std::string, std::deque<PendingCommand>> _pendingCommands;
   std::unordered_map<std::string, std::deque<long long>> _pendingWindowRemovals;
   std::unordered_map<std::string, int> _realTabIdByURL;
   std::unordered_map<int, std::string> _urlByRealTabId;
@@ -3238,6 +3243,7 @@ static std::string SXQueryParam(const std::string &query, const std::string &key
     uint64_t clientTabSeq = seqStr.empty() ? 0 : (uint64_t)strtoull(seqStr.c_str(), nullptr, 10);
 
     std::vector<std::string> clicks;
+    NSMutableArray<NSString *> *commands = [NSMutableArray array];
     std::vector<long long> removedWinIds;
     uint64_t outTabSeq = 0;
     int outActiveTabId = 1;
@@ -3251,12 +3257,23 @@ static std::string SXQueryParam(const std::string &query, const std::string &key
       auto predicate = [&]() {
         if (!_bridgeRunning.load()) return true;
         if (_activeTabSeq > clientTabSeq) return true;
+        if (_pendingCommands.count(extId)) return true;
         auto it = _pendingMenuClicks.find(extId);
         if (it != _pendingMenuClicks.end() && !it->second.empty()) return true;
         auto rit = _pendingWindowRemovals.find(extId);
         return rit != _pendingWindowRemovals.end() && !rit->second.empty();
       };
       _bridgeCV.wait_for(lock, std::chrono::seconds(20), predicate);
+      auto pending = _pendingCommands.find(extId);
+      if (pending != _pendingCommands.end()) {
+        if (!_activeTabIncognito || _privateExtensionDirs.count(bridgeDir)) {
+          const auto now = std::chrono::steady_clock::now();
+          for (const auto &command : pending->second) {
+            if (command.expires > now) [commands addObject:@(command.name.c_str())];
+          }
+        }
+        _pendingCommands.erase(pending);
+      }
       auto it = _pendingMenuClicks.find(extId);
       if (it != _pendingMenuClicks.end()) {
         while (!it->second.empty()) {
@@ -3271,7 +3288,7 @@ static std::string SXQueryParam(const std::string &query, const std::string &key
           rit->second.pop_front();
         }
       }
-      if (_activeTabSeq > clientTabSeq) {
+      if (_activeTabSeq > clientTabSeq || commands.count) {
         hasTabChange = true;
         outTabSeq = _activeTabSeq;
         // Recheck under the lock after the long poll, including revocation.
@@ -3291,6 +3308,7 @@ static std::string SXQueryParam(const std::string &query, const std::string &key
       return;
     }
     NSMutableDictionary *respObj = [NSMutableDictionary dictionary];
+    if (commands.count) respObj[@"commands"] = commands;
     if (!clicks.empty()) {
       NSMutableArray *parsedClicks = [NSMutableArray arrayWithCapacity:clicks.size()];
       for (const std::string &cs : clicks) {
@@ -3482,6 +3500,8 @@ static std::string SXQueryParam(const std::string &query, const std::string &key
   {
     std::lock_guard<std::mutex> lock(_bridgeMutex);
     if (nextURL != _activeTabURL || nextTabId != _activeTabId || nextIncognito != _activeTabIncognito) {
+      // A delayed autofill command must never follow a change of document.
+      _pendingCommands.clear();
       _activeTabId = nextTabId;
       _activeTabIncognito = nextIncognito;
       _activeTabURL = std::move(nextURL);
@@ -3593,6 +3613,7 @@ static std::string SXQueryParam(const std::string &query, const std::string &key
     std::lock_guard<std::mutex> lock(_bridgeMutex);
     if (allowed == _privateExtensionDirs) return;
     _privateExtensionDirs.swap(allowed);
+    _pendingCommands.clear();
     ++_activeTabSeq;
   }
   _bridgeCV.notify_all();
@@ -3665,7 +3686,7 @@ static std::string SXQueryParam(const std::string &query, const std::string &key
 - (NSArray<NSString *> *)startupExtensionDirectories {
   NSMutableArray *changed = [NSMutableArray array];
   NSArray *dirs = [self prepareStartupDirectories:changed managedOnly:NO];
-  NSString *currentSig = [NSString stringWithFormat:@"V19:%u:%s", (unsigned)_bridgePort, _bridgeToken.c_str()];
+  NSString *currentSig = [NSString stringWithFormat:@"V20:%u:%s", (unsigned)_bridgePort, _bridgeToken.c_str()];
   NSString *sigPath = self.extensionsRootDir.length
                           ? [self.extensionsRootDir stringByAppendingPathComponent:@".bridge_sig"]
                           : nil;
@@ -4727,7 +4748,7 @@ static NSDictionary *SXChromiumExtensionSettings(NSString *profileRoot);
   NSString *swContent = [NSString stringWithContentsOfFile:swAbsPath encoding:NSUTF8StringEncoding error:nil];
   if (!swContent.length) return NO;
 
-  // Strip any previous V2..V19 bridge block or ES-module bridge import before injecting current session's port & token
+  // Strip the previous bridge block or ES-module bridge import before injecting the current session.
   NSString *cleanBody = swContent;
   for (NSArray<NSString *> *pair in @[
          @[ @"/*SX_SW_BRIDGE_START_V2*/", @"/*SX_SW_BRIDGE_END_V2*/" ],
@@ -4747,7 +4768,8 @@ static NSDictionary *SXChromiumExtensionSettings(NSString *profileRoot);
          @[ @"/*SX_SW_BRIDGE_START_V16*/", @"/*SX_SW_BRIDGE_END_V16*/" ],
          @[ @"/*SX_SW_BRIDGE_START_V17*/", @"/*SX_SW_BRIDGE_END_V17*/" ],
          @[ @"/*SX_SW_BRIDGE_START_V18*/", @"/*SX_SW_BRIDGE_END_V18*/" ],
-         @[ @"/*SX_SW_BRIDGE_START_V19*/", @"/*SX_SW_BRIDGE_END_V19*/" ]
+         @[ @"/*SX_SW_BRIDGE_START_V19*/", @"/*SX_SW_BRIDGE_END_V19*/" ],
+         @[ @"/*SX_SW_BRIDGE_START_V20*/", @"/*SX_SW_BRIDGE_END_V20*/" ]
        ]) {
     NSRange sRange = [cleanBody rangeOfString:pair[0]];
     NSRange eRange = [cleanBody rangeOfString:pair[1]];
@@ -4766,8 +4788,8 @@ static NSDictionary *SXChromiumExtensionSettings(NSString *profileRoot);
     cleanBody = [cleanBody substringFromIndex:modImportLine.length];
   }
 
-  NSString *startMarker = @"/*SX_SW_BRIDGE_START_V19*/";
-  NSString *endMarker = @"/*SX_SW_BRIDGE_END_V19*/";
+  NSString *startMarker = @"/*SX_SW_BRIDGE_START_V20*/";
+  NSString *endMarker = @"/*SX_SW_BRIDGE_END_V20*/";
   NSString *loopbackHost = [NSString stringWithFormat:@"%d.%d.%d.%d", 127, 0, 0, 1];
   NSString *baseURL = [NSString stringWithFormat:@"http://%@:%u", loopbackHost, (unsigned)_bridgePort];
   NSString *canonDir = [[dir stringByStandardizingPath] stringByResolvingSymlinksInPath];
@@ -5273,6 +5295,37 @@ static NSDictionary *SXChromiumExtensionSettings(NSString *profileRoot);
       "  const info={menuItemId:ev.menuItemId,parentMenuItemId:itemMeta&&itemMeta.parentId?itemMeta.parentId:undefined,pageUrl:ev.pageUrl||(tab&&tab.url)||'',editable:false};\n"
       "  for(const fn of clickListeners){try{fn(info,tab);}catch(_){}}\n"
       "};\n"
+      // Keep native registration intact so hasListener(), removal and worker
+      // startup still use Chromium's event system. The host only supplies keys
+      // it consumed before the web view could handle them.
+      "const commandListeners=new Set(),actionListeners=new Set(),watchedEvents=new WeakSet();\n"
+      "const watchEvent=(event,listeners)=>{\n"
+      "  if(!event||!event.addListener||!event.removeListener||watchedEvents.has(event))return;\n"
+      "  try{\n"
+      "    const add=event.addListener.bind(event),remove=event.removeListener.bind(event);\n"
+      "    Object.defineProperties(event,{\n"
+      "      addListener:{configurable:true,writable:true,value(fn,...args){const r=add(fn,...args);listeners.add(fn);return r;}},\n"
+      "      removeListener:{configurable:true,writable:true,value(fn){listeners.delete(fn);return remove(fn);}}\n"
+      "    });\n"
+      "    watchedEvents.add(event);\n"
+      "  }catch(_){}\n"
+      "};\n"
+      "const watchCommands=ns=>{\n"
+      "  watchEvent(ns.commands?.onCommand,commandListeners);\n"
+      "  watchEvent(ns.action?.onClicked,actionListeners);\n"
+      "  watchEvent(ns.browserAction?.onClicked,actionListeners);\n"
+      "  watchEvent(ns.pageAction?.onClicked,actionListeners);\n"
+      "};\n"
+      "const commandManifest=chrome.runtime.getManifest();\n"
+      "if(commandManifest.commands||commandManifest.action||commandManifest.browser_action||commandManifest.page_action){\n"
+      "  watchCommands(chrome);\n"
+      "  if(typeof browser!=='undefined'&&browser&&browser!==chrome)watchCommands(browser);\n"
+      "}\n"
+      "const dispatchCommand=(name)=>{\n"
+      "  const action=['_execute_action','_execute_browser_action','_execute_page_action'].includes(name);\n"
+      "  const tab=sxActiveTab&&!pageWithheld&&!isSynthTabId(sxActiveTab.id)?{...sxActiveTab}:undefined;\n"
+      "  for(const fn of [...(action?actionListeners:commandListeners)]){try{if(action)fn(tab);else fn(name,tab);}catch(_){}}\n"
+      "};\n"
       "const winRemovedListeners=new Set();\n"
       "const startEventPoll=()=>{\n"
       "  if(pollStarted||!EXT_ID)return;pollStarted=true;\n"
@@ -5290,6 +5343,7 @@ static NSDictionary *SXChromiumExtensionSettings(NSString *profileRoot);
       "            applyNativeActiveTab(data.activeTabId,data.activeTabUrl,data.activeTabTitle,!!data.activeTabIncognito,data.realActiveTabId,null);\n"
       "          }\n"
       "          if(data&&Array.isArray(data.clicks)){for(const c of data.clicks){dispatchMenuClick(c);}}\n"
+      "          if(data&&data.tabSeq===lastTabSeq&&Array.isArray(data.commands)){for(const name of data.commands)dispatchCommand(name);}\n"
       "          if(data&&Array.isArray(data.removedWindows)){for(const wid of data.removedWindows){for(const fn of winRemovedListeners){try{fn(wid,{windowId:wid,isWindowClosing:true});}catch(_){}}}}\n"
       "        }else if(resp.status===403||resp.status===404){return;}\n"
       "      }catch(_){await new Promise((r)=>setTimeout(r,2000));}\n"

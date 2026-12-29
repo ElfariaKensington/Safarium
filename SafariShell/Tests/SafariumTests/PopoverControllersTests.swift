@@ -88,6 +88,10 @@ final class PopoverControllersTests: HermeticTestCase {
         XCTAssertFalse(vc.allRows.contains(vc.notifyMeRow))
         vc.apply(state: PageState(domain: "example.com", zoomFactor: 1, isDarkAppearance: false, canNotifyMe: true))
         XCTAssertTrue(vc.allRows.contains(vc.notifyMeRow))
+        XCTAssertEqual(vc.notifyMeRow.accessibilityLabel(), "Notify Me…")
+        vc.apply(state: PageState(domain: "example.com", zoomFactor: 1, isDarkAppearance: false,
+                                  canNotifyMe: true, hasNotifyMeTask: true))
+        XCTAssertEqual(vc.notifyMeRow.accessibilityLabel(), "Edit Notify Me…")
         var invoked = false
         vc.onNotifyMe = { invoked = true }
         XCTAssertTrue(vc.notifyMeRow.accessibilityPerformPress())

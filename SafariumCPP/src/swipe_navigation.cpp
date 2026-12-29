@@ -107,6 +107,7 @@ bool SwipeNavigationController::beginSwipe(Direction direction, float initialDel
     swipeOwnsMomentum_ = true;
     direction_ = direction;
     rawOffsetX_ = initialDelta;
+    shadowRamp_ = .03f;
     velocityX_ = 0;
     committing_ = false;
     lastEventTime_ = timestamp;
@@ -124,7 +125,11 @@ bool SwipeNavigationController::shiftWheel(float dx, double timestamp, bool smoo
     if (state_ == State::wheelSettling) {
         const float progress = visuals()->progress;
         rawOffsetX_ = (direction_ == Direction::back ? width_ : -width_) * progress;
-        if (committing_) wheelTarget_ = std::max(wheelTarget_, progress);
+        // A reversal should retract from the visible edge. The old detent
+        // target can be much farther out by the time a short swipe returns.
+        const bool reversing = direction_ == Direction::back ? dx < 0 : dx > 0;
+        if (reversing) wheelTarget_ = progress;
+        else if (committing_) wheelTarget_ = std::max(wheelTarget_, progress);
         state_ = State::wheelTracking;
         committing_ = false;
         velocityX_ = 0;
@@ -194,7 +199,10 @@ bool SwipeNavigationController::input(const lg::InputEvent& event, double timest
         swipeOwnsMomentum_ = false;
     }
     if (state_ == State::wheelTracking) {
-        if (touchStarted && !event.inferredWheelPhase) endSwipe(true);
+        if (touchStarted && !event.inferredWheelPhase) {
+            gestureBlocked_ = true;
+            endSwipe(true);
+        }
         if (touchEnded) clearTouch();
         return true;
     }
@@ -296,6 +304,9 @@ void SwipeNavigationController::endSwipe(bool cancelled, bool recognized) {
     committing_ = !cancelled && (recognized || reached);
     state_ = wheel && !cancelled ? State::wheelSettling : State::animating;
     animationStart_ = std::clamp(progress, 0.f, 1.f);
+    // Fade along the distance home. Keep that same ramp if another wheel
+    // event picks up the return so the edge shadow cannot flash back on.
+    if (!committing_) shadowRamp_ = std::max(shadowRamp_, animationStart_);
     animationElapsed_ = 0;
     animationDuration_ = recognized ? .24f : committing_
         ? std::clamp((1 - progress) * .18f, wheel ? .016f : .09f, .16f)
@@ -363,17 +374,14 @@ std::optional<SwipeVisuals> SwipeNavigationController::visuals() const {
     SwipeVisuals result;
     result.direction = direction_;
     float progress = std::clamp(directedProgress(), 0.f, 1.f);
-    float shadow = std::clamp(progress / .03f, 0.f, 1.f);
     if (settling()) {
         const float u = std::clamp(animationElapsed_ / animationDuration_, 0.f, 1.f);
         const float t = u * u * (3.f - 2.f * u) + animationSlope_ * u * (1.f - u) * (1.f - u);
         const float target = committing_ ? 1.f : 0.f;
         progress = animationStart_ + (target - animationStart_) * t;
-        if (!committing_) shadow = std::clamp(animationStart_ / .03f, 0.f, 1.f) * (1 - t);
-        else shadow = std::clamp(progress / .03f, 0.f, 1.f);
     }
     result.progress = progress;
-    result.shadowOpacity = shadow;
+    result.shadowOpacity = std::clamp(progress / shadowRamp_, 0.f, 1.f);
     if (direction_ == Direction::back) {
         result.currentX = width_ * progress;
         result.destinationX = -width_ * parallaxFraction * (1 - progress);

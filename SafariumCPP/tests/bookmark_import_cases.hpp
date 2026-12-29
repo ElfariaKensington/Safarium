@@ -54,6 +54,24 @@ inline void runBookmarkImportTests() {
     auto international = readImportedBookmarks(latin);
     check(international.size() == 1 && international[0].title == "Café", "Latin1 HTML fallback");
 
+    const auto folders = fixture("Folders.html", R"HTML(<DL><p>
+        <DT><A HREF="https://example.test/a">Saved</A>
+        <DT><H3 ADD_DATE="123"> reading&nbsp;LIST </H3>
+        <DL><p>
+            <DT><A HREF="https://example.test/a">Read</A>
+            <DT><H3>Later</H3>
+            <DL><p><DT><A HREF="https://example.test/b">Nested</A></DL><p>
+            <DT><A HREF="https://example.test/b/">Duplicate</A>
+        </DL><p>
+        <DT><H3>Other</H3><DL><p><DT><A HREF="https://example.test/c">Last</A></DL>
+    </DL>)HTML");
+    imported = readImportedBookmarks(folders);
+    check(imported.size() == 4 && imported[0].folder == "Bookmarks" &&
+          imported[1].title == "Read" && imported[1].folder == "Reading List" &&
+          imported[2].title == "Nested" && imported[2].folder == "Reading List" &&
+          imported[3].title == "Last" && imported[3].folder == "Bookmarks",
+          "HTML Reading List import scopes nested folders and deduplicates within each destination");
+
     const auto chromium = fixture("Bookmarks", R"JSON({"roots":{
         "bookmark_bar":{"name":"Bookmarks bar","type":"folder","children":[
           {"type":"url","name":"First","url":"https://www.example.test/a/"},

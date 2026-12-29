@@ -156,9 +156,11 @@ float PageFailureState::bannerHeight() const {
 }
 
 void PageFailureState::drawError(const ElementContext& ctx, DrawList& out, Renderer& renderer,
-                                 Rect bounds, const std::string& appName) const {
+                                 Rect bounds, const std::string& appName, float offset) const {
     if (!error_ || bounds.w <= 0 || bounds.h <= 0) return;
-    out.uiMainRects.push_back(makeRectCmd(ctx, bounds, 0, Vec4::hex(0xf6f6f6)));
+    // The gap and spinner share the page backdrop. Clip the moving copy
+    // to the original viewport so it cannot cross the toolbar.
+    out.backdropRects.push_back(makeRectCmd(ctx, bounds, 0, background()));
     const auto ink = Vec4::hex(0x7e7e7f);
     const Vec4 clip{bounds.x, bounds.y, bounds.w, bounds.h};
     const std::string heading = error_->errorCode == kRepeatedRendererCrash
@@ -166,7 +168,7 @@ void PageFailureState::drawError(const ElementContext& ctx, DrawList& out, Rende
     auto headline = wrap(renderer, heading, std::max(1.f, std::min(500.f, bounds.w - 80)), 26, FontWeight::Bold, 2);
     auto detail = wrap(renderer, detailText(*error_, appName), std::max(1.f, std::min(480.f, bounds.w - 80)), 13.5f, FontWeight::Regular, 6);
     float height = headline.size() * 31.f + 12 + detail.size() * 19.f;
-    float y = bounds.center().y - height / 2 - 12;
+    float y = bounds.center().y - height / 2 - 12 + offset;
     for (const auto& line : headline) {
         putTextCmd(ctx, out, line, bounds.center().x, y + 15.5f, 26, FontWeight::Bold, ink, 1, 1, clip);
         y += 31;

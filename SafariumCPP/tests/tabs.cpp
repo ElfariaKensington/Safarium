@@ -14,6 +14,7 @@
 #include "swipe_navigation_cases.hpp"
 #include "page_pinch_cases.hpp"
 #include "pull_refresh_cases.hpp"
+#include "refresh_interruption_cases.hpp"
 #include "elastic_scroll_cases.hpp"
 #include "bookmark_sidebar.hpp"
 #include "distraction_dust_cases.hpp"
@@ -32,15 +33,20 @@
 #include "sheet_actions.hpp"
 #include "sticky_scroll_opt.hpp"
 #include "tab_drop_window.hpp"
+#include "tab_reorder_cases.hpp"
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <fstream>
 #include <iostream>
+#include <random>
 
 int main(int argc, char** argv) {
     safarium::configureUI();
     runWelcomeTests(argc > 1 ? std::filesystem::path(argv[1]) : safarium::BrowserSettingsStore::componentsDir().parent_path());
     runPagePinchTests();
     runPullRefreshTests();
+    runRefreshInterruptionTests();
     runElasticScrollTests();
     runDistractionDustTests();
     runTrackpadReplayTests();
@@ -61,6 +67,7 @@ int main(int argc, char** argv) {
     auto check = [&](bool good, const char* what) {
         if (!good) { ++failures; std::cerr << what << '\n'; }
     };
+    checkTabReorderMotion(check);
     {
         safarium::StickyHeaderScrollState s;
         s.hasNativeChildView = true;
@@ -674,7 +681,8 @@ int main(int argc, char** argv) {
     // SafariShell WindowTabLifecycleTests. Use actual pointer and key events,
     // including a hold long enough for an ordinary click to switch tabs.
     auto click = [&](int index, bool cmd, bool shift, bool ctrl = false) {
-        auto pt = bar.tabRect(index).center();
+        // Removing the selected tab from a range can leave the strip in motion.
+        auto pt = bar.captureVisualTabRects().at(index).center();
         auto ev = InputEvent::signal(InputEvent::MouseDown);
         ev.x = pt.x;
         ev.y = pt.y;
@@ -1504,7 +1512,8 @@ int main(int argc, char** argv) {
                 controls.draw(context, frame, renderer);
                 std::vector<UIRectCmdGPU> result;
                 for (auto& r : frame.uiMainRects)
-                    if (r.isCircleOrSoft >= 4 && r.isCircleOrSoft <= 7) result.push_back(r);
+                    if ((r.isCircleOrSoft >= 4 && r.isCircleOrSoft <= 7) || r.isCircleOrSoft == 10)
+                        result.push_back(r);
                 return result;
             };
             auto move = InputEvent::signal(InputEvent::MouseMove);
@@ -1532,6 +1541,32 @@ int main(int argc, char** argv) {
             auto idle = lights(.2f);
             check(idle.size() == 3 && idle.back().w == 14 && idle.back().isCircleOrSoft == 4,
                   "Window lights return to rest");
+            controls.input(InputEvent::signal(InputEvent::FocusLost));
+            context.windowActive = false;
+            context.darkMode = true;
+            context.blackBackdrop = true;
+            auto inactive = lights(.1f);
+            check(inactive.size() == 3 && std::all_of(inactive.begin(), inactive.end(), [](const auto& disc) {
+                return disc.isCircleOrSoft == 10 && disc.w == 14 && disc.fillColor.x > 0 &&
+                       disc.borderColor.x != disc.fillColor.x && disc.borderWidth > 0;
+            }), "Inactive window lights keep their glass shading on a dark backdrop");
+            for (bool dark : {true, false}) {
+                context.darkMode = dark;
+                for (float x : {72.f, 63.f, 49.f, 36.f, 26.f}) {
+                    move.x = x;
+                    move.y = 26;
+                    controls.input(move);
+                    auto hover = lights(.016f);
+                    check(hover.size() == 3 && hover[0].isCircleOrSoft == 5 &&
+                          hover[1].isCircleOrSoft == 6 && hover[2].isCircleOrSoft == 7 &&
+                          hover[0].fillColor.x > .8f && hover[1].fillColor.x > .8f && hover[2].fillColor.y > .7f,
+                          "Background hover paints three colored controls including the gaps between buttons");
+                }
+                controls.input(InputEvent::signal(InputEvent::PointerLeave));
+                auto resting = lights(.016f);
+                check(resting.size() == 3 && resting.front().isCircleOrSoft == 10,
+                      "Leaving the inactive titlebar restores the shaded discs");
+            }
             controls.lights.visible = false;
             check(lights(.1f).empty() && hitTestTrafficLights({72, 26}, controls.lights) == -1,
                   "Native window buttons have no rendered or interactive duplicate");
@@ -1661,12 +1696,14 @@ int main(int argc, char** argv) {
                   surface->blurMix >= .90f && surface->blurMix < 1.f && surface->maxLuma > .43f &&
                   surface->fillColor.w <= .20f,
                   "A dark window keeps the translucent glassy page menu on a light toolbar");
-            ctx.darkMode = true;
-            DrawList light;
-            tb.draw(ctx, light, renderer, nullptr, false);
-            check(std::any_of(light.glassOverlay.begin(), light.glassOverlay.end(),
-                  [](const auto& g) { return g.menuSurface && !g.darkMode; }),
-                  "An anchored toolbar popover keeps its explicit window appearance");
+            for (bool toolbarDark : {true, false, true}) {
+                ctx.darkMode = toolbarDark;
+                DrawList frame;
+                tb.draw(ctx, frame, renderer, nullptr, false);
+                check(std::any_of(frame.glassOverlay.begin(), frame.glassOverlay.end(),
+                      [=](const auto& g) { return g.menuSurface && bool(g.darkMode) == toolbarDark; }),
+                      "The open Page menu follows toolbar tint changes in a light window");
+            }
         }
 
         {
@@ -1780,6 +1817,72 @@ int main(int argc, char** argv) {
             menu.draw(safarium::contextMenuAppearance(light), plain, &renderer);
             check(menu.bounds().w == 178 && !plain.texts.empty() && plain.texts.front().color.x == 0,
                   "Reopening in light mode restores the original menu style with adaptive compact width");
+        }
+
+        // Downloads can arrive between any two input events, even while a
+        // context menu is open. Include restored files without a Chromium ID.
+        for (bool reduced : {false, true}) {
+            DownloadPopover panel;
+            auto file = [](int n) {
+                DownloadPopover::Entry entry;
+                entry.name = std::to_string(n) + ".zip";
+                entry.path = "/files/" + entry.name;
+                if (n > 3) entry.id = n;
+                return entry;
+            };
+            panel.entries = {file(1), file(2), file(3)};
+            panel.toggle();
+            panel.layout({440, 40}, 800, 600);
+            auto settle = [&] { for (int i = 0; i < 60; ++i) panel.tick(1.f / 60, reduced); };
+            auto key = [&](uint32_t code, bool shift = false) {
+                auto e = InputEvent::signal(InputEvent::KeyDown);
+                e.keyCode = code;
+                e.shift = shift;
+                panel.input(e);
+            };
+            auto pointer = [&](InputEvent::Type type, float x) {
+                auto e = InputEvent::signal(type);
+                e.x = x;
+                e.y = panel.bounds().y + 72;
+                panel.input(e);
+            };
+            std::vector<std::string> actions;
+            panel.onAction = [&](int i, const std::string& action) {
+                actions.push_back(action + " " + panel.entries.at(i).name);
+            };
+            settle();
+            key(KeyCode::DownArrow);
+            key(KeyCode::DownArrow, true);
+            panel.prepend(file(4));
+            key(KeyCode::Return);
+            key(KeyCode::DownArrow, true);
+            key(KeyCode::ForwardDelete);
+            check(actions == std::vector<std::string>{"open 2.zip", "remove 3.zip", "remove 2.zip", "remove 1.zip"} &&
+                  panel.entries.size() == 1 && panel.entries.front().name == "4.zip",
+                  "Incoming downloads preserve the focused file, multi-selection and range anchor");
+            settle();
+            actions.clear();
+            const float revealX = panel.bounds().right() - 26;
+            pointer(InputEvent::MouseDown, revealX);
+            panel.prepend(file(5));
+            pointer(InputEvent::MouseUp, revealX);
+            check(actions.empty(), "Incoming downloads disarm a held row button");
+            panel.tick(1.f / 60, reduced);
+            pointer(InputEvent::MouseDown, 440);
+            pointer(InputEvent::MouseUp, 440);
+            key(KeyCode::Return);
+            check(actions == std::vector<std::string>{reduced ? "open 5.zip" : "open 4.zip"},
+                  "Download hit testing follows the visible row during reflow and with reduced motion");
+            settle();
+            actions.clear();
+            pointer(InputEvent::ContextMenu, 440);
+            panel.prepend(file(6));
+            key(KeyCode::Home);
+            key(KeyCode::Return);
+            check(actions == std::vector<std::string>{"open 5.zip"},
+                  "An open Downloads context menu stays bound to its original file");
+            settle();
+            check(!panel.animating(), "Downloads reflow stops requesting frames once settled");
         }
 
         // The frosted toolbar uses the full button bounds with a one-point vertical lift.
@@ -2281,7 +2384,7 @@ int main(int argc, char** argv) {
             popBar.tick(.03f);
             popBar.draw(dc, opening, dummy);
             popBar.tick(.30f);
-            popBar.draw(dc, dl, dummy);
+            popBar.draw(dc, dl, dummy, nullptr, false);
             check(callbackSawDark, "Address bar panel forwards toolbar darkMode to content callback");
             const auto priority = static_cast<uint8_t>(DrawList::OverlayLayer::Popover);
             check(!dl.glassOverlay.empty() && dl.glassOverlay.back().menuSurface >= 1u &&
@@ -2442,9 +2545,12 @@ int main(int argc, char** argv) {
                   "Distinct paths on the same host map to distinct thumbnail cache keys");
 
             namespace fs = std::filesystem;
-            const fs::path tmpDir = fs::temp_directory_path() / "safarium_thumb_cache_test";
+            const fs::path tmpDir = fs::temp_directory_path() / ("SafariumThumb-" + std::to_string(std::random_device{}()));
             std::error_code ec;
-            fs::remove_all(tmpDir, ec);
+            if (!fs::create_directory(tmpDir, ec)) {
+                std::cerr << "Could not create isolated thumbnail cache directory\n";
+                return 1;
+            }
             {
                 safarium::TabThumbnailCache writer(tmpDir.string());
                 lg::Image freshPage = lg::Image::fromPixels(rw, rh, rich, lg::PixelFormat::PremultipliedRGBA8);
@@ -2468,6 +2574,13 @@ int main(int argc, char** argv) {
                 auto dupRestored = reader.get("https://github.com/org/repo/actions#section");
                 check(dupRestored && dupRestored.width() == 560,
                       "Duplicate URL tab resolves cached thumbnail immediately");
+                const std::string address = "https://github.com/org/repo/actions";
+                reader.setCacheDirectory((tmpDir / "second").string());
+                check(!reader.get(address), "Switching cache directories drops the previous memory cache");
+                auto smaller = reader.put(address, safarium::downscaleThumbnail(thumb, 64), false);
+                reader.setCacheDirectory(tmpDir.string());
+                check(smaller && smaller.width() == 64 && reader.get(address).width() == 560,
+                      "Switching back restores the original directory's thumbnail");
                 auto one = reader.historyPreview("visit-one", "https://example.org/#page");
                 auto two = reader.historyPreview("visit-two", "https://example.org/#page");
                 check(one && two && one.width() == rw && one.height() == rh && two.width() == rw && two.height() == rh &&
@@ -2477,10 +2590,31 @@ int main(int argc, char** argv) {
                       !reader.historyPreview("unknown", "https://example.org/#page") &&
                       !reader.historyPreview("", "https://github.com/org/repo/actions"),
                       "Unmatched visits and legacy sessions never substitute an overview thumbnail");
+                reader.saveHistoryPreview("visit-one", "https://example.org/#page", thumb, {});
+                auto replacement = reader.historyPreview("visit-one", "https://example.org/#page");
+                check(replacement && replacement.width() == thumb.width(),
+                      "An immediate visit lookup observes its queued replacement over the old file");
+                std::ofstream(tmpDir / "unrelated.preview") << "keep";
                 reader.clearHistoryPreviews();
                 check(!reader.historyPreview("visit-one", "https://example.org/#page") &&
-                      !reader.historyPreview("visit-two", "https://example.org/#page"),
-                      "Clearing history removes persisted viewport captures");
+                      !reader.historyPreview("visit-two", "https://example.org/#page") &&
+                      fs::exists(tmpDir / "unrelated.preview"),
+                      "Clearing history removes only persisted viewport captures");
+            }
+            {
+                const auto shortSessions = tmpDir / "short-sessions";
+                fs::create_directory(shortSessions);
+                const auto other = shortSessions / "unrelated.png";
+                std::ofstream(other) << "keep";
+                fs::last_write_time(other, fs::file_time_type::clock::now() - std::chrono::hours(2));
+                const auto tiny = safarium::downscaleThumbnail(thumb, 64);
+                for (int i = 0; i < 12; ++i) {
+                    safarium::TabThumbnailCache cache(shortSessions.string(), 4, 8);
+                    cache.put("https://preview.example/" + std::to_string(i), tiny);
+                }
+                const auto files = std::distance(fs::directory_iterator(shortSessions), fs::directory_iterator{});
+                check(files == 9 && fs::exists(other),
+                      "Short sessions keep eight cached thumbnails without evicting unrelated images");
             }
             fs::remove_all(tmpDir, ec);
 
@@ -2524,6 +2658,45 @@ int main(int argc, char** argv) {
                       privSide.buttons[1].symbol == "text:Private" && std::abs(privSide.buttons[1].size - 13.5f) < .01f,
                       "Incognito sidebar icon matches normal mode center (114.0, 25.5), 16.8pt size, and Medium weight");
 
+                int sidebarActions = 0;
+                privBar.onAction = [&](BrowserToolbar::Action action, int) {
+                    if (action == BrowserToolbar::Action::Sidebar) ++sidebarActions;
+                };
+                auto sideEvent = [&](InputEvent::Type type, Vec2 pt) {
+                    auto ev = InputEvent::signal(type);
+                    ev.x = pt.x;
+                    ev.y = pt.y;
+                    privBar.input(ev);
+                    privBar.tick(1.f / 60);
+                };
+                const auto labelPoint = privSide.cell(1).center();
+                for (bool reduced : {false, true}) {
+                    privBar.setReducedMotion(reduced);
+                    for (bool dark : {false, true}) {
+                        ElementContext ctx{};
+                        ctx.windowActive = true;
+                        ctx.darkMode = dark;
+                        for (auto point : {privSbCenter, labelPoint}) {
+                            sideEvent(InputEvent::MouseMove, point);
+                            DrawList hover;
+                            privSide.draw(ctx, hover);
+                            check(hover.uiMainRects.size() == 1 && hover.uiMainRects.front().w == 100.f,
+                                  "Private icon and text share one capsule highlight");
+                        }
+                        const int before = sidebarActions;
+                        sideEvent(InputEvent::MouseDown, privSbCenter);
+                        sideEvent(InputEvent::MouseMove, labelPoint);
+                        sideEvent(InputEvent::MouseUp, labelPoint);
+                        sideEvent(InputEvent::MouseDown, labelPoint);
+                        sideEvent(InputEvent::MouseMove, {300, 150});
+                        sideEvent(InputEvent::MouseUp, {300, 150});
+                        check(sidebarActions == before + 1, "Private button captures across label and cancels outside");
+                    }
+                }
+                privBar.onAction = {};
+                privBar.setReducedMotion(false);
+                privBar.tick(.5f);
+
                 // Traffic light coordinates identical between normal and private toolbars.
                 check(normalBar.lights.offsetX == privBar.lights.offsetX &&
                       normalBar.lights.offsetY == privBar.lights.offsetY &&
@@ -2558,6 +2731,17 @@ int main(int argc, char** argv) {
                         check(pillGlass != nullptr && pillGlass->darkMode == 1u &&
                               pillGlass->hdrRestingExposure == 1.f && pillGlass->hdrMaxHeadroom == 1.f,
                               "Incognito active address/tab pill renders as dark charcoal Liquid Glass with SDR resting exposure");
+                        if (darkTheme && std::string_view(lay) == "compact") {
+                            DrawList regular;
+                            normalBar.draw(tctx, regular, dummy);
+                            const auto selected = std::find_if(regular.glassMain.begin(), regular.glassMain.end(),
+                                [](const auto& g) { return g.tabContact > 0; });
+                            check(selected != regular.glassMain.end() && pillGlass &&
+                                  selected->fillColor == pillGlass->fillColor &&
+                                  selected->faceWhite == pillGlass->faceWhite &&
+                                  selected->faceBlack == pillGlass->faceBlack,
+                                  "A private tab on a dark web page keeps the same translucent selection as a regular tab");
+                        }
                         bool foundWhiteUrl = false;
                         bool foundInactiveContrast = std::string_view(lay) != "compact";
                         for (const auto& txt : pFrame.texts) {
@@ -3611,6 +3795,189 @@ int main(int argc, char** argv) {
                                 check(foundGhostTitle, "Cross-window external drop draws dragged tab title on target pill");
                                 targetBar.clearExternalDrop(true);
                                 check(targetBar.externalDropIndex() < 0, "Clearing external drop resets target drop index");
+                            }
+                            {
+                                // Smooth Hide Distracting Items enter/exit/interrupt + Reduced Motion
+                                BrowserToolbar distBar;
+                                distBar.tabs = {
+                                    {"One", "https://one.example"},
+                                    {"Two", "https://two.example"},
+                                    {"Three", "https://three.example"}
+                                };
+                                distBar.selected = 0;
+                                distBar.layout(1100.f, 52.f);
+                                ElementContext dctx{};
+                                dctx.vpW = 1100.f; dctx.vpH = 52.f; dctx.windowActive = true;
+                                Renderer dummy;
+                                auto activePillWidth = [&](DrawList& dl) {
+                                    float best = 0.f;
+                                    for (const auto& g : dl.glassMain)
+                                        if (g.shapeCount && g.tabContact > 0.f) best = g.shapes[0].hx * 2.f;
+                                    return best;
+                                };
+                                DrawList beforeDL;
+                                distBar.draw(dctx, beforeDL, dummy);
+                                const float startPillW = activePillWidth(beforeDL);
+                                distBar.setDistractionControlMode(true, 0);
+                                check(distBar.hasActiveAnimation(), "Entering Hide Distracting Items starts smooth morph animation");
+                                for (int i = 0; i < 4; ++i) distBar.tick(0.016f);
+                                DrawList midDL;
+                                distBar.draw(dctx, midDL, dummy);
+                                const float midPillW = activePillWidth(midDL);
+                                check(midPillW > startPillW + 4.f && midPillW < 420.f,
+                                      "Hide Distracting Items pill morphs smoothly through intermediate width instead of snapping");
+                                // Interrupt mid-entry back to normal mode: must animate smoothly without teleporting.
+                                distBar.setDistractionControlMode(false, 0);
+                                check(distBar.hasActiveAnimation(), "Cancelling Hide Distracting Items mid-entry animates back smoothly");
+                                for (int i = 0; i < 40; ++i) distBar.tick(0.016f);
+                                check(!distBar.hasActiveAnimation(), "Distraction morph settles cleanly");
+                                // Reduced motion snaps immediately.
+                                distBar.setReducedMotion(true);
+                                distBar.setDistractionControlMode(true, 0);
+                                check(!distBar.hasActiveAnimation(), "Reduced motion snaps Hide Distracting Items transition");
+                            }
+                            {
+                                // Smooth interrupted tab switch in Compact, Separate, and Vertical layouts.
+                                BrowserToolbar swBar;
+                                swBar.tabs = {
+                                    {"Alpha", "https://alpha.example"},
+                                    {"Beta", "https://beta.example"},
+                                    {"Gamma", "https://gamma.example"}
+                                };
+                                swBar.selected = 0;
+                                swBar.layout(1100.f, 52.f);
+                                ElementContext sctx{};
+                                sctx.vpW = 1100.f; sctx.vpH = 52.f; sctx.windowActive = true;
+                                Renderer dummy;
+                                auto pillCenterX = [&](DrawList& dl) {
+                                    for (const auto& g : dl.glassMain)
+                                        if (g.shapeCount && g.tabContact > 0.f) return g.shapes[0].cx;
+                                    return -1.f;
+                                };
+                                swBar.select(2);
+                                for (int i = 0; i < 4; ++i) swBar.tick(0.016f);
+                                DrawList mid1; swBar.draw(sctx, mid1, dummy);
+                                const float xBeforeInterrupt = pillCenterX(mid1);
+                                // Interrupt mid-flight to tab 1: pill center must stay continuous at frame 0.
+                                swBar.select(1);
+                                DrawList mid2; swBar.draw(sctx, mid2, dummy);
+                                const float xAfterInterrupt = pillCenterX(mid2);
+                                check(std::fabs(xAfterInterrupt - xBeforeInterrupt) < 2.f,
+                                      "Interrupted Compact tab switch preserves pill position without teleporting");
+
+                                // SeparateStrip smooth selection slide
+                                safarium::SeparateStrip sep;
+                                swBar.tabLayout = "separate";
+                                swBar.selected = 0;
+                                swBar.layout(1100.f, 52.f);
+                                sep.layout({0.f, 52.f, 1100.f, safarium::SeparateStrip::kHeight}, swBar);
+                                const float sepStartX = sep.tabRect(0).center().x;
+                                const float sepEndX = sep.tabRect(2).center().x;
+                                swBar.select(2);
+                                sep.layout({0.f, 52.f, 1100.f, safarium::SeparateStrip::kHeight}, swBar);
+                                check(sep.isSettling(), "SeparateStrip starts smooth pill slide on tab switch");
+                                for (int i = 0; i < 4; ++i) sep.tick(0.016f);
+                                DrawList sepMid; sep.draw(sctx, sepMid, dummy, swBar);
+                                const float sepMidX = pillCenterX(sepMid);
+                                check(sepMidX > sepStartX + 10.f && sepMidX < sepEndX - 10.f,
+                                      "SeparateStrip active pill slides through intermediate position on tab switch");
+
+                                // VerticalRail smooth selection slide
+                                safarium::VerticalRail rail;
+                                swBar.tabLayout = "vertical";
+                                swBar.selected = 0;
+                                swBar.layout(1100.f, 600.f);
+                                rail.layout({0.f, 52.f, safarium::VerticalRail::width, 548.f}, swBar);
+                                const float railStartY = rail.tabRect(0).center().y;
+                                const float railEndY = rail.tabRect(2).center().y;
+                                swBar.select(2);
+                                rail.layout({0.f, 52.f, safarium::VerticalRail::width, 548.f}, swBar);
+                                check(rail.isAnimatingRows(), "VerticalRail starts smooth pill slide on tab switch");
+                                for (int i = 0; i < 4; ++i) rail.tick(0.016f);
+                                DrawList railMid; rail.draw(sctx, railMid, dummy, swBar);
+                                float railMidY = -1.f;
+                                for (const auto& g : railMid.glassMain)
+                                    if (g.shapeCount && g.tabContact > 0.f) railMidY = g.shapes[0].cy;
+                                check(railMidY > railStartY + 4.f && railMidY < railEndY - 4.f,
+                                      "VerticalRail active pill slides smoothly vertically on tab switch");
+                            }
+                            {
+                                // Downloads popover single-file and multi-file drag-out
+                                safarium::DownloadPopover dlPop;
+                                dlPop.entries.push_back({"first.pdf", "1.2 MB", 1.0f});
+                                dlPop.entries.back().path = "/tmp/first.pdf";
+                                dlPop.entries.push_back({"second.zip", "4.8 MB", 1.0f});
+                                dlPop.entries.back().path = "/tmp/second.zip";
+                                dlPop.entries.push_back({"partial.bin", "500 KB", 0.4f});
+                                dlPop.entries.back().path = "/tmp/partial.bin";
+                                dlPop.layout({820.f, 41.f}, 1100.f, 760.f);
+                                dlPop.toggle();
+                                dlPop.tick(0.5f);
+                                std::vector<std::string> dragged;
+                                dlPop.onDragFiles = [&](const std::vector<std::string>& paths, const Image&) {
+                                    dragged = paths;
+                                    return true;
+                                };
+                                auto rowCenter = [&](int idx) -> Vec2 {
+                                    const Rect f = dlPop.bounds();
+                                    return {f.x + 110.f, f.y + 46.f + idx * 52.f + 26.f};
+                                };
+                                auto send = [&](InputEvent::Type t, Vec2 pt, bool shift = false) {
+                                    auto ev = InputEvent::signal(t);
+                                    ev.x = pt.x; ev.y = pt.y; ev.shift = shift;
+                                    dlPop.input(ev);
+                                };
+                                // 1) Select two completed rows (0 and 1), then drag row 1 with interleaved trackpad
+                                //    GestureContacts and PointerLeave -> must preserve drag and drag both files!
+                                send(InputEvent::MouseDown, rowCenter(0));
+                                send(InputEvent::MouseUp, rowCenter(0));
+                                send(InputEvent::MouseDown, rowCenter(1), true);
+                                send(InputEvent::MouseUp, rowCenter(1), true);
+                                send(InputEvent::MouseDown, rowCenter(1));
+                                auto contacts = InputEvent::signal(InputEvent::GestureContacts);
+                                contacts.contactCount = 1;
+                                dlPop.input(contacts);
+                                send(InputEvent::PointerLeave, rowCenter(1) + Vec2{2.f, 0.f});
+                                send(InputEvent::MouseMove, rowCenter(1) + Vec2{18.f, 4.f});
+                                check(dragged.empty() && dlPop.isOpen(), "Inside drag retains the row until the pointer exits");
+                                send(InputEvent::MouseMove, {dlPop.bounds().x - 2.f, rowCenter(1).y});
+                                check(dragged.size() == 2 && dragged[0] == "/tmp/first.pdf" && dragged[1] == "/tmp/second.zip",
+                                      "Downloads popover drags all selected completed files even across trackpad GestureContacts");
+                                check(!dlPop.isOpen(), "Downloads popover closes after starting native file drag");
+                                // Replacing any selected row during pickup must not export a different file.
+                                dlPop.toggle();
+                                send(InputEvent::MouseDown, rowCenter(0));
+                                send(InputEvent::MouseUp, rowCenter(0));
+                                send(InputEvent::MouseDown, rowCenter(1), true);
+                                send(InputEvent::MouseUp, rowCenter(1), true);
+                                send(InputEvent::MouseDown, rowCenter(1));
+                                dlPop.entries[0].path = "/tmp/replacement.pdf";
+                                dragged.clear();
+                                send(InputEvent::MouseMove, rowCenter(1) + Vec2{20.f, 0.f});
+                                send(InputEvent::MouseMove, {dlPop.bounds().x - 2.f, rowCenter(1).y});
+                                send(InputEvent::MouseUp, rowCenter(1));
+                                check(dlPop.isOpen() && dragged.empty(), "Replaced selection cancels the whole drag");
+                                send(InputEvent::MouseDown, rowCenter(1));
+                                send(InputEvent::MouseUp, rowCenter(1));
+                                send(InputEvent::MouseDown, rowCenter(1));
+                                send(InputEvent::MouseMove, rowCenter(1) + Vec2{5.f, 0.f});
+                                send(InputEvent::MouseMove, {dlPop.bounds().x - 2.f, rowCenter(1).y});
+                                check(dragged == std::vector<std::string>{"/tmp/second.zip"}, "Click collapses multi-selection before next drag");
+                                dlPop.toggle();
+                                dragged.clear();
+                                send(InputEvent::MouseDown, rowCenter(0));
+                                send(InputEvent::Cancel, rowCenter(0));
+                                send(InputEvent::MouseMove, rowCenter(1));
+                                check(!dlPop.isOpen() && dragged.empty(), "Cancelled download press cannot start a drag");
+                                // 2) In-progress row cannot be dragged.
+                                dragged.clear();
+                                dlPop.toggle();
+                                dlPop.tick(0.5f);
+                                send(InputEvent::MouseDown, rowCenter(2));
+                                send(InputEvent::MouseMove, rowCenter(2) + Vec2{20.f, 0.f});
+                                send(InputEvent::MouseMove, {dlPop.bounds().x - 2.f, rowCenter(2).y});
+                                check(dragged.empty() && dlPop.isOpen(),
+                                      "In-progress download cannot start a file drag");
                             }
                         }
                     }

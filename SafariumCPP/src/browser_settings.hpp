@@ -100,6 +100,7 @@ struct BrowserSettingsData {
         return isPrivate && !samePrivateSearch ? privateSearchEngine : searchEngine;
     }
     bool includeSearchSuggestions = true;
+    bool goldenGateSuggestionLayout = false;
     bool showFavoritesInSearch = true;
     bool preloadTopHit = true;
     bool quickWebsiteSearch = true;
@@ -155,6 +156,7 @@ struct BrowserSettingsData {
     bool showFullWebsiteAddress = false;
     bool showColorInCompactTabBar = true;
     bool showRecentlyViewed = true;
+    std::vector<std::string> hiddenRecentTopics;
     bool showBackgroundImage = false;
     std::string customWallpaperPath;
     bool showFavoritesInStartPage = true;

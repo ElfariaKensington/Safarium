@@ -743,6 +743,8 @@ void sendEvent(id self, SEL selector, NSEvent* event) {
 }
 } // namespace
 
+static void installNowPlayingArtworkHook();
+
 // The native Chromium Chrome-runtime window expects these application event
 // hooks. SafariumEngineBridge.mm installs the same hooks before CefInitialize.
 void installCefApplicationProtocolHooks() {
@@ -771,6 +773,7 @@ void installCefApplicationProtocolHooks() {
             if (originalWindowMakeFirstResponder != reinterpret_cast<IMP>(sxWindowMakeFirstResponder))
                 method_setImplementation(mfr, reinterpret_cast<IMP>(sxWindowMakeFirstResponder));
         }
+        installNowPlayingArtworkHook();
     });
 }
 
@@ -1110,6 +1113,250 @@ static NSImage* resolveStockSafariIcon() {
     return nil;
 }
 
+static IMP originalSetNowPlayingInfo = nullptr;
+static NSString* nowPlayingArtworkKey = nil;
+static Class nowPlayingArtworkClass = Nil;
+static id nowPlayingFallbackArtwork = nil;
+static NSImage* nowPlayingFallbackImage = nil;
+static bool nowPlayingUseStockIcon = false;
+static bool lastNowPlayingUsedFallback = false;
+
+static NSImage* renderSquareNowPlayingIcon(NSImage* source) {
+    if (!source || !source.isValid) return nil;
+    const NSSize srcSize = source.size;
+    if (srcSize.width < 16.0 || srcSize.height < 16.0) return nil;
+    const NSInteger pixelSize = 512;
+    const CGFloat pointSize = 256.0;
+    NSBitmapImageRep* rep = [[[NSBitmapImageRep alloc]
+        initWithBitmapDataPlanes:nullptr
+                      pixelsWide:pixelSize
+                      pixelsHigh:pixelSize
+                   bitsPerSample:8
+                 samplesPerPixel:4
+                        hasAlpha:YES
+                        isPlanar:NO
+                  colorSpaceName:NSDeviceRGBColorSpace
+                     bytesPerRow:0
+                    bitsPerPixel:0] autorelease];
+    if (!rep) return nil;
+    rep.size = NSMakeSize(pointSize, pointSize);
+    [NSGraphicsContext saveGraphicsState];
+    NSGraphicsContext* ctx = [NSGraphicsContext graphicsContextWithBitmapImageRep:rep];
+    if (ctx) {
+        [NSGraphicsContext setCurrentContext:ctx];
+        ctx.imageInterpolation = NSImageInterpolationHigh;
+        [[NSColor whiteColor] setFill];
+        NSRectFill(NSMakeRect(0, 0, pointSize, pointSize));
+        // macOS app icons sit inside a ~10.5% transparent outer margin; crop to
+        // the opaque squircle face so Now Playing pills show a full-bleed icon.
+        const CGFloat marginX = srcSize.width * 0.105;
+        const CGFloat marginY = srcSize.height * 0.105;
+        const NSRect crop = NSMakeRect(marginX, marginY, srcSize.width - marginX * 2.0, srcSize.height - marginY * 2.0);
+        [source drawInRect:NSMakeRect(0, 0, pointSize, pointSize)
+                  fromRect:crop
+                 operation:NSCompositingOperationSourceOver
+                  fraction:1.0];
+        [ctx flushGraphics];
+    }
+    [NSGraphicsContext restoreGraphicsState];
+    NSImage* rendered = [[[NSImage alloc] initWithSize:NSMakeSize(pointSize, pointSize)] autorelease];
+    [rendered addRepresentation:rep];
+    return rendered;
+}
+
+static NSImage* loadBundledSafariumIcon() {
+    NSBundle* bundle = [NSBundle mainBundle];
+    NSFileManager* fm = [NSFileManager defaultManager];
+    NSURL* urls[2] = {
+        [bundle URLForResource:@"AppIcon" withExtension:@"icns"],
+        [bundle URLForResource:@"AppIcon" withExtension:@"icns" subdirectory:@"Assets"],
+    };
+    for (NSURL* url : urls) {
+        if (url && url.path.length && [fm fileExistsAtPath:url.path]) {
+            NSImage* img = [[[NSImage alloc] initWithContentsOfURL:url] autorelease];
+            if (img && img.isValid) return img;
+        }
+    }
+    if (NSApp && NSApp.applicationIconImage && NSApp.applicationIconImage.isValid)
+        return NSApp.applicationIconImage;
+    return nil;
+}
+
+static NSImage* currentNowPlayingFallbackImage() {
+    if (nowPlayingFallbackImage) return nowPlayingFallbackImage;
+    NSImage* source = nil;
+    if (nowPlayingUseStockIcon) {
+        source = (NSApp && NSApp.applicationIconImage && NSApp.applicationIconImage.isValid)
+            ? NSApp.applicationIconImage
+            : resolveStockSafariIcon();
+    } else {
+        source = loadBundledSafariumIcon();
+    }
+    if (!source) source = resolveStockSafariIcon();
+    NSImage* rendered = renderSquareNowPlayingIcon(source);
+    if (rendered) nowPlayingFallbackImage = [rendered retain];
+    return nowPlayingFallbackImage;
+}
+
+static id currentNowPlayingFallbackArtwork(bool forceFresh) {
+    if (!nowPlayingArtworkClass) return nil;
+    if (forceFresh) {
+        [nowPlayingFallbackArtwork release];
+        nowPlayingFallbackArtwork = nil;
+        [nowPlayingFallbackImage release];
+        nowPlayingFallbackImage = nil;
+    }
+    if (nowPlayingFallbackArtwork) return nowPlayingFallbackArtwork;
+    if (!currentNowPlayingFallbackImage()) return nil;
+    NSImage* (^handler)(CGSize) = ^NSImage*(CGSize) {
+        return currentNowPlayingFallbackImage();
+    };
+    SEL initSel = @selector(initWithBoundsSize:requestHandler:);
+    if (![nowPlayingArtworkClass instancesRespondToSelector:initSel]) return nil;
+    using InitFn = id (*)(id, SEL, CGSize, NSImage* (^)(CGSize));
+    nowPlayingFallbackArtwork = reinterpret_cast<InitFn>(objc_msgSend)(
+        [nowPlayingArtworkClass alloc], initSel, CGSizeMake(256.0, 256.0), handler);
+    return nowPlayingFallbackArtwork;
+}
+
+static bool isChromiumDefaultMediaArtwork(NSImage* image) {
+    if (!image || !image.isValid) return false;
+    constexpr NSInteger kSize = 64;
+    NSBitmapImageRep* rep = [[[NSBitmapImageRep alloc]
+        initWithBitmapDataPlanes:nullptr
+                      pixelsWide:kSize
+                      pixelsHigh:kSize
+                   bitsPerSample:8
+                 samplesPerPixel:4
+                        hasAlpha:YES
+                        isPlanar:NO
+                  colorSpaceName:NSDeviceRGBColorSpace
+                     bytesPerRow:0
+                    bitsPerPixel:0] autorelease];
+    if (!rep) return false;
+    rep.size = NSMakeSize(kSize, kSize);
+    [NSGraphicsContext saveGraphicsState];
+    NSGraphicsContext* ctx = [NSGraphicsContext graphicsContextWithBitmapImageRep:rep];
+    if (!ctx) {
+        [NSGraphicsContext restoreGraphicsState];
+        return false;
+    }
+    [NSGraphicsContext setCurrentContext:ctx];
+    ctx.imageInterpolation = NSImageInterpolationHigh;
+    [[NSColor clearColor] setFill];
+    NSRectFill(NSMakeRect(0, 0, kSize, kSize));
+    [image drawInRect:NSMakeRect(0, 0, kSize, kSize)
+             fromRect:NSZeroRect
+            operation:NSCompositingOperationCopy
+             fraction:1.0];
+    [ctx flushGraphics];
+    [NSGraphicsContext restoreGraphicsState];
+
+    struct RGBA { int r, g, b, a; };
+    auto sample = [&](int x, int y) -> RGBA {
+        NSColor* c = [[rep colorAtX:x y:y] colorUsingColorSpace:[NSColorSpace deviceRGBColorSpace]];
+        if (!c) return {0, 0, 0, 0};
+        return {
+            static_cast<int>(std::lround(c.redComponent * 255.0)),
+            static_cast<int>(std::lround(c.greenComponent * 255.0)),
+            static_cast<int>(std::lround(c.blueComponent * 255.0)),
+            static_cast<int>(std::lround(c.alphaComponent * 255.0)),
+        };
+    };
+    auto isBlankCorner = [](RGBA p) {
+        return p.a < 32 || (p.r > 238 && p.g > 238 && p.b > 238);
+    };
+    auto isWhiteRing = [](RGBA p) {
+        return p.a > 210 && p.r > 220 && p.g > 220 && p.b > 220;
+    };
+    // Verify the exact Chromium product logo geometry and 4-shade blue palette:
+    // transparent/white corners, #1A73E8 center, white inner ring, and
+    // #1967D2 top / #669DF6 bottom-left / #AECBFA right sectors.
+    if (!isBlankCorner(sample(1, 1)) || !isBlankCorner(sample(62, 1)) ||
+        !isBlankCorner(sample(1, 62)) || !isBlankCorner(sample(62, 62)))
+        return false;
+    const RGBA center = sample(32, 32);
+    if (center.a < 210 || center.r > 70 || center.b < center.r + 140 || center.b < center.g + 65)
+        return false;
+    if (!isWhiteRing(sample(32, 18)) || !isWhiteRing(sample(32, 46)) ||
+        !isWhiteRing(sample(18, 32)) || !isWhiteRing(sample(46, 32)))
+        return false;
+    const RGBA top = sample(32, 9);
+    const RGBA bottomLeft = sample(13, 42);
+    const RGBA right = sample(52, 32);
+    if (top.a < 210 || top.r > 70 || top.b < top.r + 130 || top.b < top.g + 60) return false;
+    if (bottomLeft.a < 210 || bottomLeft.r < 55 || bottomLeft.r > 150 ||
+        bottomLeft.b < bottomLeft.r + 95 || bottomLeft.b < bottomLeft.g + 50) return false;
+    if (right.a < 210 || right.r < 135 || right.r > 220 || right.g < 165 ||
+        right.b < right.r + 40 || right.b < right.g + 20) return false;
+    return true;
+}
+
+static NSDictionary* sanitizeNowPlayingInfo(NSDictionary* info, bool* usedFallbackOut) {
+    if (usedFallbackOut) *usedFallbackOut = false;
+    if (!info || !nowPlayingArtworkKey) return info;
+    id artwork = info[nowPlayingArtworkKey];
+    if (!artwork) return info;
+    if (artwork == nowPlayingFallbackArtwork) {
+        if (usedFallbackOut) *usedFallbackOut = true;
+        return info;
+    }
+    if (![artwork respondsToSelector:@selector(imageWithSize:)]) return info;
+    using ImageWithSizeFn = NSImage* (*)(id, SEL, CGSize);
+    NSImage* img = reinterpret_cast<ImageWithSizeFn>(objc_msgSend)(
+        artwork, @selector(imageWithSize:), CGSizeMake(64.0, 64.0));
+    if (!isChromiumDefaultMediaArtwork(img)) return info;
+    id replacement = currentNowPlayingFallbackArtwork(false);
+    if (!replacement) return info;
+    NSMutableDictionary* updated = [[info mutableCopy] autorelease];
+    updated[nowPlayingArtworkKey] = replacement;
+    if (usedFallbackOut) *usedFallbackOut = true;
+    return updated;
+}
+
+static void sxSetNowPlayingInfo(id self, SEL selector, NSDictionary* info) {
+    bool usedFallback = false;
+    NSDictionary* sanitized = sanitizeNowPlayingInfo(info, &usedFallback);
+    lastNowPlayingUsedFallback = usedFallback;
+    reinterpret_cast<void (*)(id, SEL, NSDictionary*)>(originalSetNowPlayingInfo)(self, selector, sanitized);
+}
+
+static void installNowPlayingArtworkHook() {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        void* mp = dlopen("/System/Library/Frameworks/MediaPlayer.framework/MediaPlayer", RTLD_LAZY);
+        if (!mp) return;
+        Class centerClass = NSClassFromString(@"MPNowPlayingInfoCenter");
+        nowPlayingArtworkClass = NSClassFromString(@"MPMediaItemArtwork");
+        if (auto* keyPtr = static_cast<NSString* const*>(dlsym(mp, "MPMediaItemPropertyArtwork")))
+            nowPlayingArtworkKey = [*keyPtr retain];
+        if (!nowPlayingArtworkKey) nowPlayingArtworkKey = @"artwork";
+        if (!centerClass || !nowPlayingArtworkClass) return;
+        if (Method m = class_getInstanceMethod(centerClass, @selector(setNowPlayingInfo:))) {
+            originalSetNowPlayingInfo = method_getImplementation(m);
+            if (originalSetNowPlayingInfo != reinterpret_cast<IMP>(sxSetNowPlayingInfo))
+                method_setImplementation(m, reinterpret_cast<IMP>(sxSetNowPlayingInfo));
+        }
+    });
+}
+
+static void refreshActiveNowPlayingFallbackArtwork() {
+    if (!lastNowPlayingUsedFallback || !nowPlayingArtworkKey) return;
+    Class centerClass = NSClassFromString(@"MPNowPlayingInfoCenter");
+    if (!centerClass || ![centerClass respondsToSelector:@selector(defaultCenter)]) return;
+    id center = reinterpret_cast<id (*)(id, SEL)>(objc_msgSend)(centerClass, @selector(defaultCenter));
+    if (!center || ![center respondsToSelector:@selector(nowPlayingInfo)]) return;
+    NSDictionary* current = reinterpret_cast<NSDictionary* (*)(id, SEL)>(objc_msgSend)(
+        center, @selector(nowPlayingInfo));
+    if (!current) return;
+    id replacement = currentNowPlayingFallbackArtwork(true);
+    if (!replacement) return;
+    NSMutableDictionary* updated = [[current mutableCopy] autorelease];
+    updated[nowPlayingArtworkKey] = replacement;
+    reinterpret_cast<void (*)(id, SEL, NSDictionary*)>(objc_msgSend)(
+        center, @selector(setNowPlayingInfo:), updated);
+}
+
 void applyMacAppAppearance(const std::string& name, bool stockIcon) {
     @autoreleasepool {
         NSString* displayName = [[NSString stringWithUTF8String:name.c_str()] retain];
@@ -1139,6 +1386,12 @@ void applyMacAppAppearance(const std::string& name, bool stockIcon) {
             NSApp.applicationIconImage = nil;
             [NSApp.dockTile display];
         }
+        nowPlayingUseStockIcon = stockIcon;
+        [nowPlayingFallbackImage release];
+        nowPlayingFallbackImage = nil;
+        [nowPlayingFallbackArtwork release];
+        nowPlayingFallbackArtwork = nil;
+        refreshActiveNowPlayingFallbackArtwork();
         // Isolated profiles can style their own running instance, but must not
         // re-sign the shared bundle or rename the user's pinned Dock tile.
         const char* profileDir = std::getenv("SAFARIUM_PROFILE_DIR");
@@ -2893,6 +3146,7 @@ MacTestWindowMetrics queryMacTestWindowMetrics(uintptr_t windowNumber) {
         m.y = static_cast<float>(f.origin.y);
         m.w = static_cast<float>(f.size.width);
         m.h = static_cast<float>(f.size.height);
+        m.alpha = static_cast<float>(win.alphaValue);
     }
     return m;
 }
@@ -4181,6 +4435,41 @@ void macUnregisterQuickLookCallback(void* token) {
     }
 }
 
+void macSetWindowButtonsTransparent(uintptr_t hostWindowNumber, bool transparent) {
+    @autoreleasepool {
+        NSWindow* win = [NSApp windowWithWindowNumber:static_cast<NSInteger>(hostWindowNumber)];
+        if (!win) return;
+        // AppKit can route titlebar motion away from the inactive content view.
+        // Restore the window's event policy when AppKit resumes painting.
+        static char enabledMouseMoves;
+        if (transparent && !win.acceptsMouseMovedEvents) {
+            objc_setAssociatedObject(win, &enabledMouseMoves, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            win.acceptsMouseMovedEvents = YES;
+        } else if (!transparent && objc_getAssociatedObject(win, &enabledMouseMoves)) {
+            win.acceptsMouseMovedEvents = NO;
+            objc_setAssociatedObject(win, &enabledMouseMoves, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+        // The native face may live in a hosted child. Mask the composited
+        // button without changing its visibility, tracking or accessibility.
+        NSString* const maskName = @"SafariumWindowButtonMask";
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        for (auto type : {NSWindowCloseButton, NSWindowMiniaturizeButton, NSWindowZoomButton}) {
+            CALayer* layer = [win standardWindowButton:type].layer;
+            if (transparent && !layer.mask) {
+                CALayer* mask = [CALayer layer];
+                mask.name = maskName;
+                mask.frame = layer.bounds;
+                mask.opacity = 0;
+                layer.mask = mask;
+            } else if (!transparent && [layer.mask.name isEqualToString:maskName]) {
+                layer.mask = nil;
+            }
+        }
+        [CATransaction commit];
+    }
+}
+
 bool macWindowIsFullScreen(uintptr_t hostWindowNumber) {
     @autoreleasepool {
         NSWindow* win = findWindowByNumber(hostWindowNumber);
@@ -4895,6 +5184,128 @@ bool macToggleTextMenuPref(int kind) {
         BOOL next = !([ud objectForKey:key] == nil ? defVal : [ud boolForKey:key]);
         [ud setBool:next forKey:key];
         return next ? true : false;
+    }
+}
+
+} // namespace safarium
+
+@interface SXDownloadDragSource : NSObject <NSDraggingSource>
+@end
+
+@implementation SXDownloadDragSource
+- (NSDragOperation)draggingSession:(NSDraggingSession*)session
+sourceOperationMaskForDraggingContext:(NSDraggingContext)context {
+    return NSDragOperationCopy;
+}
+@end
+
+namespace safarium {
+
+bool macStartFileDragSession(uintptr_t hostWindowNumber, const std::vector<std::string>& paths) {
+    @autoreleasepool {
+        NSEvent* event = NSApp.currentEvent;
+        NSWindow* host = findWindowByNumber(hostWindowNumber);
+        NSWindow* origin = event.window;
+        if (!host || !origin || event.type != NSEventTypeLeftMouseDragged ||
+            (origin != host && origin.parentWindow != host) || paths.empty()) return false;
+
+        // A popover extending past the window edge receives its own drag
+        // events. Keep the event, source view and preview in that coordinate space.
+        NSView* view = origin.contentView;
+        const NSPoint cursor = [view convertPoint:event.locationInWindow fromView:nil];
+        NSMutableArray<NSDraggingItem*>* items = [NSMutableArray arrayWithCapacity:paths.size()];
+        for (const auto& path : paths) {
+            NSString* name = [NSString stringWithUTF8String:path.c_str()];
+            if (!name.isAbsolutePath) return false;
+            NSURL* file = [NSURL fileURLWithPath:name isDirectory:NO];
+            auto* item = [[[NSDraggingItem alloc] initWithPasteboardWriter:file] autorelease];
+            NSImage* icon = [NSWorkspace.sharedWorkspace iconForFile:name];
+            [item setDraggingFrame:NSMakeRect(cursor.x - 16, cursor.y - 16, 32, 32) contents:icon];
+            [items addObject:item];
+        }
+        static SXDownloadDragSource* source = [[SXDownloadDragSource alloc] init];
+        NSDraggingSession* session = [view beginDraggingSessionWithItems:items event:event source:source];
+        if (!session) return false;
+        session.draggingFormation = NSDraggingFormationPile;
+        session.animatesToStartingPositionsOnCancelOrFail = !NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion;
+
+        // AppKit owns the rest of this gesture, including mouse-up. Balance
+        // the host's press now, while the disarmed popover still consumes it.
+        NSPoint point = [host convertPointFromScreen:[origin convertPointToScreen:event.locationInWindow]];
+        NSEvent* release = [NSEvent mouseEventWithType:NSEventTypeLeftMouseUp location:point
+            modifierFlags:event.modifierFlags timestamp:event.timestamp windowNumber:host.windowNumber
+            context:nil eventNumber:event.eventNumber clickCount:1 pressure:0];
+        [host.contentView mouseUp:release];
+        return true;
+    }
+}
+
+bool macVerifyNowPlayingArtworkReplacement() {
+    @autoreleasepool {
+        installNowPlayingArtworkHook();
+        Class centerClass = NSClassFromString(@"MPNowPlayingInfoCenter");
+        Method m = centerClass ? class_getInstanceMethod(centerClass, @selector(setNowPlayingInfo:)) : nullptr;
+        if (!m || method_getImplementation(m) != reinterpret_cast<IMP>(sxSetNowPlayingInfo) ||
+            !nowPlayingArtworkClass || !nowPlayingArtworkKey)
+            return false;
+
+        auto makeArtwork = [](NSImage* img) -> id {
+            NSImage* retained = [img retain];
+            using InitFn = id (*)(id, SEL, CGSize, NSImage* (^)(CGSize));
+            id art = reinterpret_cast<InitFn>(objc_msgSend)(
+                [nowPlayingArtworkClass alloc], @selector(initWithBoundsSize:requestHandler:),
+                img.size, ^NSImage*(CGSize) { return retained; });
+            return [art autorelease];
+        };
+
+        // 1. Construct a 64x64 synthetic Chromium default product logo.
+        NSBitmapImageRep* rep = [[[NSBitmapImageRep alloc]
+            initWithBitmapDataPlanes:nullptr pixelsWide:64 pixelsHigh:64 bitsPerSample:8
+            samplesPerPixel:4 hasAlpha:YES isPlanar:NO colorSpaceName:NSDeviceRGBColorSpace
+            bytesPerRow:0 bitsPerPixel:0] autorelease];
+        rep.size = NSMakeSize(64, 64);
+        auto paint = [&](int x0, int y0, int x1, int y1, CGFloat r, CGFloat g, CGFloat b, CGFloat a) {
+            NSColor* c = [NSColor colorWithDeviceRed:r green:g blue:b alpha:a];
+            for (int y = y0; y <= y1; ++y)
+                for (int x = x0; x <= x1; ++x)
+                    [rep setColor:c atX:x y:y];
+        };
+        paint(0, 0, 63, 63, 0, 0, 0, 0);
+        paint(24, 4, 40, 14, 25.0/255, 103.0/255, 211.0/255, 1);
+        paint(8, 36, 20, 48, 102.0/255, 157.0/255, 247.0/255, 1);
+        paint(46, 26, 58, 38, 175.0/255, 203.0/255, 250.0/255, 1);
+        paint(16, 16, 48, 48, 1, 1, 1, 1);
+        paint(24, 24, 40, 40, 26.0/255, 115.0/255, 233.0/255, 1);
+        NSImage* chromiumLogo = [[[NSImage alloc] initWithSize:NSMakeSize(64, 64)] autorelease];
+        [chromiumLogo addRepresentation:rep];
+        if (!isChromiumDefaultMediaArtwork(chromiumLogo)) return false;
+
+        id chromiumArt = makeArtwork(chromiumLogo);
+        bool usedFallback = false;
+        NSDictionary* replaced = sanitizeNowPlayingInfo(@{nowPlayingArtworkKey: chromiumArt}, &usedFallback);
+        if (!usedFallback || !replaced || replaced[nowPlayingArtworkKey] == chromiumArt) return false;
+        using ImageWithSizeFn = NSImage* (*)(id, SEL, CGSize);
+        NSImage* outImg = reinterpret_cast<ImageWithSizeFn>(objc_msgSend)(
+            replaced[nowPlayingArtworkKey], @selector(imageWithSize:), CGSizeMake(64, 64));
+        if (!outImg || !outImg.isValid || isChromiumDefaultMediaArtwork(outImg)) return false;
+
+        // 2. Real page artwork must pass through untouched.
+        NSBitmapImageRep* thumbRep = [[[NSBitmapImageRep alloc]
+            initWithBitmapDataPlanes:nullptr pixelsWide:64 pixelsHigh:64 bitsPerSample:8
+            samplesPerPixel:4 hasAlpha:YES isPlanar:NO colorSpaceName:NSDeviceRGBColorSpace
+            bytesPerRow:0 bitsPerPixel:0] autorelease];
+        thumbRep.size = NSMakeSize(64, 64);
+        NSColor* purple = [NSColor colorWithDeviceRed:0.55 green:0.20 blue:0.75 alpha:1.0];
+        for (int y = 0; y < 64; ++y)
+            for (int x = 0; x < 64; ++x)
+                [thumbRep setColor:purple atX:x y:y];
+        NSImage* customThumb = [[[NSImage alloc] initWithSize:NSMakeSize(64, 64)] autorelease];
+        [customThumb addRepresentation:thumbRep];
+        id customArt = makeArtwork(customThumb);
+        bool customReplaced = false;
+        NSDictionary* preserved = sanitizeNowPlayingInfo(@{nowPlayingArtworkKey: customArt}, &customReplaced);
+        if (customReplaced || preserved[nowPlayingArtworkKey] != customArt) return false;
+        return true;
     }
 }
 

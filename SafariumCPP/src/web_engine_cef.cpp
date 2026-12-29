@@ -1375,7 +1375,18 @@ public:
         return nullptr;
     }
 
+    // Shared with the UI-side intent until OnBeforeDownload. The network
+    // handler must not retain the browser for the lifetime of the response.
+    struct DownloadRequest {
+        uint64_t id = 0;
+        std::atomic_bool failed{false};
+        // IO thread only. Some Chromium downloads have no request ID.
+        // Remember just the next hop CEF reported for this request.
+        std::string initiator;
+        std::string redirectURL;
+    };
     CefRefPtr<DownloadPermissionTask> downloadPermission;
+    std::shared_ptr<DownloadRequest> downloadRequest;
     std::string initialLinkReferrer;
 
     ReturnValue OnBeforeResourceLoad(CefRefPtr<CefBrowser>,
@@ -1394,6 +1405,11 @@ public:
         if (result != RV_CONTINUE || !downloadPermission) return result;
         downloadPermission->continuation = callback;
         return CefPostTask(TID_UI, std::move(downloadPermission)) ? RV_CONTINUE_ASYNC : RV_CANCEL;
+    }
+
+    void OnResourceLoadComplete(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame>, CefRefPtr<CefRequest>,
+                                CefRefPtr<CefResponse>, URLRequestStatus status, int64_t) override {
+        if (status != UR_SUCCESS && downloadRequest) downloadRequest->failed = true;
     }
 
     ReturnValue filterRequest(CefRefPtr<CefRequest> request) {
@@ -1510,6 +1526,7 @@ public:
         const std::string oldUrl = request->GetURL().ToString();
         std::string nextUrl = new_url.ToString();
         if (nextUrl.empty()) return;
+        if (downloadRequest) downloadRequest->redirectURL = nextUrl;
 
         const std::string oldScheme = ExtractSchemeFromURL(oldUrl);
         const std::string nextScheme = ExtractSchemeFromURL(nextUrl);
@@ -1547,6 +1564,7 @@ public:
             if (stripped.modified) {
                 nextUrl = std::move(stripped.cleaned_url);
                 new_url = nextUrl;
+                if (downloadRequest) downloadRequest->redirectURL = nextUrl;
                 const int n = static_cast<int>(stripped.stripped_params.size());
                 if (snapshot_) {
                     std::lock_guard lock(snapshot_->mutex);
@@ -2075,7 +2093,9 @@ public:
             if (self->frameReleaseGen_.load(std::memory_order_acquire) != expectedGen && waiters.empty()) {
                 std::lock_guard<std::mutex> lk(self->mu_);
                 if (!self->tabActive_ && !self->frameObserver_) {
-                    failWaiters(self, false);
+                    // Releasing a background thumbnail does not cancel the
+                    // full-size overview capture queued behind it.
+                    failWaiters(self, queuedFollowUp);
                     return;
                 }
             }
@@ -2146,6 +2166,7 @@ public:
             if (dropStale) {
                 surface.reset();
                 self->surfacePool_.clear();
+                failWaiters(self, queuedFollowUp);
                 return;
             }
             dispatch_async(dispatch_get_main_queue(), ^{
@@ -3805,6 +3826,28 @@ public:
 #endif
 
     // CefDisplayHandler
+    void OnStatusMessage(CefRefPtr<CefBrowser>, const CefString& value) override {
+        if (detached_.load(std::memory_order_acquire) || !callbacks_.onLinkHover) return;
+        // Only show parsed destinations. Never expose userinfo, scripts,
+        // data payloads or arbitrary status text in the browser chrome.
+        CefURLParts parts;
+        std::string url;
+        if (!value.empty() && value.length() <= 65536 && CefParseURL(value, parts)) {
+            const auto scheme = CefString(&parts.scheme).ToString();
+            if (scheme == "https" || scheme == "http" || scheme == "ftp" || scheme == "file" ||
+                scheme == "mailto" || scheme == "tel") {
+                url = CefString(&parts.spec).ToString();
+                if (parts.username.length || parts.password.length) {
+                    const auto schemeEnd = url.find("://");
+                    const auto hostStart = url.find('@', schemeEnd);
+                    if (hostStart == std::string::npos) url.clear();
+                    else url.erase(schemeEnd + 3, hostStart + 1 - (schemeEnd + 3));
+                }
+            }
+        }
+        callbacks_.onLinkHover(url);
+    }
+
     bool OnCursorChange(CefRefPtr<CefBrowser> browser,
                         CefCursorHandle cursor,
                         cef_cursor_type_t type,
@@ -4918,26 +4961,37 @@ public:
         bool awaitingRequest;
         bool allow;
         std::chrono::steady_clock::time_point expires;
+        WebDownloadOptions options;
+        std::shared_ptr<SafariumResourceRequestHandler::DownloadRequest> request;
     };
 
-    void rememberDownloadIntent(const std::string& url, bool awaitingRequest, bool allow) {
+    void rememberDownloadIntent(const std::string& url, bool awaitingRequest, bool allow,
+                                WebDownloadOptions options = {}) {
         std::lock_guard lock(mu_);
         if (downloadIntents_.size() >= 32) downloadIntents_.pop_front();
         downloadIntents_.push_back({url, awaitingRequest, allow,
-                                    std::chrono::steady_clock::now() + std::chrono::seconds(30)});
+                                    std::chrono::steady_clock::now() + std::chrono::seconds(30), options});
     }
 
-    std::optional<bool> takeDownloadIntent(const std::string& url, const std::string& originalUrl = {}) {
+    std::optional<DownloadIntent> takeDownloadIntent(const std::string& url, const std::string& originalUrl) {
         std::lock_guard lock(mu_);
         const auto now = std::chrono::steady_clock::now();
-        std::erase_if(downloadIntents_, [&](const auto& intent) { return now >= intent.expires; });
-        for (auto it = downloadIntents_.begin(); it != downloadIntents_.end(); ++it) {
-            if (it->awaitingRequest || (it->url != url && it->url != originalUrl)) continue;
-            const bool allow = it->allow;
-            downloadIntents_.erase(it);
-            return allow;
-        }
-        return std::nullopt;
+        std::erase_if(downloadIntents_, [&](const auto& intent) {
+            return now >= intent.expires || (intent.request && intent.request->failed);
+        });
+        // Explicit commands belong to the URL before redirection. A direct
+        // download of the redirect target may be running at the same time.
+        auto it = std::find_if(downloadIntents_.begin(), downloadIntents_.end(), [&](const auto& intent) {
+            return !intent.awaitingRequest && intent.url == (originalUrl.empty() ? url : originalUrl);
+        });
+        if (it == downloadIntents_.end() && originalUrl != url)
+            it = std::find_if(downloadIntents_.begin(), downloadIntents_.end(), [&](const auto& intent) {
+                return !intent.awaitingRequest && !intent.request && intent.url == url;
+            });
+        if (it == downloadIntents_.end()) return std::nullopt;
+        auto intent = std::move(*it);
+        downloadIntents_.erase(it);
+        return intent;
     }
 
     static bool downloadDenied(const std::string& url) {
@@ -4962,11 +5016,11 @@ public:
             respond(policy == "Allow" || (policy == "Ask" && host.empty()));
     }
 
-    void startDownload(const std::string& url) {
+    void startDownload(const std::string& url, WebDownloadOptions options) {
         auto target = browser();
         if (detached_.load() || callbacks_.backgroundCheck || !target || !target->IsValid() ||
             downloadDenied(url)) return;
-        rememberDownloadIntent(url, true, true);
+        rememberDownloadIntent(url, true, true, options);
         target->GetHost()->StartDownload(url);
     }
 
@@ -5020,15 +5074,20 @@ public:
         const auto itemUrl = download_item->GetURL().ToString();
         const auto decision = takeDownloadIntent(itemUrl, download_item->GetOriginalUrl().ToString());
         cancelPendingMainFrameNavigation(false);
-        if (!download_item->IsInProgress() || (decision && !*decision)) return true;
+        // A canceled redirect can still reach this callback after the
+        // network request has failed and its one-shot intent was discarded.
+        if (!download_item->IsInProgress() || (decision && !decision->allow) || downloadDenied(itemUrl))
+            return true;
         std::string dir;
         {
             auto& cfg = engineConfig();
             std::lock_guard<std::mutex> lk(cfg.mu);
             dir = cfg.downloadsDir;
         }
-        const bool ask = dir == "Ask for each download" || dir == "Ask";
-        if (ask || dir.empty()) {
+        const bool askByDefault = dir == "Ask for each download" || dir == "Ask";
+        auto options = decision ? decision->options : WebDownloadOptions{};
+        options.saveAs = options.saveAs || askByDefault;
+        if (askByDefault || dir.empty()) {
 #if defined(_WIN32)
             const char* home = std::getenv("USERPROFILE");
 #else
@@ -5040,15 +5099,17 @@ public:
         if (name.empty()) name = "download";
         const auto id = download_item->GetId();
         auto authorizeAndContinue =
-            [self = CefRefPtr<SafariumCefClient>(this), callback, dir, name, ask, id](bool allow) {
+            [self = CefRefPtr<SafariumCefClient>(this), callback, dir, name, options, id](bool allow) {
                 if (!allow || self->detached_.load()) return;
                 std::error_code ec;
                 std::filesystem::create_directories(dir, ec);
-                self->authorizedDownloads_.insert(id);
-                callback->Continue(dir + "/" + name, ask);
+                self->authorizedDownloads_[id] = options;
+                // CEF routes Save As through OnFileDialog and keeps the
+                // accepted filename on this item, never in global settings.
+                callback->Continue(dir + "/" + name, options.saveAs);
             };
         if (decision) {
-            authorizeAndContinue(!downloadDenied(itemUrl));
+            authorizeAndContinue(true);
             return true;
         }
         checkDownloadPermission(browser, itemUrl, std::move(authorizeAndContinue));
@@ -5063,12 +5124,18 @@ public:
         // CEF can report bytes before OnBeforeDownload. Those updates must
         // not create a row, start a flight or dispose of the requesting tab.
         const auto id = download_item->GetId();
-        if (!authorizedDownloads_.contains(id)) return;
-        if (download_item->IsComplete() || download_item->IsCanceled() || download_item->IsInterrupted())
-            authorizedDownloads_.erase(id);
+        const auto authorized = authorizedDownloads_.find(id);
+        if (authorized == authorizedDownloads_.end()) return;
         WebDownloadUpdate u;
-        u.id = download_item->GetId();
+        u.id = id;
+        u.retryOf = authorized->second.retryOf;
         u.fullPath = download_item->GetFullPath().ToString();
+        const bool waitingForPath = authorized->second.saveAs && u.fullPath.empty() && !download_item->IsComplete();
+        if (download_item->IsComplete() || download_item->IsCanceled() || download_item->IsInterrupted())
+            authorizedDownloads_.erase(authorized);
+        else if (!waitingForPath)
+            authorized->second.saveAs = false;
+        if (waitingForPath) return;
         u.filename = std::filesystem::path(u.fullPath).filename().string();
         if (u.filename.empty()) u.filename = download_item->GetSuggestedFileName().ToString();
         u.url = download_item->GetURL().ToString();
@@ -5197,7 +5264,7 @@ public:
         const CefString& request_initiator,
         bool& disable_default_handling) override {
         (void)frame; (void)is_navigation;
-        (void)request_initiator; (void)disable_default_handling;
+        (void)disable_default_handling;
         std::lock_guard<std::mutex> lk(mu_);
         if (request && request->GetResourceType() == RT_MAIN_FRAME)
             snapshot_ = std::make_shared<RequestPrivacy>();
@@ -5213,18 +5280,33 @@ public:
         }
         if (is_download && request) {
             const auto url = request->GetURL().ToString();
-            bool explicitDownload = false;
+            const auto requestId = request->GetIdentifier();
+            const auto initiator = request_initiator.ToString();
+            const auto now = std::chrono::steady_clock::now();
+            for (const auto& intent : downloadIntents_) {
+                const auto& chain = intent.request;
+                if (!chain || chain->failed || intent.expires <= now || chain->id != requestId) continue;
+                if (!requestId && (chain->redirectURL.empty() || chain->redirectURL != url ||
+                                   chain->initiator != initiator)) continue;
+                chain->redirectURL.clear();
+                handler->downloadRequest = chain;
+                break;
+            }
             for (auto& intent : downloadIntents_) {
-                if (!intent.awaitingRequest || intent.expires <= std::chrono::steady_clock::now() ||
+                if (handler->downloadRequest) break;
+                if (!intent.awaitingRequest || intent.expires <= now ||
                     !sameNavigation(intent.url, url)) continue;
                 intent.url = url;
+                intent.request = std::make_shared<SafariumResourceRequestHandler::DownloadRequest>();
+                intent.request->id = requestId;
+                intent.request->initiator = initiator;
                 intent.awaitingRequest = false;
-                explicitDownload = true;
+                handler->downloadRequest = intent.request;
                 break;
             }
             handler->downloadPermission = new DownloadPermissionTask();
             handler->downloadPermission->check =
-                [self = CefRefPtr<SafariumCefClient>(this), browser, url, explicitDownload]
+                [self = CefRefPtr<SafariumCefClient>(this), browser, url, explicitDownload = bool(handler->downloadRequest)]
                 (CefRefPtr<CefCallback> continuation) {
                     if (explicitDownload) {
                         if (!self->detached_.load() && !downloadDenied(url)) continuation->Continue();
@@ -5293,7 +5375,7 @@ private:
     }
 
     std::shared_ptr<PendingHttpsUpgradeState> pendingHttpsUpgrade_ = std::make_shared<PendingHttpsUpgradeState>();
-    std::set<uint32_t> authorizedDownloads_;
+    std::unordered_map<uint32_t, WebDownloadOptions> authorizedDownloads_;
     struct PendingPermission {
         std::optional<uint64_t> prompt;
         std::shared_ptr<std::function<void(bool)>> respond;
@@ -5956,17 +6038,16 @@ class PageReplies final : public CefDevToolsMessageObserver {
     using Clock = std::chrono::steady_clock;
     struct Pending { Clock::time_point deadline; std::function<void(Json)> done; WebTab::RequestScope scope; };
     std::map<int, Pending> requests_;
-    int readerWait_ = 0;
+    int readerWait_ = 0, liveTextWait_ = 0;
 public:
     void add(int id, std::function<void(Json)> done, WebTab::RequestScope scope) {
-        const bool readerWait = scope == WebTab::RequestScope::ReaderAction;
-        // Reader has one outstanding user-action promise per tab. It
-        // resolves on click or close, including when the context goes away.
-        if (readerWait) {
-            requests_.erase(readerWait_);
-            readerWait_ = id;
+        const bool wait = scope == WebTab::RequestScope::ReaderAction || scope == WebTab::RequestScope::LiveText;
+        if (wait) {
+            int& previous = scope == WebTab::RequestScope::ReaderAction ? readerWait_ : liveTextWait_;
+            requests_.erase(previous);
+            previous = id;
         }
-        auto deadline = readerWait ? Clock::time_point::max() : Clock::now() + std::chrono::seconds(2);
+        auto deadline = wait ? Clock::time_point::max() : Clock::now() + std::chrono::seconds(2);
         requests_[id] = {deadline, std::move(done), scope};
     }
     void expire() {
@@ -5980,6 +6061,8 @@ public:
         for (auto& done : timedOut) done({});
     }
     void clearWindowRequests() {
+        requests_.erase(liveTextWait_);
+        liveTextWait_ = 0;
         std::erase_if(requests_, [](const auto& entry) {
             return entry.second.scope == WebTab::RequestScope::Window;
         });
@@ -5987,11 +6070,13 @@ public:
     void clear() {
         requests_.clear();
         readerWait_ = 0;
+        liveTextWait_ = 0;
     }
     void OnDevToolsMethodResult(CefRefPtr<CefBrowser>, int id, bool ok, const void* bytes, size_t size) override {
         auto req = requests_.extract(id);
         if (req.empty()) return;
         if (id == readerWait_) readerWait_ = 0;
+        if (id == liveTextWait_) liveTextWait_ = 0;
         Json value;
         if (ok && bytes && size && !Json::parse(std::string(static_cast<const char*>(bytes), size), value)) value = {};
         req.mapped().done(std::move(value));
@@ -7038,8 +7123,8 @@ public:
                                      std::to_string(widthPx) + "," + std::to_string(heightPx) + ");");
     }
 
-    void startDownload(const std::string& url) override {
-        client_->startDownload(url);
+    void startDownload(const std::string& url, WebDownloadOptions options) override {
+        client_->startDownload(url, options);
     }
 
     void setFocus(bool focused) override {
@@ -7459,7 +7544,22 @@ void WebEngine::extensionDetails(const std::string& id, const std::string& acces
     for (const auto& [command, key] : bindings) {
         Json pair = Json::array();
         pair.push(command);
+#ifdef __APPLE__
+        // Manifest Ctrl means Command on macOS. developerPrivate expects the
+        // literal accelerator, where Ctrl instead denotes the Control key.
+        std::string accelerator;
+        for (size_t begin = 0; begin < key.size();) {
+            const auto end = key.find('+', begin);
+            const auto part = key.substr(begin, end - begin);
+            if (begin) accelerator += '+';
+            accelerator += part == "Ctrl" ? "Command" : part == "MacCtrl" ? "Ctrl" : part;
+            if (end == std::string::npos) break;
+            begin = end + 1;
+        }
+        pair.push(accelerator);
+#else
         pair.push(key);
+#endif
         request["bindings"].push(std::move(pair));
     }
     auto argument = Json::escape(request.dump(0), true);
