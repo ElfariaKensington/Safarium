@@ -996,7 +996,7 @@ private:
     PageSnapshot swipeDestination_{};
     int swipeSourceEntry_ = 0;
     float swipeNextCapture_ = 0;
-    uint64_t swipeSourceRevision_ = 0;
+    std::shared_ptr<lg::Image> swipeSourceCapture_;
     lg::Image swipeShadowImage_;
     void resetGestures(bool preserveRefresh = false);
     void configureGestures();

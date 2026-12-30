@@ -10707,6 +10707,7 @@ void SafariumApp::tick(float dt) {
     for (auto& slot : webTabs_) if (slot.tab) slot.tab->expirePageRequests();
     updateNotifications();
     swipe_.tick(dt);
+    if (!swipe_.isTrackingOrAnimating()) swipeSourceCapture_.reset();
     stepScroll();
     dust_.tick(time_);
     websiteData_.tick(dt);

@@ -691,10 +691,16 @@ void SafariumApp::configureGestures() {
         if (slot.tab) slot.tab->sendTrackpadScroll(0, 0, 0, 0, ScrollPhase::Cancelled);
 #endif
 #ifdef __APPLE__
-        // Start a fresh capture for the outgoing history entry and the animation.
-        swipeSourceRevision_ = slot.frame.revision();
-        if (slot.tab && slot.tab->hasNativeChildView() && !activeTabIsStartPage() && !activeTabIsHistoryPage())
-            slot.tab->requestBackgroundSnapshot();
+        // Chromium can finish a rubber-band return without changing scrollY.
+        // Even a newer background frame may be an in-flight shot of the stretch.
+        // Only this gesture's capture can replace the live outgoing page.
+        if (slot.tab && slot.tab->hasNativeChildView() && !activeTabIsStartPage() && !activeTabIsHistoryPage()) {
+            swipeSourceCapture_ = std::make_shared<Image>();
+            slot.tab->captureLiveFrameFast([pending = std::weak_ptr(swipeSourceCapture_)](auto surface, int w, int h) {
+                if (auto image = pending.lock(); image && surface)
+                    *image = Image::fromNativeSurface(w, h, std::move(surface));
+            });
+        }
 #endif
         if (direction == SwipeDirection::back && !bar_.canGoBack && canSwipeBackToClose(slot)) {
             const int destIdx = swipeBackCloseDestinationTab(bar_.selected);
@@ -809,6 +815,7 @@ void SafariumApp::resetGestures(bool preserveRefresh) {
     trackpadInnerUp_ = trackpadInnerDown_ = false;
 #endif
     swipe_.cancelImmediately();
+    swipeSourceCapture_.reset();
     deferredScroll_.reset();
     swipeDestination_ = {};
     pinch_.reset();
@@ -989,16 +996,23 @@ bool SafariumApp::drawSwipe(const ElementContext& ctx, DrawList& out, Rect pane,
                               v->currentX,v->destinationAboveCurrent);
         const Rect curBox{pane.x + v->currentX, pane.y, pane.w, pane.h};
 #ifdef __APPLE__
-        // Composite the outgoing snapshot on Metal when available so both pages
-        // move on the exact same GPU frame without AppKit/Metal edge twitching
-        // or black punchout flashes. Only fall back to the live child if no
-        // snapshot exists yet.
-        if (!slot.frame && !v->committed && slot.frame.revision() == swipeSourceRevision_ && slot.tab &&
-            slot.tab->hasNativeChildView() && tabWindowHandle_) {
+        // Until the capture arrives, translate the live child horizontally.
+        // The image is cropped below the toolbar, but the child includes the
+        // top inset. Keep its layout and vertical origin as in drawWebView.
+        if (swipeSourceCapture_ && slot.tab && tabWindowHandle_ &&
+            (!*swipeSourceCapture_ || prevHadUnderlayPunchout_)) {
             auto visible = clipRect(curBox);
             if (v->destinationAboveCurrent)
                 visible.w = std::min(visible.w, pane.x + v->shadowX - visible.x);
-            if (visible.w > .5f && slot.tab->syncNativeChildView(tabWindowHandle_, pane, curBox, true, currentBg)) {
+            const float inset = float(slot.tab->nativeTopContentInset());
+            // Restore the child behind the first opaque Metal frame so a
+            // cancelled swipe can reveal it at its original position.
+            const bool live = !*swipeSourceCapture_;
+            const Rect layout{live ? curBox.x : pane.x, pane.y - inset,
+                              slot.lastResizeW > 0 ? float(slot.lastResizeW) : pane.w,
+                              (slot.lastResizeH > 0 ? float(slot.lastResizeH) : pane.h) + inset};
+            const bool synced = slot.tab->syncNativeChildView(tabWindowHandle_, pane, layout, true, currentBg);
+            if (live && synced && visible.w > .5f) {
                 out.underlayPunchoutRect = visible;
                 if (v->destinationAboveCurrent) shadeUnderneath(visible);
                 return;
@@ -1006,7 +1020,9 @@ bool SafariumApp::drawSwipe(const ElementContext& ctx, DrawList& out, Rect pane,
         }
 #endif
         drawRectBackdrop(curBox, currentBg);
-        drawImageBackdrop(slot.frame, curBox, curBox, 1.f);
+        const auto& source = swipeSourceCapture_ && *swipeSourceCapture_
+            ? *swipeSourceCapture_ : slot.frame;
+        drawImageBackdrop(source, curBox, curBox, 1.f);
         if (v->destinationAboveCurrent) {
             auto visible = clipRect(curBox);
             visible.w = std::min(visible.w, pane.x + v->shadowX - visible.x);

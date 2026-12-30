@@ -7,6 +7,8 @@
 #include <fstream>
 #include <iostream>
 
+lg::Rect nativeTabWindowRect(uintptr_t handle);
+
 namespace safarium {
 
 // Use the real child view. A shell translation changes the punchout, while
@@ -318,6 +320,40 @@ inline int exerciseNativePageMotion(SafariumApp& app, lg::Renderer& renderer,
         const float gap = edgeGap(true);
         scroll(momentum ? ScrollPhase::MomentumEnded : ScrollPhase::Ended, 0, 180);
         for (int i = 0; i < 75; ++i) shell = std::max(shell, draw().y - rest.y);
+        // Chromium's last capture may still show the stretched header even
+        // though scrollY and the live page have both returned to zero.
+        // Start Back before edgeGap() forces a new capture.
+        const auto handle = slot().tab->nativeChildViewHandle();
+        const auto beforeSwipe = nativeTabWindowRect(handle);
+        auto back = InputEvent::signal(InputEvent::Scroll);
+        back.x = 180; back.y = 420; back.precise = true;
+        back.phase = ScrollPhase::Began;
+        back.dx = 80;
+        app.onInput(back);
+        DrawList first;
+        app.buildDrawList(first, renderer);
+        const auto moving = nativeTabWindowRect(handle);
+        if (first.underlayPunchoutRect.x != 80 || first.underlayPunchoutRect.right() != 1200 ||
+            moving.x != beforeSwipe.x + 80 || moving.y != beforeSwipe.y || moving.h != beforeSwipe.h)
+            return fail("Back after top rebound did not preserve the live page position");
+        if (!wait([&]{ return draw().w == 0; }, 50))
+            return fail("Back did not switch to a fresh swipe capture");
+        DrawList drag;
+        app.buildDrawList(drag, renderer);
+        bool aligned = false;
+        for (const auto& cmd : drag.images) {
+            if (cmd.style.layer != ImageLayer::Backdrop || cmd.frame.x != 80 || cmd.frame.w != 1200) continue;
+            std::vector<uint8_t> row;
+            if (!cmd.image.readTopRowsRGBA(1, row) || row.size() < size_t(cmd.image.width()) * 4) continue;
+            const size_t mid = size_t(cmd.image.width() / 2) * 4;
+            aligned = row[mid + 2] > 175 && row[mid] < 80;
+        }
+        if (!aligned) return fail("Back replayed the gap above the blue header");
+        back.phase = ScrollPhase::Cancelled;
+        back.dx = 0;
+        app.onInput(back);
+        if (!wait([&]{ return stationary(draw()); }, 40))
+            return fail("Cancelled Back did not restore the live page");
         const float settled = edgeGap(true);
         std::cout << "Top momentum=" << momentum << " shell=" << shell << " native=" << gap
                   << " -> " << settled << std::endl;

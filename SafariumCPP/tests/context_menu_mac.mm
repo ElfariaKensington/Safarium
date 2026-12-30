@@ -367,6 +367,12 @@ void sendScrollKey(safarium::SafariumApp& app, const lg::InputEvent& key, bool r
     app.onInput(key);
 }
 
+lg::Rect nativeTabWindowRect(uintptr_t handle) {
+    NSView* view = (__bridge NSView*)reinterpret_cast<void*>(handle);
+    const NSRect rect = [view convertRect:view.bounds toView:nil];
+    return {float(rect.origin.x), float(rect.origin.y), float(rect.size.width), float(rect.size.height)};
+}
+
 bool checkMacWheelDistances() {
     for (int pixels : {12, -12, 97, -97}) {
         const int direction = pixels > 0 ? 1 : -1;
