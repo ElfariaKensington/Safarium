@@ -220,6 +220,9 @@ struct RecentDetailGeom {
     float rowGap = 16.f;
     float cardW = 0.f;
     float cardH = 108.f;
+    int rowAt(float y) const {
+        return std::max(0, int(std::floor((y - cardsTop) / (cardH + rowGap))));
+    }
     Rect card(int i) const {
         const int col = i % columns;
         const int row = i / columns;
@@ -247,20 +250,6 @@ RecentDetailGeom computeRecentDetailGeom(Rect area, bool inAddressPopover, Rende
     return g;
 }
 
-std::string fitRecentLabel(Renderer& r, const std::string& text, float maxW, float pt, FontWeight w) {
-    if (text.empty() || maxW <= 8.f || r.measureTextWidth(text, pt, w) <= maxW) return text;
-    std::string out = text;
-    const std::string ell = "…";
-    while (!out.empty()) {
-        size_t len = out.size();
-        while (len > 0 && (static_cast<unsigned char>(out[len - 1]) & 0xC0u) == 0x80u) --len;
-        if (len > 0) --len;
-        out.resize(len);
-        if (out.empty()) break;
-        if (r.measureTextWidth(out + ell, pt, w) <= maxW) return out + ell;
-    }
-    return ell;
-}
 Vec4 mixColor(Vec4 a, Vec4 b, float t) {
     return {lerpf(a.x, b.x, t), lerpf(a.y, b.y, t), lerpf(a.z, b.z, t), lerpf(a.w, b.w, t)};
 }
@@ -268,16 +257,23 @@ Vec4 mixColor(Vec4 a, Vec4 b, float t) {
 
 void SafariumApp::refreshRecentDetailPages(RecentDetailState& detail) const {
     if (!detail.open || detail.domain.empty()) return;
-    auto it = std::find_if(recents_.begin(), recents_.end(),
-                           [&](const RecentVisit& v) { return v.domain == detail.domain; });
     RecentVisit probe;
     probe.domain = detail.domain;
     std::vector<RecentVisit::Page> pages;
-    if (!recentTabs(probe, &pages) && it != recents_.end()) {
-        pages = it->pages;
-        if (pages.empty() && !it->url.empty()) {
-            pages.push_back({it->title.empty() ? it->domain : it->title, it->url, 0,
-                             it->timeAgo.empty() ? "Today" : it->timeAgo});
+    // Live tabs can change independently of history. Reuse the history snapshot
+    // between store updates, but always check whether live tabs took precedence.
+    const bool live = recentTabs(probe, &pages) != 0;
+    if (!live && detail.historyLoaded) return;
+    detail.historyLoaded = !live;
+    if (!live) {
+        auto it = std::find_if(recents_.begin(), recents_.end(),
+                               [&](const RecentVisit& v) { return v.domain == detail.domain; });
+        if (it != recents_.end()) {
+            pages = it->pages;
+            if (pages.empty() && !it->url.empty()) {
+                pages.push_back({it->title.empty() ? it->domain : it->title, it->url, 0,
+                                 it->timeAgo.empty() ? "Today" : it->timeAgo});
+            }
         }
     }
     // A background load or another window can change the list during a press.
@@ -293,6 +289,7 @@ void SafariumApp::openRecentDetail(const RecentVisit& visit, bool inAddressPopov
     auto& detail = inAddressPopover ? addressRecentDetail_ : startRecentDetail_;
     const bool wasClosed = !detail.open;
     detail.open = true;
+    detail.historyLoaded = false;
     detail.domain = visit.domain;
     detail.title = visit.domain.empty() ? visit.title : visit.domain;
     detail.brandColor = visit.brandColor;
@@ -569,7 +566,7 @@ void SafariumApp::drawRecentDetailView(const ElementContext& ctx, DrawList& out,
     const float titleX = g.backBtn.right() + 10.f;
     const float titleMaxW = std::max(40.f, g.openAllBtn.x - 12.f - titleX);
     const float titlePt = inAddressPopover ? 20.5f : 22.f;
-    const std::string titleStr = fitRecentLabel(renderer, detail.title.empty() ? detail.domain : detail.title,
+    const std::string titleStr = renderer.fitText(detail.title.empty() ? detail.domain : detail.title,
                                                 titleMaxW, titlePt, FontWeight::Bold);
     putTextCmd(ctx, out, titleStr, titleX, g.header.center().y, titlePt, FontWeight::Bold, hdrInk, 0, tier, clip);
 
@@ -602,7 +599,12 @@ void SafariumApp::drawRecentDetailView(const ElementContext& ctx, DrawList& out,
     const Vec4 hoverOverlay = dark ? Vec4::rgba(1.f, 1.f, 1.f, 0.05f) : Vec4::rgba(0.f, 0.f, 0.f, 0.035f);
     const Vec4 pressOverlay = dark ? Vec4::rgba(1.f, 1.f, 1.f, 0.12f) : Vec4::rgba(0.f, 0.f, 0.f, 0.085f);
 
-    for (int i = 0; i < int(detail.pages.size()); ++i) {
+    // Undo the opening/closing scale before finding visible rows. Keep the
+    // whole list for scroll bounds, Open All and stable card indices.
+    const auto unscaleY = [&](float y) { return scaleOrigin.y + (y - scaleOrigin.y) / scale; };
+    const int first = g.rowAt(unscaleY(clip.y)) * g.columns;
+    const int end = std::min(int(detail.pages.size()), (g.rowAt(unscaleY(clip.y + clip.w)) + 1) * g.columns);
+    for (int i = first; i < end; ++i) {
         const auto& page = detail.pages[i];
         const Rect cr = g.card(i);
         const bool hov = interactive && cr.contains(mouse_);
@@ -626,9 +628,9 @@ void SafariumApp::drawRecentDetailView(const ElementContext& ctx, DrawList& out,
         const float tx = icoR.right() + 14.f;
         const float tw = std::max(24.f, cr.right() - tx - 14.f);
         const std::string pageTitle = page.title.empty() ? (host.empty() ? page.url : host) : page.title;
-        putTextCmd(ctx, out, fitRecentLabel(renderer, pageTitle, tw, 13.f, FontWeight::Semibold),
+        putTextCmd(ctx, out, renderer.fitText(pageTitle, tw, 13.f, FontWeight::Semibold),
                    tx, icoR.y + 10.f, 13.f, FontWeight::Semibold, primaryInk, 0, tier, clip);
-        putTextCmd(ctx, out, fitRecentLabel(renderer, host.empty() ? detail.domain : host, tw, 11.5f, FontWeight::Regular),
+        putTextCmd(ctx, out, renderer.fitText(host.empty() ? detail.domain : host, tw, 11.5f, FontWeight::Regular),
                    tx, icoR.y + 28.f, 11.5f, FontWeight::Regular, secondaryInk, 0, tier, clip);
 
         const float footY = icoR.bottom() - 10.f;
@@ -655,7 +657,9 @@ bool SafariumApp::handleRecentDetailInput(const InputEvent& ev, RecentDetailStat
         if (g.backBtn.contains(p)) return {1, -1};
         if (g.openAllBtn.contains(p)) return {2, -1};
         if (g.moreBtn.contains(p)) return {3, -1};
-        for (int i = 0; i < int(detail.pages.size()); ++i) {
+        const int first = g.rowAt(p.y) * g.columns;
+        const int end = std::min(first + g.columns, int(detail.pages.size()));
+        for (int i = first; i < end; ++i) {
             if (g.card(i).contains(p)) return {4, i};
         }
         return {0, -1};
@@ -754,7 +758,7 @@ SafariumApp::StartLayout SafariumApp::startLayout(float offsetY) const {
         case start_page::Favorites: {
             l.favoritesY = y;
             if (!prefs.showFavoritesInStartPage) break;
-            if (favorites_.empty()) {
+            if (favorites_.empty() && startFavoriteExits_.empty()) {
                 y += 132.f;
                 break;
             }
@@ -762,7 +766,10 @@ SafariumApp::StartLayout SafariumApp::startLayout(float offsetY) const {
             const int collapsed = std::min(16, expanded);
             l.count = startShowAll_ || startPress_.dragging ? expanded : collapsed;
             const float progress = startFavoritesExpansion_.initialized ? startFavoritesExpansion_.value : 0;
-            l.favoritesBottom = lerpf(l.tile(collapsed - 1).bottom(), l.tile(expanded - 1).bottom(), progress);
+            int layoutCount = expanded;
+            for (const auto& exit : startFavoriteExits_) layoutCount = std::max(layoutCount, exit.previousCount);
+            l.favoritesBottom = lerpf(l.tile(std::min(16, layoutCount) - 1).bottom(),
+                                      l.tile(layoutCount - 1).bottom(), progress);
             y = l.favoritesBottom + 24;
             break;
         }
@@ -814,6 +821,31 @@ Image SafariumApp::startWallpaper() const {
     const auto& id = wallpapers_[selectedWallpaperIdx_].id;
     if (auto full = find("wp_full:" + id)) return full;
     return find("wp_thumb:" + id);
+}
+
+void SafariumApp::removeFavorite(int index, const std::string& url, bool panel) {
+    if (index < 0 || index >= int(favorites_.size()) || favorites_[index].url != url ||
+        !bookmarksStore_.deleteFavorite(index, url, favoritesFolder_)) return;
+
+    // Commit immediately. Only the artwork lingers, outside the live hit targets.
+    auto& grid = panel ? addressTileMotion_ : tileMotion_;
+    auto& exits = panel ? addressFavoriteExits_ : startFavoriteExits_;
+    if (!prefersReducedMotion() && index < int(grid.size())) {
+        auto& exit = exits.emplace_back(FavoriteExit{favorites_[index], grid[index], favoriteJiggle_.pose(index),
+                                                    index, int(favorites_.size())});
+        exit.opacity.animateTo(0.f, {.18f, Animation::easeInOut()});
+        // Keep each survivor at its presented position and target its predecessor's slot.
+        for (size_t i = grid.size() - 1; i > size_t(index); --i) {
+            auto& tile = grid[i];
+            const auto& previous = grid[i - 1];
+            if (previous.x.initialized) tile.x.animateTo(previous.x.target, .22f);
+            if (previous.y.initialized) tile.y.animateTo(previous.y.target, .22f);
+        }
+        grid.erase(grid.begin() + index);
+    } else grid.clear();
+    (panel ? tileMotion_ : addressTileMotion_).clear();
+    savedPagesChanged();
+    wakeDisplay();
 }
 
 bool SafariumApp::startInput(const InputEvent& ev) {
@@ -960,7 +992,7 @@ bool SafariumApp::startInput(const InputEvent& ev) {
             } else if (favoriteAtPoint(press.badge) != index) {
                 return true;
             } else if (press.badge) {
-                if (badge(index) && bookmarksStore_.deleteFavorite(index, press.url, favoritesFolder_)) savedPagesChanged();
+                if (badge(index)) removeFavorite(index, press.url, false);
             } else {
                 openFavorite(press.url, press.middle || ev.cmd || ev.ctrl);
             }
@@ -1035,7 +1067,7 @@ bool SafariumApp::startInput(const InputEvent& ev) {
         }
     }
     if (ev.type != E::MouseDown) return false;
-    if (settingsStore_.data().showFavoritesInStartPage && favorites_.empty()) {
+    if (settingsStore_.data().showFavoritesInStartPage && favorites_.empty() && startFavoriteExits_.empty()) {
         const Rect openBtn{l.x + (l.width - 196.f) * 0.5f, l.favoritesY + 78.f, 196.f, 26.f};
         if (ev.type == E::MouseDown && openBtn.contains(point)) {
             setSidebarOpen(true);
@@ -1122,7 +1154,7 @@ bool SafariumApp::favoriteDialogInput(const InputEvent& ev) {
             favoriteSheet_.open();
             break;
         case 5: setClipboardText(menuUrl_); break;
-        case 6: if (bookmarksStore_.deleteFavorite(menuIndex_, menuUrl_, favoritesFolder_)) savedPagesChanged(); break;
+        case 6: removeFavorite(menuIndex_, menuUrl_, false); break;
         }
         return true;
     }
@@ -1215,7 +1247,7 @@ void SafariumApp::drawStartTiles(const ElementContext& ctx, DrawList& out, Rende
     const bool wallpaper = bool(startWallpaper());
     const bool dark = wallpaper || ctx.darkMode;
     const Vec4 ink = dark ? Vec4::rgba(1.f, 1.f, 1.f, .90f) : Vec4::hex(0x1d1d1f);
-    if (favorites_.empty()) {
+    if (favorites_.empty() && startFavoriteExits_.empty()) {
         const auto* activeProf = (!privateMode_ && profile_ && profile_->profiles.isEnabled())
             ? profile_->profiles.activeOrDefault(activeProfileId_) : nullptr;
         std::string prompt = "Drag here to add to Favorites.";
@@ -1242,7 +1274,7 @@ void SafariumApp::drawStartTiles(const ElementContext& ctx, DrawList& out, Rende
     const int dragged = press.dragging ? press.source : -1;
     const float expansion = startFavoritesExpansion_.initialized ? startFavoritesExpansion_.value : 0.f;
     const int drawCount = expansion > 0.001f ? int(favorites_.size()) : l.count;
-    auto drawTile = [&](int i) {
+    auto drawTile = [&](int i, FavoriteExit* exit = nullptr) {
         const float alpha = i < 16 ? 1.f : expansion;
         if (alpha <= .001f) return;
         int slot = i;
@@ -1251,8 +1283,9 @@ void SafariumApp::drawStartTiles(const ElementContext& ctx, DrawList& out, Rende
             if (i < dragged && i >= press.target) ++slot;
         }
         auto cell = l.tile(slot);
-        auto& motion = tileMotion_[i];
+        auto& motion = exit ? exit->motion : tileMotion_[i];
         auto place = [&](TimedFloat& axis, float target, float grab) {
+            if (exit) return axis.value;
             if (i == dragged || ctx.reducedMotion) axis.snap(i == dragged ? grab : target);
             else if (!axis.initialized || std::abs(axis.target - target) > .01f) axis.animateTo(target, .22f);
             return axis.value;
@@ -1269,7 +1302,7 @@ void SafariumApp::drawStartTiles(const ElementContext& ctx, DrawList& out, Rende
         const float lift = motion.lift.value;
         // Keep fading rows inside the animated grid. A lifted tile can still
         // follow the pointer beyond it and return without losing its shadow.
-        const bool elevated = i == dragged || motion.raised();
+        const bool elevated = (!exit && i == dragged) || motion.raised();
         const float topClipY = elevated ? std::max(clip.y, pageTop()) : clip.y;
         const float bottom = elevated ? clip.y + clip.w : std::min(clip.y + clip.w, l.favoritesBottom + 6.f);
         if (bottom <= topClipY || cell.bottom() + 28.f < topClipY || cell.y - 20.f > bottom) return;
@@ -1277,7 +1310,8 @@ void SafariumApp::drawStartTiles(const ElementContext& ctx, DrawList& out, Rende
         const float size = Metrics::kFavIconSize * scale;
         Rect icon{cell.center().x - size * .5f, cell.y + 4, size, size};
         const float radius = size * 0.33f;
-        const auto& f = favorites_[i];
+        const auto& f = exit ? exit->site : favorites_[i];
+        const ScopedPopoverTransform fade(out, exit ? exit->transform(icon.center()) : PopoverTransform{});
         int layer = elevated ? 2 : 1;
         auto& rects = elevated ? out.uiOverlayRects : out.uiMainRects;
         if (lift > 0.004f) {
@@ -1293,12 +1327,12 @@ void SafariumApp::drawStartTiles(const ElementContext& ctx, DrawList& out, Rende
                                         shadowBlur, shadowOffY, effClip));
         }
         drewFavorites_ = true;
-        const auto pose = i == dragged ? FavoritePose{} : favoriteJiggle_.pose(i);
+        const auto pose = exit ? exit->pose : i == dragged ? FavoritePose{} : favoriteJiggle_.pose(i);
         Rect visual = icon;
         visual.x += pose.offset.x;
         visual.y += pose.offset.y;
         drawDomainIcon(ctx, out, renderer, f.domain, f.monogram, f.brandColor, visual, radius, layer, effClip, alpha, true, pose.angle);
-        if (i == press.source && !press.recent && !press.closedTab && !press.reading && !press.suggestion && !press.middle && !press.dragging && !press.badge && cell.contains(mouse_))
+        if (!exit && i == press.source && !press.recent && !press.closedTab && !press.reading && !press.suggestion && !press.middle && !press.dragging && !press.badge && cell.contains(mouse_))
             rects.push_back(makeRectCmd(ctx, visual, radius, Vec4::rgba(0, 0, 0, dark ? .30f : .22f), {}, 0, {}, 0, 0, effClip));
         drawFavoriteBadge(ctx, out, pose, icon, dark, false, effClip, alpha);
         const Vec4 labelColor = Vec4::rgba(ink.x, ink.y, ink.z, ink.w * alpha);
@@ -1331,6 +1365,7 @@ void SafariumApp::drawStartTiles(const ElementContext& ctx, DrawList& out, Rende
     auto isSettling = [&](int i) {
         return i < int(tileMotion_.size()) && tileMotion_[i].raised();
     };
+    for (auto& exit : startFavoriteExits_) drawTile(exit.index, &exit);
     for (int i = 0; i < drawCount; ++i) if (i != dragged && !isSettling(i)) drawTile(i);
     for (int i = 0; i < drawCount; ++i) if (i != dragged && isSettling(i)) drawTile(i);
     if (dragged >= 0 && dragged < drawCount) drawTile(dragged);

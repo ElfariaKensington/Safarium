@@ -89,11 +89,12 @@ public:
     }
     float progress() const { return amount_.value(); }
     float scale() const { return 1.f + .12f * progress(); }
-    float landingScale(int index) const {
+    float landingProgress(int index) const {
         for (const auto& tab : landings_)
-            if (tab.index == index) return 1.f + .12f * tab.amount.value();
-        return 1.f;
+            if (tab.index == index) return tab.amount.value();
+        return 0.f;
     }
+    float landingScale(int index) const { return 1.f + .12f * landingProgress(index); }
     bool settling() const {
         for (const auto& tab : landings_) if (tab.amount.running()) return true;
         return false;
@@ -309,15 +310,30 @@ inline void drawGlassButtonFace(const lg::ElementContext& ctx, lg::DrawList& out
     }
 }
 
-// A moving tab crosses other labels. Widen the refracting edge of the
-// button glass and keep that sample sharp. The tab's own artwork draws above it.
-inline void drawReorderingTabGlass(const lg::ElementContext& ctx, lg::DrawList& out, lg::Rect card) {
+// The lifted glass has its own refraction, but its tint comes from the
+// resting tab. Keep any existing private-window or custom tint on landing.
+inline void tintDraggedTab(const lg::ElementContext& ctx, lg::GlassCmdGPU& glass, float amount,
+                           lg::Vec4 restingColor) {
+    if (amount <= 0.f) return;
+    if (restingColor.w <= 0.f) restingColor = glass.fillColor;
+    const float alpha = (ctx.darkMode ? .08f : .06f) * amount;
+    restingColor.w = glass.tintColor.w + (1.f - glass.tintColor.w) * alpha;
+    glass.tintColor = restingColor;
+}
+
+// Horizontal tabs sample the neighboring artwork through the lifted glass.
+// Soften that backdrop while keeping the lifted label sharp above it.
+inline void drawReorderingTabGlass(const lg::ElementContext& ctx, lg::DrawList& out, lg::Rect card,
+                                   float tintAmount = 0.f, lg::Vec4 restingColor = {}) {
     if (card.w <= 0 || card.h <= 0) return;
     drawGlassButtonFace(ctx, out, card, {}, true);
     auto& glass = out.glassOverlay.back();
+    tintDraggedTab(ctx, glass, tintAmount, restingColor);
+    // Crossfade the button's white fill into the tint instead of stacking both.
+    glass.fillColor.w *= 1.f - tintAmount;
     glass.refractionAmount = 26.f * ctx.optRefract;
     glass.refractionHeight = .5f * card.h * ctx.optBevel;
-    glass.blurMix = lg::clampf(.14f * ctx.optBlur, 0.f, 1.f);
+    glass.blurMix = lg::clampf(lg::lerpf(.14f, .43f, tintAmount) * ctx.optBlur, 0.f, 1.f);
 }
 
 inline void drawGlassCapsuleButton(const lg::ElementContext& ctx, lg::DrawList& out, lg::Rect r,

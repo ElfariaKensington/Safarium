@@ -5744,6 +5744,7 @@ WebTabCallbacks SafariumApp::callbacksForTab(uint64_t sid) {
             pages.insert(pages.begin(), RecentVisit::Page{tab.title.empty() ? host : tab.title, tab.address, 0, "Just now"});
             recents_.insert(recents_.begin(), RecentVisit{tab.address, host, tab.title, "Just now", 0x007AFF, std::move(pages)});
             if (recents_.size() > 4) recents_.resize(4);
+            startRecentDetail_.historyLoaded = addressRecentDetail_.historyLoaded = false;
             return;
         }
         activeHistoryStore().recordVisit(tab.address, tab.title);
@@ -6755,9 +6756,8 @@ int SafariumApp::singleTabDropIndex(Vec2 point, bool pinned) const {
 void SafariumApp::setExternalTabDrop(int index, bool pinned, const BrowserTab* ghostTab, Vec2 localPointer) {
     if (railWidth_ > 0) {
         verticalRail_.setExternalDrop(index);
-    } else if (stripHeight_ > 0) {
-        separateStrip_.setExternalDrop(index);
     } else {
+        if (stripHeight_ > 0) separateStrip_.setExternalDrop(index);
         bar_.setExternalDrop(index, pinned, ghostTab, localPointer);
     }
     wakeDisplay();
@@ -6846,7 +6846,8 @@ void SafariumApp::syncCrossWindowTabDrag() {
             hoveredDropTarget_->clearExternalTabDrop(true);
         hoveredDropTarget_ = target;
         target->setExternalTabDrop(targetIndex, pinned, &bar_.tabs[dragIndex], localPt);
-        bar_.setExternalDropHidden(true);
+        // Keep the floating preview until the destination can draw its own tab.
+        bar_.setExternalDropHidden(target->externalTabDropSlotRect().w > 10.f && target->railWidth_ == 0);
     } else {
         clearHoveredDropTarget(true);
         bar_.setExternalDropHidden(false);
@@ -6896,6 +6897,17 @@ void SafariumApp::transferTabToWindow(int index, SafariumApp& target, int target
     const auto targetPreVertical = target.verticalRail_.currentVisualY();
     const Rect targetGapSlot = target.externalTabDropSlotRect();
     const Rect sourcePreview = bar_.detachedPreviewAt(localDropPoint);
+    // Once the destination is displaying the lifted tab, land from that
+    // position instead of flashing back to the thumbnail under the cursor.
+    Rect liftedSlot{};
+    if (targetGapSlot.w > 10.f && target.railWidth_ == 0) {
+        const Rect strip = target.stripHeight_ > 0
+            ? Rect{target.currentSidebarVisibleW() + SeparateStrip::kHorizontalInset, targetGapSlot.y,
+                   target.vpW_ - target.currentSidebarVisibleW() - 2 * SeparateStrip::kHorizontalInset, targetGapSlot.h}
+            : target.bar_.visualTrackRect();
+        liftedSlot = targetGapSlot;
+        liftedSlot.x = clampf(localDropPoint.x - liftedSlot.w * .5f, strip.x, std::max(strip.x, strip.right() - liftedSlot.w));
+    }
     target.clearExternalTabDrop(false);
     if (hoveredDropTarget_ == &target) hoveredDropTarget_ = nullptr;
 
@@ -6977,10 +6989,16 @@ void SafariumApp::transferTabToWindow(int index, SafariumApp& target, int target
         target.verticalRail_.beginDropReflow(targetPreVertical, targetIndex, incomingY);
     } else if (target.stripHeight_ > 0) {
         const Rect finalSep = target.separateStrip_.tabRect(targetIndex);
-        const Rect incoming = hasPreview ? sourcePreview : Rect{dropRect.x, dropRect.y, dropRect.w, finalSep.h};
-        target.separateStrip_.beginDropReflow(targetPreSeparate, targetIndex, incoming);
+        auto prior = targetPreSeparate;
+        if (prior.empty() && target.bar_.tabs.size() == 2) {
+            // A one-tab Separate window had no strip before this drop.
+            prior.push_back(target.separateStrip_.tabRect(1 - targetIndex));
+        }
+        const Rect incoming = liftedSlot.w > 0 ? liftedSlot : hasPreview ? sourcePreview : finalSep;
+        target.separateStrip_.beginDropReflow(std::move(prior), targetIndex, incoming);
     } else {
-        target.bar_.beginDropReflow(targetPreCompact, targetIndex, hasPreview ? sourcePreview.inset(-3.f) : dropRect);
+        const Rect incoming = liftedSlot.w > 0 ? liftedSlot : hasPreview ? sourcePreview.inset(-3.f) : dropRect;
+        target.bar_.beginDropReflow(targetPreCompact, targetIndex, incoming);
     }
     target.requestImmediateFrame({.waitForCompletion = true});
     target.activateWindow();
@@ -8351,8 +8369,10 @@ void SafariumApp::syncStoresToUi() {
         if (std::none_of(recents_.begin(), recents_.end(),
                          [&](const auto& visit) { return visit.domain == detail.domain; }))
             closeRecentDetail(panel, true);
-        else
+        else {
+            detail.historyLoaded = false;
             refreshRecentDetailPages(detail);
+        }
     }
     // Sync Favorites, Reading List & Bookmarks strictly from BookmarksStore
     touchIconsDirty_ = true;
@@ -8369,6 +8389,10 @@ void SafariumApp::syncStoresToUi() {
         // The same URL can occupy the same index in both folders. Retire
         // gestures and editors from the previous grid before replacing it.
         favoritesFolder_ = std::move(activeFavFolder);
+        startFavoriteExits_.clear();
+        addressFavoriteExits_.clear();
+        tileMotion_.clear();
+        addressTileMotion_.clear();
         startPress_ = {};
         addressFavPress_ = {};
         pressedFavorite_ = FavoriteTarget::None;
@@ -10861,6 +10885,11 @@ void SafariumApp::tick(float dt) {
 #endif
     favoriteJiggle_.set(startOption_, prefersReducedMotion());
     favoriteJiggle_.tick(dt);
+    for (auto* exits : {&startFavoriteExits_, &addressFavoriteExits_}) {
+        if (prefersReducedMotion()) exits->clear();
+        for (auto& exit : *exits) exit.opacity.tick(dt);
+        std::erase_if(*exits, [](const FavoriteExit& exit) { return !exit.opacity.running(); });
+    }
     for (auto* grid : {&tileMotion_, &addressTileMotion_}) {
         for (auto& motion : *grid) {
             if (prefersReducedMotion()) {
@@ -12844,7 +12873,9 @@ size_t SafariumApp::addressFavoriteCount() const {
 }
 
 float SafariumApp::addressFavoritesRows() const {
-    const float rows = float((addressFavoriteCount() + 5) / 6);
+    int count = int(addressFavoriteCount());
+    for (const auto& exit : addressFavoriteExits_) count = std::max(count, exit.previousCount);
+    const float rows = float((count + 5) / 6);
     const float collapsed = std::min(2.f, rows);
     return collapsed + (rows - collapsed) * addressPopoverExpand_.value;
 }
@@ -12857,7 +12888,7 @@ void SafariumApp::updateAddressFavoritesHeight() {
     const float contentW = std::max(120.f, bar_.addressPanel().w - 76.f);
     const float iconSz = std::min(66.f, (contentW - 40.f) / 6.f);
     const float rowStep = iconSz + 38.f;
-    float height = addressFavoriteCount() == 0 ? 30.f : 70.f + addressFavoritesRows() * rowStep + 10.f;
+    float height = addressFavoriteCount() == 0 && addressFavoriteExits_.empty() ? 30.f : 70.f + addressFavoritesRows() * rowStep + 10.f;
     if (!recents_.empty()) height += 216.f;
     const auto reading = addressReadingList();
     const size_t rlCount = std::min<size_t>(6, reading.size());
@@ -13527,7 +13558,7 @@ void SafariumApp::drawAddressPanelContent(const ElementContext& ctx, DrawList& o
     const Vec4 cardSubInk = dark ? Vec4::rgba(1.f, 1.f, 1.f, 0.64f) : Vec4::hex(0x7A7D82);
     Vec4 showAllBlue = dark ? Vec4::rgba(0.25f, 0.61f, 1.0f, 0.96f) : Vec4::hex(0x007AFF);
 
-    if (addressFavoriteCount() != 0) {
+    if (addressFavoriteCount() != 0 || !addressFavoriteExits_.empty()) {
         putTextCmd(ctx, out, "Favorites", box.x + sidePad, y + 11.0f, 19.5f, FontWeight::Bold, headerInk, 0, 2, boxClip);
         if (addressFavoriteCount() > 12) {
             if (pressed(2, 0, {box.right() - sidePad - 96.f, y - 2.f, 96.f, 26.f}))
@@ -13554,14 +13585,14 @@ void SafariumApp::drawAddressPanelContent(const ElementContext& ctx, DrawList& o
         }
         const int visibleCount = (expT > 0.02f || dragged >= 0 || anySettling) ? totalFavs : std::min(12, totalFavs);
         const float maxLabelW = iconSz + 10.0f;
-        auto drawFavTile = [&](int i) {
+        auto drawFavTile = [&](int i, FavoriteExit* exit = nullptr) {
             int slot = i;
             if (dragged >= 0) {
                 if (i > dragged && i <= addressFavPress_.target) --slot;
                 if (i < dragged && i >= addressFavPress_.target) ++slot;
             }
             const int row = slot / cols, col = slot % cols;
-            auto& motion = addressTileMotion_[i];
+            auto& motion = exit ? exit->motion : addressTileMotion_[i];
             const float liftTarget = (i == dragged) ? 1.0f : 0.0f;
             if (!motion.lift.initialized) motion.lift.snap(liftTarget);
             else if (std::abs(motion.lift.target - liftTarget) > 0.001f)
@@ -13572,6 +13603,7 @@ void SafariumApp::drawAddressPanelContent(const ElementContext& ctx, DrawList& o
             // The panel can resize while the field stays focused. Ease the
             // reorder in grid slots, then use this frame's pitch for drawing.
             auto place = [&](TimedFloat& axis, int target, float step, float cursor) {
+                if (exit) return axis.value * step;
                 if (i == dragged) axis.snap(cursor / step);
                 else if (ctx.reducedMotion) axis.snap(float(target));
                 else if (!axis.initialized || axis.target != float(target)) axis.animateTo(float(target), .22f);
@@ -13583,6 +13615,7 @@ void SafariumApp::drawAddressPanelContent(const ElementContext& ctx, DrawList& o
                 iconSz,
                 iconSz
             };
+            const ScopedPopoverTransform fade(out, exit ? exit->transform(icoR.center()) : PopoverTransform{});
             if (lift > 0.004f) {
                 const float sScale = iconSz / Metrics::kFavIconSize;
                 const float inset = 5.0f * sScale;
@@ -13599,13 +13632,14 @@ void SafariumApp::drawAddressPanelContent(const ElementContext& ctx, DrawList& o
             if (i != dragged && !motion.raised()) tileClip.w = std::min(tileClip.w, gridBottom - tileClip.y);
             if (tileClip.w <= 0 || icoR.bottom() + 28.f < tileClip.y || icoR.y - 10.f > tileClip.y + tileClip.w) return;
             drewFavorites_ = true;
-            const auto pose = i == dragged ? FavoritePose{} : favoriteJiggle_.pose(i);
+            const auto& favorite = exit ? exit->site : favorites_[i];
+            const auto pose = exit ? exit->pose : i == dragged ? FavoritePose{} : favoriteJiggle_.pose(i);
             Rect visual = icoR;
             visual.x += pose.offset.x;
             visual.y += pose.offset.y;
-            drawDomainIcon(ctx, out, *rendererRef_, favorites_[i].domain, favorites_[i].monogram,
-                           favorites_[i].brandColor, visual, iconR, 2, tileClip, rowAlpha, true, pose.angle);
-            if (i == addressFavPress_.source && !addressFavPress_.middle && !addressFavPress_.dragging &&
+            drawDomainIcon(ctx, out, *rendererRef_, favorite.domain, favorite.monogram,
+                           favorite.brandColor, visual, iconR, 2, tileClip, rowAlpha, true, pose.angle);
+            if (!exit && i == addressFavPress_.source && !addressFavPress_.middle && !addressFavPress_.dragging &&
                 !addressFavPress_.badge && Rect{icoR.x, icoR.y, iconSz, iconSz + 28.f}.contains(mouse_)) {
                 out.uiOverlayRects.push_back(makeRectCmd(ctx, visual, iconR,
                     Vec4::rgba(0, 0, 0, dark ? .30f : .22f), {}, 0, {}, 0, 0, tileClip));
@@ -13615,7 +13649,7 @@ void SafariumApp::drawAddressPanelContent(const ElementContext& ctx, DrawList& o
             ink.w *= rowAlpha;
             constexpr float kFavFontPt = 10.75f;
             constexpr FontWeight kFavFontWeight = FontWeight::Regular;
-            const std::string full = favorites_[i].fullTitle();
+            const std::string full = favorite.fullTitle();
             auto emitLabel = [&](const std::string& txt, float ly) {
                 putTextCmd(ctx, out, txt, icoR.center().x, ly, kFavFontPt, kFavFontWeight, ink, 1, 2, tileClip);
                 out.texts.back().toolbarCoverage = true;
@@ -13644,6 +13678,7 @@ void SafariumApp::drawAddressPanelContent(const ElementContext& ctx, DrawList& o
         auto isFavSettling = [&](int i) {
             return i < int(addressTileMotion_.size()) && addressTileMotion_[i].raised();
         };
+        for (auto& exit : addressFavoriteExits_) drawFavTile(exit.index, &exit);
         for (int i = 0; i < visibleCount; ++i) if (i != dragged && !isFavSettling(i)) drawFavTile(i);
         for (int i = 0; i < visibleCount; ++i) if (i != dragged && isFavSettling(i)) drawFavTile(i);
         if (dragged >= 0 && dragged < visibleCount) drawFavTile(dragged);
@@ -13785,7 +13820,7 @@ void SafariumApp::handleAddressPanelInput(const InputEvent& ev, Rect box) {
     const int totalFavs = (int)addressFavoriteCount();
     const int visibleCount = (addressPopoverShowAll_ || addressFavPress_.dragging) ? totalFavs : std::min(12, totalFavs);
     const float gridBottom = gridY + addressFavoritesRows() * rowStep;
-    const float below = totalFavs == 0 ? topY : gridBottom + 10.f;
+    const float below = totalFavs == 0 && addressFavoriteExits_.empty() ? topY : gridBottom + 10.f;
     const float ry = below + 38.f;
     const float cardGap = 14.0f;
     const float cardW = std::min(226.0f, (contentW - cardGap) * 0.5f);
@@ -13853,7 +13888,7 @@ void SafariumApp::handleAddressPanelInput(const InputEvent& ev, Rect box) {
             } else if (favoriteAtPoint() != index) {
                 return;
             } else if (press.badge) {
-                if (badgeHit(index) && bookmarksStore_.deleteFavorite(index, press.url, favoritesFolder_)) savedPagesChanged();
+                if (badgeHit(index)) removeFavorite(index, press.url, true);
             } else if (Rect{favRect(index).x, favRect(index).y, iconSz, iconSz + 28.f}.contains(p)) {
                 bar_.input(InputEvent::signal(InputEvent::Cancel));
                 std::string targetUrl = press.url.empty() ? ("https://www." + favorites_[index].domain) : press.url;
@@ -17679,7 +17714,8 @@ void SafariumApp::updateDisplayIdleState() {
            overviewEnterUnderlayHoldFrames_ > 0 || overviewExitCoverFrames_ > 0 ||
            (overviewReflowElapsed_ < overviewReflowDuration_ - 1e-4f) || !overviewClosingGhosts_.empty() ||
            findBarHiding_ || (findBarOpen_ && findBarElapsed_ < 0.17f - 1e-4f);
-    busy = busy || (drewFavorites_ && favoriteJiggle_.active()) || tfActive(darkMix_) || tfActive(startFavoritesExpansion_) ||
+    busy = busy || !startFavoriteExits_.empty() || !addressFavoriteExits_.empty() ||
+           (drewFavorites_ && favoriteJiggle_.active()) || tfActive(darkMix_) || tfActive(startFavoritesExpansion_) ||
            tfActive(addressPopoverExpand_) || tfActive(settingsPaneOpacity_) || tfActive(linkOpacity_) ||
            tfActive(privateLockEntrance_) || tfActive(privateLockExit_);
     if (!busy) {

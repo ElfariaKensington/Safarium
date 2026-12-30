@@ -50,28 +50,15 @@ std::vector<std::string> wrap(Renderer& renderer,std::string value,float width,f
     return lines;
 }
 bool nonempty(const std::string& text){return text.find_first_not_of(" \t\r\n")!=std::string::npos;}
-// Shared light appearance for home, suggestion and custom fields.
-constexpr float kDescribeFocusHaloW = 2.75f;
-inline Vec4 describeFocusHaloColor() { return Vec4::rgba(0.51f, 0.70f, 1.f, 0.46f); }
-inline Vec4 describeFocusBorderColor() { return Vec4::rgba(0.44f, 0.61f, 0.87f, 0.33f); }
-inline Vec4 describeCaretColor() { return Vec4::rgba(0.00f, 0.48f, 1.00f, 1.00f); }
-void styleDescribePillField(PromptField& field, float hoverAmt, float ringAmt, float dimAmt) {
+void styleDescribeInputField(PromptField& field) {
     field.setEnabled(true);
-    const float idle = lerpf(0.045f, 0.055f, clampf(hoverAmt, 0.f, 1.f));
-    field.config.fillColor = Vec4::rgba(0.f, 0.f, 0.f, idle * (1.f - clampf(ringAmt, 0.f, 1.f)));
-    Vec4 border = describeFocusBorderColor();
-    border.w *= clampf(ringAmt, 0.f, 1.f);
-    field.config.borderColor = border;
-    field.config.borderWidth = ringAmt > 0.005f ? 0.9f : 0.f;
-    field.config.focusBorderColor = border;
-    field.config.focusBorderWidth = ringAmt > 0.005f ? 0.9f : 0.f;
-    field.config.focusHaloWidth = 0.f;
-    field.config.focusHaloColor = describeFocusHaloColor();
-    field.config.caretColor = describeCaretColor();
-    field.config.showFocusRing = false;
-    field.config.textColor = lerp4(Vec4::hex(0x262626),
-                                   Vec4::rgba(0.36f, 0.36f, 0.36f, 1.f), clampf(dimAmt, 0.f, 1.f));
-    field.config.placeholderColor = Vec4::rgba(0.50f, 0.50f, 0.50f, 1.f);
+    prompt_style::configureSurface(field);
+}
+void styleDescribeSuggestionField(PromptField& field, float dimAmt) {
+    field.setEnabled(true);
+    const Vec4 textCol = lerp4(prompt_style::textColor(),
+                               Vec4::rgba(0.36f, 0.36f, 0.36f, 1.f), clampf(dimAmt, 0.f, 1.f));
+    prompt_style::configureSurface(field, textCol);
 }
 const Image& describedOrangeBadgeImage() {
     static Image badge;
@@ -129,12 +116,12 @@ void SafariumApp::openDescribePanel() {
     describeScreenAnim_.snap(0.f);
     describeDetailScroll_.scrollTo({});
     describeHomeHover_={};describePillRing_={};describePillDim_={};describePillHover_={};describeRevealField_=false;
-    describeHomeFocus_=0.f;describeNextReady_=0.f;describeBackHover_=0.f;describeBuildAnim_=0.f;
+    describeHomeFocus_=0.f;describeSubmittedFocus_=0.f;describeNextReady_=0.f;describeBackHover_=0.f;describeBuildAnim_=0.f;
     describeSubmitted_=false;describeError_.clear();describeExamples_.clear();
     describePrompt_.setValue("");
     describePrompt_.blur();
     for(auto& f:describeExampleFields_){f.setValue("");f.blur();}
-    styleDescribePillField(describePrompt_, 0.f, 0.f, 0.f);
+    styleDescribeInputField(describePrompt_);
     describePrompt_.placeholder="Describe something else…";
     describeSheet_.size={382,590};
     describeSheet_.drawGlassBacking=false;
@@ -498,7 +485,7 @@ bool SafariumApp::describePanelInput(const InputEvent& e) {
             blurAll();
             for(size_t i=0;i<describeExampleFields_.size();++i) {
                 describeExampleFields_[i].setValue(i<describeExamples_.size()?describeExamples_[i]:"");
-                styleDescribePillField(describeExampleFields_[i], 0.f, 0.f, 0.f);
+                styleDescribeSuggestionField(describeExampleFields_[i], 0.f);
             }
             if(prefersReducedMotion()) describeScreenAnim_.snap(1.f);
             else describeScreenAnim_.target=1.f;
@@ -576,25 +563,27 @@ void SafariumApp::tickDescribePanel(float dt) {
         activeTarget = -1;
     }
 
-    // Animate the field fill and border. The outer ring follows keyboard focus immediately.
+    // Animate field focus enter/exit transitions identically to Notify Me's prompt field.
     for (size_t i = 0; i < 4; ++i) {
         const float homeHov = (!describeSubmitted_ && describeCategory_ < 0 && describeCategoryRects_[i].contains(mouse_)) ? 1.f : 0.f;
         stepDescribeEase(describeHomeHover_[i], homeHov, 0.12f, dt, reduced);
 
-        const float ringTgt = (!describeSubmitted_ && describeCategory_ >= 0 && activeTarget == int(i)) ? 1.f : 0.f;
+        const bool pillFocused = !describeSubmitted_ && describeCategory_ >= 0 && describeExampleFields_[i].state().focused;
         const float dimTgt = (!describeSubmitted_ && describeCategory_ >= 0 && activeTarget >= 0 && activeTarget < 4 && activeTarget != int(i)) ? 1.f : 0.f;
         const float pillHov = (!describeSubmitted_ && describeCategory_ >= 0 && describeExampleRects_[i].contains(mouse_)) ? 1.f : 0.f;
-        stepDescribeEase(describePillRing_[i], ringTgt, 0.15f, dt, reduced);
+        prompt_style::stepFocusTransition(describePillRing_[i], pillFocused, dt, reduced);
         stepDescribeEase(describePillDim_[i], dimTgt, 0.15f, dt, reduced);
         stepDescribeEase(describePillHover_[i], pillHov, 0.12f, dt, reduced);
     }
-    const float customRingTgt = (!describeSubmitted_ && describeCategory_ >= 0 && activeTarget == 4) ? 1.f : 0.f;
+    const bool customFocused = !describeSubmitted_ && describeCategory_ >= 0 && describePrompt_.state().focused;
     const float customHovTgt = (!describeSubmitted_ && describeCategory_ >= 0 && describePrompt_.frame.inset(-2.5f).contains(mouse_)) ? 1.f : 0.f;
-    stepDescribeEase(describePillRing_[4], customRingTgt, 0.15f, dt, reduced);
+    prompt_style::stepFocusTransition(describePillRing_[4], customFocused, dt, reduced);
     stepDescribeEase(describePillHover_[4], customHovTgt, 0.12f, dt, reduced);
 
-    const float homeFocusTgt = (!describeSubmitted_ && describeCategory_ < 0 && describePrompt_.state().focused) ? 1.f : 0.f;
-    stepDescribeEase(describeHomeFocus_, homeFocusTgt, 0.15f, dt, reduced);
+    const bool homeFocused = !describeSubmitted_ && describeCategory_ < 0 && describePrompt_.state().focused;
+    prompt_style::stepFocusTransition(describeHomeFocus_, homeFocused, dt, reduced);
+    const bool submittedFocused = describeSubmitted_ && !describedGeneration_ && describePrompt_.state().focused;
+    prompt_style::stepFocusTransition(describeSubmittedFocus_, submittedFocused, dt, reduced);
     const float backHovTgt = (!describedGeneration_ && describeBack_.w > 0.f && describeBack_.contains(mouse_)) ? 1.f : 0.f;
     stepDescribeEase(describeBackHover_, backHovTgt, 0.12f, dt, reduced);
     stepDescribeEase(describeBuildAnim_, describeSubmitted_ ? 1.f : 0.f, 0.18f, dt, reduced);
@@ -621,7 +610,7 @@ bool SafariumApp::describePanelAnimating() const {
     for (float v : describePillRing_) if (inFlight(v)) return true;
     for (float v : describePillDim_) if (inFlight(v)) return true;
     for (float v : describePillHover_) if (inFlight(v)) return true;
-    if (inFlight(describeHomeFocus_) || inFlight(describeNextReady_) ||
+    if (inFlight(describeHomeFocus_) || inFlight(describeSubmittedFocus_) || inFlight(describeNextReady_) ||
         inFlight(describeBackHover_) || inFlight(describeBuildAnim_)) return true;
     if (describeDetailScroll_.animating()) return true;
     return false;
@@ -630,7 +619,6 @@ bool SafariumApp::describePanelAnimating() const {
 void SafariumApp::drawDescribePanel(const ElementContext& ctx,DrawList& out,Renderer& renderer) {
     if(!describeSheet_.isRendered())return;
     auto light=ctx;light.darkMode=false;
-    auto tc=makeThemeColors(false);
     describeSheet_.margin=std::max(8.f,std::min(52.f,(ctx.vpH-describeSheet_.size.y)*.5f));
     describeSheet_.content=[&](const ElementContext& c,DrawList& dl,Rect r,ControlState){
         const auto ink=Vec4::rgba(0.10f,0.10f,0.10f,1.f),secondary=Vec4::rgba(0.38f,0.38f,0.38f,1.f);
@@ -650,9 +638,6 @@ void SafariumApp::drawDescribePanel(const ElementContext& ctx,DrawList& out,Rend
             fill(br, br.h * 0.5f, Vec4::rgba(0.f, 0.f, 0.f, fillA), Vec4::rgba(0.f, 0.f, 0.f, 0.11f), 1.f);
             text("sf:chevron.left", br.center().x, br.center().y, 13.5f, FontWeight::Semibold,
                  disabled ? Vec4::rgba(0.f, 0.f, 0.f, 0.28f) : Vec4::rgba(0.14f, 0.14f, 0.14f, 1.f), 1);
-        };
-        auto drawFocusCapsule = [&](Rect outer, const PromptField& field) {
-            if (field.state().focused) fill(outer, 20.f, {}, describeFocusHaloColor(), kDescribeFocusHaloW);
         };
         // Clips and fades every rect, text, and glass command in an animated slide layer
         // strictly to the sheet content viewport [contentClip] (exact SwiftUI .clipped()).
@@ -717,20 +702,15 @@ void SafariumApp::drawDescribePanel(const ElementContext& ctx,DrawList& out,Rend
             drawSwiftBackButton(describeBack_, describedGeneration_ != nullptr);
             text("Describe an Extension",r.center().x,r.y+38.f,13.5f,FontWeight::Semibold,ink,1);
             const float buildFieldH = describePrompt_.fitHeight(c, renderer, r.w - 44.f, 6);
-            Rect fieldBox{r.x+22.f,r.y+72.f,r.w-44.f,buildFieldH};
-            describePrompt_.config.fillColor=Vec4::rgba(0.f,0.f,0.f,0.035f);
-            describePrompt_.config.borderColor=Vec4::rgba(0.f,0.f,0.f,0.11f);
-            describePrompt_.config.borderWidth=1.f;
-            describePrompt_.config.focusBorderColor=Vec4::rgba(tc.accentBlue.x,tc.accentBlue.y,tc.accentBlue.z,0.55f);
-            describePrompt_.config.focusBorderWidth=2.f;
-            describePrompt_.config.focusHaloWidth=0.f;
-            describePrompt_.config.showFocusRing=false;
-            describePrompt_.config.caretColor=describeCaretColor();
-            describePrompt_.config.textColor=Vec4::rgba(0.11f,0.11f,0.11f,1.f);
-            describePrompt_.frame=fieldBox;
-            describePrompt_.placeholder="Description";
+            Rect outer{r.x + 19.5f, r.y + 69.5f, r.w - 39.f, 5.f + buildFieldH};
+            Rect fieldBox = outer.inset(prompt_style::kOuterInset);
+            prompt_style::configureSurface(describePrompt_);
+            prompt_style::drawPillSurface(c, dl, outer, describeSubmittedFocus_,
+                                          describePrompt_.config.cornerRadius, clipR);
+            describePrompt_.frame = fieldBox;
+            describePrompt_.placeholder = "Description";
             describePrompt_.setEnabled(!describedGeneration_);
-            describePrompt_.draw(c,dl,renderer);
+            describePrompt_.draw(c, dl, renderer);
             ready=!describedGeneration_&&nonempty(describePrompt_.value());
             if(describedGeneration_){
                 const float cx = r.center().x, cy = (fieldBox.bottom() + footerTop) * 0.5f;
@@ -800,18 +780,18 @@ void SafariumApp::drawDescribePanel(const ElementContext& ctx,DrawList& out,Rend
                 Rect outer{r.x+25.5f+dx,y+8.f,r.w-51.f,promptH};
                 if(describeCategory_<0) {
                     const float focusAmt = clampf(describeHomeFocus_, 0.f, 1.f);
-                    const bool hov = outer.contains(c.mouse);
-                    styleDescribePillField(describePrompt_, hov ? 1.f : 0.f, focusAmt, 0.f);
-                    describePrompt_.frame=outer.inset(2.5f);
-                    describePrompt_.placeholder="Describe something else…";
-                    drawFocusCapsule(outer, describePrompt_);
-                    describePrompt_.draw(c,dl,renderer);
-                    ready=!describedGeneration_&&nonempty(describePrompt_.value());
+                    styleDescribeInputField(describePrompt_);
+                    prompt_style::drawPillSurface(c, dl, outer, focusAmt, describePrompt_.config.cornerRadius, clipR);
+                    describePrompt_.frame = outer.inset(prompt_style::kOuterInset);
+                    describePrompt_.placeholder = "Describe something else…";
+                    describePrompt_.draw(c, dl, renderer);
+                    ready = !describedGeneration_ && nonempty(describePrompt_.value());
                 } else {
                     // Static outgoing pill shell while Detail owns describePrompt_.
-                    Rect inner = outer.inset(2.5f);
-                    fill(inner, inner.h * 0.5f, Vec4::rgba(0.f,0.f,0.f,0.045f));
-                    text("Describe something else…", inner.x + 15.f, inner.center().y, 13.5f, FontWeight::Regular, Vec4::rgba(0.50f,0.50f,0.50f,1.f));
+                    prompt_style::drawPillSurface(c, dl, outer, 0.f, describePrompt_.config.cornerRadius, clipR);
+                    Rect inner = outer.inset(prompt_style::kOuterInset);
+                    text("Describe something else…", inner.x + describePrompt_.config.padX, inner.center().y,
+                         13.5f, FontWeight::Regular, prompt_style::placeholderColor());
                 }
                 finalizeSlideLayer(r0, t0, g0, homeAlpha);
             }
@@ -861,9 +841,6 @@ void SafariumApp::drawDescribePanel(const ElementContext& ctx,DrawList& out,Rend
                     auto sText = [&](const std::string& value, float tx, float ty, float size, FontWeight weight, Vec4 color, int align = 0) {
                         putTextCmd(c, dl, value, tx, ty, size, weight, color, align, 2, scrollClip);
                     };
-                    auto sFill = [&](Rect rect, float radius, Vec4 color, Vec4 border = {}, float stroke = 0.f) {
-                        dl.uiOverlayRects.push_back(makeRectCmd(c, rect, radius, color, border, stroke, {}, 0, 0, scrollClip));
-                    };
                     float x = body.x + 28.f, y = body.y + 14.f;
                     sText(category.symbol, x + 18.f, y + 18.f, 36.f, FontWeight::Medium, category.color, 1);
                     sText(category.title, x, y + 58.f, 23.f, FontWeight::Bold, ink);
@@ -883,24 +860,30 @@ void SafariumApp::drawDescribePanel(const ElementContext& ctx,DrawList& out,Rend
                         const float ringAmt = clampf(describePillRing_[i], 0.f, 1.f);
                         const float dimAmt = clampf(describePillDim_[i], 0.f, 1.f);
                         const float hovAmt = clampf(describePillHover_[i], 0.f, 1.f);
-                        styleDescribePillField(field, hovAmt, ringAmt, dimAmt);
-                        field.frame = outer.inset(2.5f);
-                        drawFocusCapsule(outer, field);
+                        // Opaque equivalent of the 4.5%..5.5% suggestion tint on the 0.985 sheet,
+                        // so the enter/exit focus transition interpolates cleanly into #fafafa.
+                        const float idleGray = lerpf(0.941f, 0.931f, hovAmt);
+                        const Vec4 idleFill = Vec4::rgba(idleGray, idleGray, idleGray, 1.f);
+                        const Vec4 idleBorder = Vec4::rgba(0.44f, 0.61f, 0.87f, 0.f);
+                        styleDescribeSuggestionField(field, dimAmt);
+                        prompt_style::drawPillSurface(c, dl, outer, ringAmt, field.config.cornerRadius,
+                                                      scrollClip, idleFill, idleBorder);
+                        field.frame = outer.inset(prompt_style::kOuterInset);
                         field.draw(c, dl, renderer);
                     }
                     Rect outer = fieldRect(4);
                     if (describeCategory_ >= 0) {
                         const float customRing = clampf(describePillRing_[4], 0.f, 1.f);
-                        const float customHov = clampf(describePillHover_[4], 0.f, 1.f);
-                        styleDescribePillField(describePrompt_, customHov, customRing, 0.f);
-                        describePrompt_.frame = outer.inset(2.5f);
+                        styleDescribeInputField(describePrompt_);
+                        prompt_style::drawPillSurface(c, dl, outer, customRing, describePrompt_.config.cornerRadius, scrollClip);
+                        describePrompt_.frame = outer.inset(prompt_style::kOuterInset);
                         describePrompt_.placeholder = "Describe something else…";
-                        drawFocusCapsule(outer, describePrompt_);
                         describePrompt_.draw(c, dl, renderer);
                     } else {
-                        Rect inner = outer.inset(2.5f);
-                        sFill(inner, inner.h * 0.5f, Vec4::rgba(0.f,0.f,0.f,0.045f));
-                        sText("Describe something else…", inner.x + 15.f, inner.center().y, 13.5f, FontWeight::Regular, Vec4::rgba(0.50f,0.50f,0.50f,1.f));
+                        prompt_style::drawPillSurface(c, dl, outer, 0.f, describePrompt_.config.cornerRadius, scrollClip);
+                        Rect inner = outer.inset(prompt_style::kOuterInset);
+                        sText("Describe something else…", inner.x + describePrompt_.config.padX, inner.center().y,
+                              13.5f, FontWeight::Regular, prompt_style::placeholderColor());
                     }
                 };
                 describeDetailScroll_.draw(c, dl);

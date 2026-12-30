@@ -2,6 +2,7 @@
 
 #include "safarium_app.hpp"
 #include <cmath>
+#include <ctime>
 #include <filesystem>
 #include <iostream>
 
@@ -77,6 +78,37 @@ inline int exerciseRecentDetails(const std::filesystem::path& dir) {
             key(KeyCode::Return);
             if (label("Couldn’t Save Tabs", true).x >= 0 || app.createTabGroup("Books") != 1 ||
                 !app.tabGroupStore().removeGroup(1)) return fail("Group save error did not allow a retry");
+        }
+        // A deep scroll should cost about as many draw commands as the first screen.
+        {
+            std::vector<HistoryEntry> pages;
+            const double now = double(std::time(nullptr));
+            for (int i = 0; i < 300; ++i) {
+                const auto n = std::to_string(i);
+                pages.push_back({"https://long.example/" + n, "Row " + n + " " + std::string(120, 'a'), 1, now - i});
+            }
+            if (!history.mergeImported(pages)) return fail("Could not seed a large topic");
+            app.syncStoresToUi();
+            settle();
+            click(label("300 Pages"));
+            auto checkRows = [&](bool top) {
+                int count = 0;
+                bool first = false;
+                for (const auto& t : frame.texts) {
+                    if (t.tier != 0 || !t.text.starts_with("Row ")) continue;
+                    ++count;
+                    first |= t.text.starts_with("Row 0 ");
+                    if (!t.text.ends_with("…")) return false;
+                }
+                return count > 0 && count <= 18 && first == top;
+            };
+            if (!checkRows(true)) return fail("Large topic rendered offscreen rows at the top");
+            scroll({450, 480}, -1800);
+            if (!checkRows(false)) return fail("Deep scroll did not update the visible topic rows");
+            key(KeyCode::Escape);
+            if (history.clearSince(0) != 300) return fail("Could not clear the large topic");
+            app.syncStoresToUi();
+            settle();
         }
         auto seed = [&] {
             history.recordVisit("https://books.example/one", "First chapter");

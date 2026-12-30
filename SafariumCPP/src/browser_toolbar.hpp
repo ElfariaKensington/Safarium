@@ -209,6 +209,10 @@ class BrowserToolbar {
     // Paint optional host content inside the detached tab card on the overlay tier.
     std::function<void(const lg::ElementContext &, lg::DrawList &, int, lg::Rect)> drawDragPreview;
     void drawSingleTabDragPreview(const lg::ElementContext&, lg::DrawList&, lg::Renderer&, int index, lg::Vec2 pointer);
+    using DragFace = std::function<void(lg::DrawList&, lg::Rect)>;
+    void drawDetachedTab(const lg::ElementContext&, lg::DrawList&, lg::Renderer&, int index, lg::Vec2 pointer,
+                         lg::Rect card, float morph, float lift, const DragFace& drawFace = {});
+    void drawExternalTab(const lg::ElementContext&, lg::DrawList&, lg::Renderer&, lg::Rect track, lg::Rect slot);
     // The host can place live glass between a native page and the overlay text.
     std::function<bool(lg::Rect, bool dark)> showPreviewGlass;
     // Paint the top-anchored snapshot, clipped above the footer.
@@ -420,10 +424,16 @@ class BrowserToolbar {
     float switchTime_ = 0;
     std::vector<lg::Rect> previousSlots_;
     void beginSwitch(int i);
+    friend class SeparateStrip;
+    // The horizontal layouts share one lifted tab and cross-window preview.
+    lg::Vec4 restingTabColor_{};
+    void rememberTabColor(const lg::GlassCmdGPU& tab) {
+        restingTabColor_ = tab.tintColor.w > 0.f ? tab.tintColor : tab.fillColor;
+    }
     GlassDragLift reorderLift_;
     lg::TabDrag drag_;
     std::vector<lg::Rect> dragSlots_, reorderSlots_;
-    std::vector<float> dragStartWidths_;
+    std::vector<float> dragStartWidths_, dragVelocities_;
     std::vector<lg::Rect> detachSlots_;
     lg::Rect dragPreHome_{};
     lg::Rect dragTargetHome_{};
@@ -452,7 +462,8 @@ class BrowserToolbar {
     void updateDrag();
     void updateButtonTracking(float dt);
     void drawDrag(const lg::ElementContext &, lg::DrawList &, lg::Renderer &);
-    void drawDragCard(const lg::ElementContext&, lg::DrawList&, lg::Renderer&, int index, lg::Rect card, float morph);
+    void drawDragCard(const lg::ElementContext&, lg::DrawList&, lg::Renderer&, int index, lg::Rect card, float morph,
+                      float lift, bool detached, const DragFace& drawFace = {});
     int hoveredTab_ = -1;
     int readerHintTab_ = -1;
     float readerHintElapsed_ = 0.f;

@@ -58,9 +58,10 @@ inline void checkTabReorderMotion(const std::function<void(bool, const char*)>& 
             return (separate ? strip.tabRect(i) : bar.captureVisualTabRects()[i]).center();
         };
         auto hit = [&](Vec2 p) { return vertical ? rail.hit(p) : separate ? strip.tabAt(p) : bar.tabAt(p); };
-        auto render = [&]() -> DrawList {
+        auto render = [&](bool dark = false) -> DrawList {
             DrawList dl;
             ElementContext c{};
+            c.darkMode = dark;
             c.vpW = 1024;
             c.vpH = 460;
             c.windowActive = true;
@@ -76,25 +77,119 @@ inline void checkTabReorderMotion(const std::function<void(bool, const char*)>& 
             check(false, "Expected a visible tab icon");
             return Vec2{};
         };
-        auto checkOverlap = [&](const DrawList& dl) {
-            check(std::none_of(dl.texts.begin(), dl.texts.end(), [&](const auto& cmd) {
+        auto neighborVisibleUnderTab = [&](const DrawList& dl) {
+            return std::any_of(dl.texts.begin(), dl.texts.end(), [&](const auto& cmd) {
                 if (cmd.text != "icon3" || hit({cmd.x,cmd.y}) != 1) return false;
                 const auto clip = cmd.clipRect;
                 return clip.z <= 0 || clip.w <= 0 || Rect{clip.x,clip.y,clip.z,clip.w}.contains({cmd.x,cmd.y});
-            }), "A neighbor's icon bled through the returning tab");
+            });
         };
         layout();
         frame(.5f);
         const auto origin = center(1), drop = center(3);
+        if (!vertical) {
+            auto previewHeight = [&] {
+                DrawList dl, popup;
+                dl.popupTarget = &popup;
+                ElementContext c{};
+                c.windowActive = true;
+                if (separate) strip.draw(c, dl, renderer, bar);
+                else bar.draw(c, dl, renderer);
+                return popup.popupFrame.h;
+            };
+            const Vec2 outside = origin + Vec2{0, 100};
+            const float neighbor = center(2).x;
+            send(E::MouseDown, origin);
+            send(E::MouseMove, outside);
+            const float first = previewHeight();
+            frame(.08f);
+            const float middle = previewHeight(), moving = center(2).x;
+            frame(.20f);
+            const float full = previewHeight();
+            check(first == (separate ? 50.f : 54.f) && first < middle && middle < full &&
+                  full == TabDrag{}.previewHeight + 24.f, "Tear-off skipped the transition from pill to preview");
+            check(neighbor > moving && moving > center(2).x, "Remaining tabs did not slide into the vacated slot");
+            send(E::MouseMove, origin);
+            frame(.09f);
+            check(previewHeight() > first && previewHeight() < full, "Reentry skipped the reverse preview transition");
+            frame(.2f);
+            check(previewHeight() == 0 && !render().glassOverlay.empty(), "The lifted tab failed to rejoin the strip");
+            send(E::MouseMove, outside);
+            frame(.3f);
+            const float beforeCancel = center(2).x;
+            send(E::KeyDown, outside);
+            frame(.04f);
+            check(center(2).x > beforeCancel && center(2).x < neighbor, "Escape snapped the displaced tabs back");
+            frame(.4f);
+            check(std::abs(center(2).x - neighbor) < .1f && bar.tabs[1].title == "B",
+                  "Escape did not restore the source slots and original tab order");
+            bar.setReducedMotion(true);
+            layout();
+            send(E::MouseDown, origin);
+            send(E::MouseMove, outside);
+            check(previewHeight() == full, "Reduce Motion did not skip the preview transition");
+            send(E::Cancel, outside);
+            bar.setReducedMotion(false);
+            layout();
+            frame(.5f);
+
+            for (bool dark : {true, false}) {
+                const auto rest = render(dark);
+                const auto tab = std::find_if(rest.glassMain.begin(), rest.glassMain.end(),
+                                              [](const auto& g) { return g.tabContact > 0; });
+                check(tab != rest.glassMain.end(), "Missing resting tab glass");
+                if (tab == rest.glassMain.end()) continue;
+                const auto before = tab->tintColor.w > 0 ? tab->tintColor : tab->fillColor;
+                send(E::MouseDown, origin);
+                send(E::MouseMove, origin + Vec2{12, 0});
+                frame(.18f);
+                const auto lifted = render(dark);
+                check(!lifted.glassOverlay.empty(), "Missing lifted tab glass");
+                if (!lifted.glassOverlay.empty()) {
+                    const auto& glass = lifted.glassOverlay.back();
+                    const auto tint = glass.tintColor;
+                    check(glass.fillColor.w + tint.w < .1f && glass.blurMix < .5f,
+                          "The lifted tab must transmit the backdrop with only a light tint");
+                    check(tint.w > 0 && tint.x == before.x && tint.y == before.y && tint.z == before.z,
+                          "The lifted tab must reuse the resting glass color");
+                }
+                send(E::KeyDown, origin);
+                frame(.4f);
+            }
+        }
         send(E::MouseDown, origin);
         send(E::MouseMove, drop);
+        if (!vertical) {
+            const auto glassTint = [&](const DrawList& dl, bool held) {
+                for (const auto& g : (held ? dl.glassOverlay : dl.glassMain))
+                    if (g.shapeCount && (held || g.tabContact > 0)) return g.tintColor.w;
+                return 0.f;
+            };
+            check(neighborVisibleUnderTab(render()), "Lifted glass needs the neighbor in its backdrop");
+            const float start = center(2).x;
+            frame(1.f / 120);
+            const float firstFrame = center(2).x;
+            const float tint = glassTint(render(), true);
+            frame(.06f);
+            check(tint > 0 && glassTint(render(), true) > tint, "Glass tint must grow with horizontal pickup");
+            check(start > firstFrame && firstFrame > center(2).x && firstFrame - center(2).x > 3 * (start - firstFrame),
+                  "Neighboring tabs should accelerate smoothly into the gap");
+            send(E::KeyDown, drop);
+            frame(.02f);
+            const float returningTint = glassTint(render(), false);
+            frame(.3f);
+            check(returningTint > 0 && returningTint < .06f && glassTint(render(), false) == 0,
+                  "Returning glass must fade the tint and restore the resting surface");
+            send(E::MouseDown, origin);
+            send(E::MouseMove, drop);
+        }
         for (int i = 0; i < 36; ++i) frame(1.f / 60);
         send(E::KeyDown, drop);
         frame(1.f / 60);
         const auto returning = center(1), displaced = center(2);
         check(hit(displaced) == 2, "Escape must leave the displaced tab under its visible icon");
         check(hit(returning) == 1, "A returning tab must stay above the icons it passes");
-        checkOverlap(render());
+        check(!neighborVisibleUnderTab(render()), "A neighbor bled through the returning tab");
         send(E::MiddleMouseDown, displaced);
         send(E::MiddleMouseUp, displaced);
         check(closed == 2, "Middle click closed a different tab during the return");
@@ -126,7 +221,7 @@ inline void checkTabReorderMotion(const std::function<void(bool, const char*)>& 
             return cmd.text == "icon1" && cmd.drawScale > 1.02f;
         }), "Picking up a neighbor collapsed the previous tab's lift");
         check(hit(icon(1)) == 1, "A previous return lost hit priority during a second pickup");
-        checkOverlap(interrupted);
+        check(!neighborVisibleUnderTab(interrupted), "A neighbor bled through an interrupted return");
         send(E::Cancel, dragC);
         for (int i = 0; i < 36; ++i) frame(1.f / 60);
         bar.select(1);

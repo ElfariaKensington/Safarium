@@ -44,6 +44,39 @@ inline constexpr float kActivePillInset     = 3.0f;
 inline constexpr float kActivePillHeight    = 30.0f;
 inline constexpr float kActivePillRadius    = 15.0f;
 inline constexpr float kCrossWindowTabDropDuration = .38f;
+inline constexpr float kTabReflowDuration = .27f;
+
+// Local releases follow SafariMetrics.tabReflowTimingFunction. The longer
+// cross-window insertion has its own ease-in/out to meet the incoming card.
+inline float tabReflowProgress(float elapsed, float duration) {
+    const float x = std::clamp(elapsed / duration, 0.f, 1.f);
+    if (duration == kCrossWindowTabDropDuration) return x * x * (3.f - 2.f * x);
+    if (x == 0.f || x == 1.f) return x;
+    float low = 0, high = 1;
+    for (int i = 0; i < 16; ++i) {
+        const float t = (low + high) * .5f, q = 1.f - t;
+        const float curve = 3*q*q*t*.16f + 3*q*t*t*.30f + t*t*t;
+        if (curve < x) low = t; else high = t;
+    }
+    const float q = 1.f - (low + high) * .5f;
+    return 1.f - q*q*q;
+}
+
+// Exact critically damped step. Preserve velocity as a drag reverses and
+// the displaced tab changes destination again before reaching its slot.
+inline void stepTabPosition(float& position, float& velocity, float target, float dt, bool reduced) {
+    constexpr float omega = 28.5f;
+    const float delta = position - target;
+    const float slope = velocity + omega * delta;
+    const float decay = std::exp(-omega * dt);
+    velocity = (velocity - omega * slope * dt) * decay;
+    position = target + (delta + slope * dt) * decay;
+    if (reduced || (std::abs(position - target) < .05f && std::abs(velocity) < 1.f)) {
+        position = target;
+        velocity = 0.f;
+    }
+}
+
 inline constexpr float kTabInterGap         = 1.0f;
 inline constexpr float kTabPinnedGroupGap   = 4.0f;
 inline constexpr float kProgressBarH        = 2.5f;

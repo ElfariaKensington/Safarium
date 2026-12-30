@@ -81,6 +81,7 @@ void SeparateStrip::layout(Rect bounds, BrowserToolbar& toolbar) {
         std::iota(order_.begin(), order_.end(), 0);
         targets_.resize(order_.size());
         slots_.resize(order_.size());
+        velocities_.assign(order_.size(), 0.f);
     }
     if (!countChanged && !resized && !dragging_ && switchLastSelected_ >= 0 &&
         switchLastSelected_ != toolbar.selected && toolbar.selected >= 0 &&
@@ -113,11 +114,14 @@ void SeparateStrip::retarget() {
     }
     const bool hasGap = externalDropIndex_ >= 0 && !dragging_;
     const int gapIndex = hasGap ? std::clamp(externalDropIndex_, 0, int(order_.size())) : -1;
-    const int slotCount = int(order_.size()) + (hasGap ? 1 : 0);
+    const bool closingGap = detached() && order_.size() > 1;
+    const int slotCount = int(order_.size()) + int(hasGap) - int(closingGap);
     const float width = track_.w / float(std::max(1, slotCount));
-    for (size_t position = 0; position < order_.size(); ++position) {
-        const int shifted = int(position) + (hasGap && int(position) >= gapIndex ? 1 : 0);
-        targets_[order_[position]] = {track_.x + width * float(shifted), track_.y, width, track_.h};
+    int position = 0;
+    for (int index : order_) {
+        if (closingGap && index == pressed_) continue;
+        if (position == gapIndex) ++position;
+        targets_[index] = {track_.x + width * position++, track_.y, width, track_.h};
     }
     if (hasGap) externalDropSlot_ = {track_.x + width * float(gapIndex), track_.y, width, track_.h};
     else externalDropSlot_ = {};
@@ -146,6 +150,7 @@ void SeparateStrip::beginDropReflow(std::vector<Rect> fromSlots, int insertedInd
     reorderLift_.reset();
     if (reduced_) { finishReflow(); return; }
     slots_.resize(targets_.size());
+    velocities_.assign(slots_.size(), 0.f);
     if (insertedIndex >= 0 && insertedIndex < int(targets_.size()) && fromSlots.size() + 1 == targets_.size()) {
         for (int i = 0; i < int(targets_.size()); ++i) {
             if (i < insertedIndex) slots_[i] = fromSlots[i];
@@ -153,6 +158,7 @@ void SeparateStrip::beginDropReflow(std::vector<Rect> fromSlots, int insertedInd
             else slots_[i] = fromSlots[i - 1];
         }
         dropOrigins_ = slots_;
+        dropDuration_ = Metrics::kCrossWindowTabDropDuration;
         dropElapsed_ = 0;
     } else if (fromSlots.size() == targets_.size()) {
         dropOrigins_.clear();
@@ -178,21 +184,24 @@ void SeparateStrip::tick(float dt) {
         switchElapsed_ = std::min(kSwitchDuration, switchElapsed_ + dt);
         if (switchElapsed_ >= kSwitchDuration) switchDeparting_ = -1;
     }
+    if (dragging_) {
+        if (reduced_) drag_.elapsed = drag_.outside ? 1.f : 0.f;
+        else drag_.tick(dt);
+    }
     if (dragging_ || dropOrigins_.size() != slots_.size()) dropOrigins_.clear();
     if (reduced_) {
         dropOrigins_.clear();
         for (int i = 0; i < int(slots_.size()); ++i)
             if (!dragging_ || i != pressed_) slots_[i] = targets_[i];
     } else if (!dropOrigins_.empty()) {
-        dropElapsed_ = std::min(Metrics::kCrossWindowTabDropDuration, dropElapsed_ + dt);
-        const float x = dropElapsed_ / Metrics::kCrossWindowTabDropDuration;
-        const float t = x * x * (3.f - 2.f * x);
+        dropElapsed_ = std::min(dropDuration_, dropElapsed_ + dt);
+        const float t = Metrics::tabReflowProgress(dropElapsed_, dropDuration_);
         for (size_t i = 0; i < slots_.size(); ++i) {
             const auto a = dropOrigins_[i];
             const auto b = targets_[i];
             slots_[i] = {lerpf(a.x,b.x,t),lerpf(a.y,b.y,t),lerpf(a.w,b.w,t),lerpf(a.h,b.h,t)};
         }
-        if (x >= 1.f) dropOrigins_.clear();
+        if (dropElapsed_ >= dropDuration_) finishReflow();
     } else {
         const float amount = 1 - std::exp(-std::min(dt, .1f) * 20.f);
         for (size_t i = 0; i < slots_.size(); ++i) {
@@ -200,7 +209,8 @@ void SeparateStrip::tick(float dt) {
             auto& r = slots_[i];
             const auto target = targets_[i];
             auto move = [&](float a, float b) { return std::abs(a - b) < .1f ? b : lerpf(a, b, amount); };
-            r = {move(r.x,target.x), move(r.y,target.y), move(r.w,target.w), move(r.h,target.h)};
+            Metrics::stepTabPosition(r.x, velocities_[i], target.x, dt, false);
+            r = {r.x, move(r.y,target.y), move(r.w,target.w), move(r.h,target.h)};
         }
     }
     reorderLift_.tick(dt, dragging_ || !dropOrigins_.empty());
@@ -233,12 +243,14 @@ void SeparateStrip::updateHover(int index) {
     if (hovered_ >= 0 && onHoverChanged) onHoverChanged(hovered_, tabRect(hovered_), true);
 }
 void SeparateStrip::cancelDrag(int landing) {
-    if (dragging_ && !outside_ && !reduced_) {
+    if (dragging_ && (!drag_.outside || landing < 0) && !reduced_) {
         reorderLift_.land(landing >= 0 ? landing : pressed_, pressed_);
         dropOrigins_ = slots_;
+        dropDuration_ = Metrics::kTabReflowDuration;
         dropElapsed_ = 0;
     }
-    captured_ = dragging_ = outside_ = false;
+    drag_ = {};
+    captured_ = dragging_ = false;
     pressed_ = -1;
     closePressed_ = audioPressed_ = -1;
     if (!order_.empty()) {
@@ -249,11 +261,14 @@ void SeparateStrip::cancelDrag(int landing) {
 
 void SeparateStrip::updateDrag(BrowserToolbar& toolbar) {
     if (!dragging_ || pressed_ < 0 || pressed_ >= int(toolbar.tabs.size())) return;
-    outside_ = toolbar.tabs.size() == 1 || tabOutsideStrip(track_, pointer_, outside_);
+    const bool wasOutside = drag_.outside;
+    drag_.outside = drag_.preview = toolbar.tabs.size() == 1 || tabOutsideStrip(track_, pointer_, wasOutside);
+    if (reduced_) drag_.elapsed = drag_.outside ? 1.f : 0.f;
+    if (wasOutside != drag_.outside) retarget();
     const float width = dragOrigin_.w;
     const float x = clampf(dragOrigin_.x + pointer_.x - pressOrigin_.x, track_.x, std::max(track_.x, track_.right() - width));
     slots_[pressed_] = {x, track_.y, width, track_.h};
-    if (outside_ || order_.size() < 2) return;
+    if (drag_.outside || order_.size() < 2) return;
     const auto fromIt = std::find(order_.begin(), order_.end(), pressed_);
     if (fromIt == order_.end()) return;
     const int from = int(fromIt - order_.begin());
@@ -321,6 +336,10 @@ bool SeparateStrip::input(const InputEvent& e, BrowserToolbar& toolbar) {
                 switchDeparting_ = -1;
                 reorderLift_.begin(reduced_, pressed_);
                 dragging_ = true;
+                drag_.rowBreakaway = 0;
+                drag_.maxRowPullX = 0;
+                drag_.maxRowPullY = 0;
+                velocities_.assign(slots_.size(), 0.f);
                 updateHover(-1);
                 toolbar.dismissTabPreview();
             }
@@ -405,7 +424,7 @@ bool SeparateStrip::input(const InputEvent& e, BrowserToolbar& toolbar) {
             updateDrag(toolbar);
             const auto it = std::find(order_.begin(), order_.end(), from);
             const int to = it == order_.end() ? from : int(it - order_.begin());
-            const bool detach = outside_;
+            const bool detach = drag_.outside;
             // Remap slot geometry into the committed model's final order so the
             // neighboring pills settle in place instead of jumping back first.
             std::vector<Rect> movedSlots;
@@ -434,8 +453,8 @@ bool SeparateStrip::input(const InputEvent& e, BrowserToolbar& toolbar) {
 }
 
 void SeparateStrip::drawSlot(const ElementContext& ctx, DrawList& out, Renderer& renderer,
-                             BrowserToolbar& toolbar, int index, bool raised) {
-    const auto r = tabRect(index);
+                             BrowserToolbar& toolbar, int index, bool raised, Rect floating) {
+    const auto r = valid(floating) ? floating : tabRect(index);
     if (!valid(r) || index < 0 || index >= int(toolbar.tabs.size())) return;
     const auto& tab = toolbar.tabs[index];
     const bool current = index == toolbar.selected;
@@ -445,7 +464,11 @@ void SeparateStrip::drawSlot(const ElementContext& ctx, DrawList& out, Renderer&
     const bool marked = toolbar.multiSelection().contains(index);
     const bool dark = ctx.darkMode;
     const auto radius = std::min(r.w,r.h)*.5f;
-    const auto tabClip = clip(track_);
+    // Fit the label in the same pre-scaled bounds as the glass. Clip all
+    // artwork too, including favicon images supplied by the page.
+    const Rect contentClip = valid(floating) ? r.inset(std::min(3.f, r.w * .25f), 0.f) : track_;
+    const ScopedPopoverTransform contain(out, {{}, 1.f, 1.f}, contentClip);
+    const auto tabClip = clip(contentClip);
     auto& fills = raised ? out.uiOverlayRects : out.uiMainRects;
     const int tier = raised ? 2 : 1;
     if (marked) {
@@ -456,9 +479,9 @@ void SeparateStrip::drawSlot(const ElementContext& ctx, DrawList& out, Renderer&
     } else if (!raised && !current && hover) {
         fills.push_back(makeRectCmd(ctx,r,radius,toolbarInk(ctx,(dark ? .08f : .055f)*hoverAmt),{},0,{},0,0,tabClip));
     }
-    const auto close = closeRect(index);
+    const auto close = valid(floating) && r.w >= 28 ? Rect{r.x + 6, r.center().y - 9, 18, 18} : closeRect(index);
     const auto cy = r.center().y;
-    if (hover && valid(close)) {
+    if (!raised && hover && valid(close)) {
         const bool closeHover = close.inset(-2).contains(pointer_);
         const float closeTint = closePressed_ == index ? (dark ? .24f : .16f) : (dark ? .14f : .085f);
         if (closeHover) fills.push_back(makeRectCmd(ctx,close,9,toolbarInk(ctx,closeTint),{},0,{},0,0,tabClip));
@@ -539,7 +562,7 @@ void SeparateStrip::draw(const ElementContext& ctx, DrawList& out, Renderer& ren
         if (nextSel) divAlpha = 1.f - swEase;
         else if (nextDep) divAlpha = swEase;
         if (divAlpha <= 0.004f) continue;
-        const float x = std::round(targets_[right].x);
+        const float x = std::round(tabRect(right).x);
         if (reorderLift_.landingWhere([&](int index) {
             const auto cover = tabRect(index);
             return x > cover.x && x < cover.right();
@@ -552,8 +575,15 @@ void SeparateStrip::draw(const ElementContext& ctx, DrawList& out, Renderer& ren
         if (!valid(r)) return;
         const float scale = reorderLift_.landingScale(index);
         const ScopedPopoverTransform settle(out, {r.center(), scale, 1.f});
+        const auto firstGlass = out.glassMain.size();
         drawTabSurface(ctx, out, tabLiftBounds(r.inset(2.5f, 3.f), scale), !dragging_ && hovered_ == index, false, false,
                        toolbar.tabs[index].address.empty(), selectionStyle, false, false, clip(track_));
+        if (out.glassMain.size() > firstGlass) {
+            auto& tab = out.glassMain.back();
+            const float landing = reorderLift_.landingProgress(index);
+            if (!dragging_ && landing == 0.f) toolbar.rememberTabColor(tab);
+            tintDraggedTab(ctx, tab, landing, toolbar.restingTabColor_);
+        }
     };
     if (!dragging_ || pressed_ != toolbar.selected) pill(toolbar.selected, active);
     if (captured_ && pressed_ >= 0 && pressed_ != toolbar.selected && !dragging_)
@@ -561,19 +591,27 @@ void SeparateStrip::draw(const ElementContext& ctx, DrawList& out, Renderer& ren
     for (auto index : order_) {
         if (dragging_ && index == pressed_) continue;
         const auto exposed = reorderLift_.landingClip(index, tabRect(index), [this](int n) { return tabRect(n); }, landing);
-        const ScopedPopoverTransform settle(out, {tabRect(index).center(), reorderLift_.landingScale(index), 1.f}, exposed);
-        drawSlot(ctx,out,renderer,toolbar,index,false);
+        const float scale = reorderLift_.landingScale(index);
+        const ScopedPopoverTransform settle(out, {tabRect(index).center(), scale, 1.f}, exposed);
+        drawSlot(ctx, out, renderer, toolbar, index, false, scale > 1.f ? tabLiftBounds(tabRect(index), scale) : Rect{});
     }
     if (dragging_ && pressed_ >= 0 && pressed_ < int(slots_.size())) {
-        if (outside_) {
-            toolbar.drawSingleTabDragPreview(ctx, out, renderer, pressed_, pointer_);
+        if (drag_.outside || drag_.progress() > 0) {
+            const Rect card = drag_.frame(dragOrigin_, track_, pressOrigin_, pointer_);
+            toolbar.drawDetachedTab(ctx, out, renderer, pressed_, pointer_, card, drag_.progress(), reorderLift_.scale(),
+                [&](DrawList& layer, Rect box) {
+                    const Rect face{box.x - 2.5f, box.center().y - 16.f, box.w + 5.f, 32.f};
+                    drawSlot(ctx, layer, renderer, toolbar, pressed_, true, face);
+                });
         } else {
             const auto card = tabRect(pressed_).inset(2.5f, 3.f);
             const ScopedPopoverTransform lift(out, {card.center(), reorderLift_.scale(), 1.f});
-            drawReorderingTabGlass(ctx, out, tabLiftBounds(card, reorderLift_.scale()));
-            drawSlot(ctx,out,renderer,toolbar,pressed_,true);
+            drawReorderingTabGlass(ctx, out, tabLiftBounds(card, reorderLift_.scale()),
+                                   reduced_ ? 1.f : reorderLift_.progress(), toolbar.restingTabColor_);
+            drawSlot(ctx, out, renderer, toolbar, pressed_, true, tabLiftBounds(tabRect(pressed_), reorderLift_.scale()));
         }
     }
+    toolbar.drawExternalTab(ctx, out, renderer, track_, externalDropSlotRect());
 }
 
 } // namespace safarium

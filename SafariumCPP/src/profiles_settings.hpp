@@ -3,6 +3,7 @@
 #include "browsing_stores.hpp"
 #include "glass_button_style.hpp"
 #include "settings_ui_state.hpp"
+#include "square_segmented_control.hpp"
 #include <functional>
 #include <string>
 #include <unordered_map>
@@ -24,7 +25,7 @@ public:
     void reset(ProfileStore& store, const BookmarksStore& bookmarks);
     void showExtensions() {
         detailTab_ = 1;
-        detailTabSpring_.snap(1.f);
+        detailSeg_.snap(1);
     }
     void close();
     void tick(float dt, bool reducedMotion);
@@ -95,10 +96,7 @@ private:
     int pressedControl_ = 0; // 1=add, 2=remove, 3=tabGen, 4=tabExt
 
     // Transition animations
-    lg::Spring1D detailTabSpring_{0.f, 0.26f, 0.84f};
-    lg::Spring1D segLiftSpring_{0.f, 0.22f, 0.82f};
-    bool segDragging_ = false;
-    float segDragPos_ = 0.f; // normalized 0..1 while dragging
+    SquareSegmentedControl detailSeg_{};
     lg::Rect segBarRect_{};
     float detailContentAnim_ = 1.f;
     int detailContentDir_ = 1;

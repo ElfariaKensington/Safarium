@@ -11273,7 +11273,22 @@ static bool checkMovingFavoriteTargets(Renderer& renderer, const fs::path& shots
         const auto original = bar.tabs[bar.selected].address;
         send(E::MouseDown, point);
         send(E::MouseUp, point);
+        if (remove) {
+            if (store.isBookmarked(before[index].url)) return false;
+            draw(5);
+            const auto fading = std::find_if(frame.texts.begin(), frame.texts.end(), [&](const auto& t) {
+                return t.toolbarCoverage && t.text == before[index].title && t.drawScale > .68f &&
+                       t.drawScale < .99f && t.color.w > .05f && t.color.w < .85f;
+            });
+            if (fading == frame.texts.end() ||
+                !renderer.captureNextFrameToPNG((shots / (name + "-removing.png")).string()) ||
+                !renderer.renderImmediate(frame, true)) {
+                std::cerr << name << ": missing favorite removal transition\n";
+                return false;
+            }
+        }
         draw(30);
+        if (remove && center(index).x >= 0) return false;
         const auto after = store.inFolder("Favorites");
         if (bar.tabs[bar.selected].address != (remove ? original : before[index].url) ||
             after.size() != before.size() - size_t(remove) ||

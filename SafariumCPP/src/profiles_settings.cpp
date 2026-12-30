@@ -72,9 +72,7 @@ void ProfilesSettingsPane::close() {
     symbolPopoverOpen_ = false;
     closeCreateModal();
     closeDeleteModal();
-    detailTabSpring_.snap(float(detailTab_));
-    segLiftSpring_.snap(0.f);
-    segDragging_ = false;
+    detailSeg_.snap(detailTab_);
     detailContentAnim_ = 1.f;
     selectedRowYSnapped_ = false;
     colorPopoverAnim_.snap(0.f);
@@ -210,13 +208,11 @@ void ProfilesSettingsPane::tick(float dt, bool reducedMotion) {
         cb.config.animate = !reducedMotion;
         cb.tick(dt);
     }
-    detailTabSpring_.target = segDragging_ ? segDragPos_ : float(detailTab_);
-    segLiftSpring_.target = segDragging_ ? 1.f : 0.f;
+    const float clampedDt = std::min(dt, 0.05f);
+    detailSeg_.tick(clampedDt, reducedMotion, detailTab_);
     colorPopoverAnim_.target = colorPopoverOpen_ ? 1.f : 0.f;
     symbolPopoverAnim_.target = symbolPopoverOpen_ ? 1.f : 0.f;
     if (reducedMotion) {
-        detailTabSpring_.snap(detailTabSpring_.target);
-        segLiftSpring_.snap(segLiftSpring_.target);
         selectedRowYSpring_.snap(selectedRowYSpring_.target);
         colorPopoverAnim_.snap(colorPopoverAnim_.target);
         symbolPopoverAnim_.snap(symbolPopoverAnim_.target);
@@ -224,9 +220,6 @@ void ProfilesSettingsPane::tick(float dt, bool reducedMotion) {
         createNameFocusAnim_ = (createModalOpen_ && createNameFocused_) ? 1.f : 0.f;
         detailContentAnim_ = 1.f;
     } else if (dt > 0.f) {
-        const float clampedDt = std::min(dt, 0.05f);
-        detailTabSpring_.step(clampedDt);
-        segLiftSpring_.step(clampedDt);
         if (selectedRowYSnapped_) selectedRowYSpring_.step(clampedDt);
         colorPopoverAnim_.step(clampedDt);
         symbolPopoverAnim_.step(clampedDt);
@@ -249,7 +242,7 @@ bool ProfilesSettingsPane::isAnimating() const {
         return true;
     const float nameGoal = nameFocused_ ? 1.f : 0.f;
     const float createNameGoal = (createModalOpen_ && createNameFocused_) ? 1.f : 0.f;
-    if (detailTabSpring_.moving() || segLiftSpring_.moving() || (selectedRowYSnapped_ && selectedRowYSpring_.moving()) ||
+    if (detailSeg_.moving() || (selectedRowYSnapped_ && selectedRowYSpring_.moving()) ||
         colorPopoverAnim_.moving() || symbolPopoverAnim_.moving() || createSheet_.animating() || deleteSheet_.animating() ||
         std::fabs(nameFocusAnim_ - nameGoal) > 0.001f ||
         std::fabs(createNameFocusAnim_ - createNameGoal) > 0.001f ||
@@ -567,26 +560,14 @@ bool ProfilesSettingsPane::input(const InputEvent& ev, const ElementContext& ctx
         }
     }
 
-    if (segDragging_) {
-        const float segSpan = std::max(1.f, tabExtensionsRect_.center().x - tabGeneralRect_.center().x);
-        const float norm = clampf((pt.x - tabGeneralRect_.center().x) / segSpan, 0.f, 1.f);
-        if (ev.type == E::MouseMove) {
-            segDragPos_ = norm;
-            detailTabSpring_.target = norm;
-            return true;
-        }
-        if (ev.type == E::MouseUp || ev.type == E::Cancel || ev.type == E::FocusLost) {
-            segDragging_ = false;
-            pressedControl_ = 0;
-            const int nextTab = norm >= 0.5f ? 1 : 0;
-            if (detailTab_ != nextTab) {
-                detailContentDir_ = nextTab > detailTab_ ? 1 : -1;
-                detailTab_ = nextTab;
-                detailContentAnim_ = 0.f;
-            }
-            detailTabSpring_.target = float(detailTab_);
-            segLiftSpring_.target = 0.f;
-            return true;
+    if (detailSeg_.dragging) {
+        int nextTab = -1;
+        detailSeg_.handleInput(ev, segBarRect_, tabGeneralRect_, tabExtensionsRect_, detailTab_, &nextTab);
+        if (!detailSeg_.dragging) pressedControl_ = 0;
+        if (nextTab >= 0 && detailTab_ != nextTab) {
+            detailContentDir_ = nextTab > detailTab_ ? 1 : -1;
+            detailTab_ = nextTab;
+            detailContentAnim_ = 0.f;
         }
         return true;
     }
@@ -621,13 +602,8 @@ bool ProfilesSettingsPane::input(const InputEvent& ev, const ElementContext& ctx
     }
     if (addBtnRect_.contains(pt)) { pressedControl_ = 1; return true; }
     if (removeBtnRect_.contains(pt)) { pressedControl_ = 2; return true; }
-    if (segBarRect_.contains(pt)) {
-        segDragging_ = true;
-        const float segSpan = std::max(1.f, tabExtensionsRect_.center().x - tabGeneralRect_.center().x);
-        segDragPos_ = clampf((pt.x - tabGeneralRect_.center().x) / segSpan, 0.f, 1.f);
-        detailTabSpring_.target = segDragPos_;
-        segLiftSpring_.target = 1.f;
-        pressedControl_ = segDragPos_ < 0.5f ? 3 : 4;
+    if (detailSeg_.handleInput(ev, segBarRect_, tabGeneralRect_, tabExtensionsRect_, detailTab_)) {
+        pressedControl_ = detailSeg_.dragPos < 0.5f ? 3 : 4;
         return true;
     }
 
@@ -953,53 +929,9 @@ void ProfilesSettingsPane::draw(const ElementContext& c, DrawList& out, Renderer
         tabGeneralRect_ = {segBar.x + 2.f, segBar.y + 2.f, 86.f, 22.f};
         tabExtensionsRect_ = {segBar.x + 88.f, segBar.y + 2.f, 86.f, 22.f};
 
-        // macOS 27 Segmented Control: rounded-rect track + white-tinted rectangular Liquid Glass
-        // resting thumb + expanded refractive Liquid Glass loupe lens on press/drag.
-        out.uiOverlayRects.push_back(makeRectCmd(c, segBar, 7.f,
-            c.darkMode ? Vec4::rgba(1.f, 1.f, 1.f, .12f) : Vec4::hex(0xe8e8ea),
-            c.darkMode ? Vec4::rgba(1.f, 1.f, 1.f, .08f) : Vec4::rgba(0.f, 0.f, 0.f, .06f), 0.5f));
-
-        const float segT = clampf(detailTabSpring_.value, 0.f, 1.f);
-        const float lift = clampf(segLiftSpring_.value, 0.f, 1.f);
-        const Rect baseThumb{lerpf(tabGeneralRect_.x, tabExtensionsRect_.x, segT), tabGeneralRect_.y,
-                             lerpf(tabGeneralRect_.w, tabExtensionsRect_.w, segT), tabGeneralRect_.h};
-        const float restAlpha = 1.f - lift;
-        {
-            DrawList::ScopedOverlayGroup segGroup(out, DrawList::OverlayLayer::Panel);
-            if (restAlpha > 0.02f) {
-                auto thumbGlass = makeGlassCmd(c, baseThumb, 5.5f, GlassVariant::ControlPill, {}, {},
-                                               c.windowActive && segBar.contains(c.mouse), false);
-                applyGlassButtonMaterial(c, thumbGlass, nullptr, false);
-                thumbGlass.fillColor = c.darkMode ? Vec4::rgba(1.f, 1.f, 1.f, .24f)
-                                                  : Vec4::rgba(1.f, 1.f, 1.f, .86f);
-                thumbGlass.faceWhite = 1.f;
-                thumbGlass.faceBlack = c.darkMode ? .06f : .02f;
-                thumbGlass.rimHighlightAmount = (c.darkMode ? .26f : .50f) * c.optRim;
-                thumbGlass.transparency = 1.f - restAlpha;
-                out.glassOverlay.push_back(thumbGlass);
-            }
-            text("General", tabGeneralRect_.center().x, tabGeneralRect_.center().y,
-                 tc.textPrimary, 1, 13.f, FontWeight::Regular);
-            text("Extensions", tabExtensionsRect_.center().x, tabExtensionsRect_.center().y,
-                 tc.textPrimary, 1, 13.f, FontWeight::Regular);
-        }
-
-        if (lift > 0.02f) {
-            const float padX = 7.f * lift;
-            const float padY = 5.f * lift;
-            const Rect lensRect{baseThumb.x - padX, baseThumb.y - padY,
-                                baseThumb.w + padX * 2.f, baseThumb.h + padY * 2.f};
-            const float lensRadius = lerpf(5.5f, 8.f, lift);
-            auto lens = makeGlassCmd(c, lensRect, lensRadius, GlassVariant::LensKnob,
-                                     {}, {}, true, true, false, 1.f, 1.f, 1.f);
-            lens.refractionAmount *= lift;
-            lens.dispersion *= lift;
-            lens.rimHighlightAmount *= lift;
-            lens.shadowAlpha *= lift;
-            // glassTopLens runs before panels. Sample the labels in the next panel pass.
-            DrawList::ScopedOverlayGroup lensGroup(out, DrawList::OverlayLayer::Panel);
-            out.glassOverlay.push_back(lens);
-        }
+        detailSeg_.draw(c, out, segBar, tabGeneralRect_, tabExtensionsRect_,
+                        "General", "Extensions", tc.textPrimary, tc.textPrimary,
+                        13.f, FontWeight::Regular, FontWeight::Regular);
 
         const float tabEase = 1.f - std::pow(1.f - clampf(detailContentAnim_, 0.f, 1.f), 3.f);
         const float tabSlideX = (1.f - tabEase) * 8.f * float(detailContentDir_);

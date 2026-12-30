@@ -651,6 +651,73 @@ int main(int argc, char** argv) {
     check(bar.displayAddress({"Start Page", {}}) == "Start Page", "Missing URL display");
     check(bar.displayAddress({"History", "safarium://history"}) == "Search or enter website name",
           "Internal address placeholder");
+    for (auto mode : {"compact", "separate"}) {
+        BrowserToolbar chrome;
+        safarium::ToolbarCustomizationStore store(false, false);
+        chrome.customization = &store;
+        chrome.tabLayout = mode;
+        chrome.tabs.resize(4);
+        chrome.tabs[0].address = "https://example.test/";
+        chrome.extensions.buttons.resize(3);
+        chrome.layout(900, 600);
+        const auto field = chrome.tabRect(0);
+        check(field.x - chrome.extensions.frame.right() >= 10.f,
+              "The address field must clear neighboring extension glass");
+        DrawList frame;
+        Renderer renderer;
+        ElementContext ctx{};
+        ctx.windowActive = true;
+        chrome.draw(ctx, frame, renderer);
+        const bool compact = chrome.tabLayout == "compact";
+        const float pageX = compact ? field.right() - 20 : field.x + 20;
+        std::vector<float> bars;
+        for (const auto& rect : frame.uiMainRects)
+            if (std::abs(rect.x - pageX + 6.525f) < .01f && std::abs(rect.h - 1.45f) < .01f)
+                bars.push_back(rect.w);
+        check(bars.size() == 3 && bars[0] == bars[1] && bars[1] > bars[2],
+              "Page Menu has two equal strokes and a short final stroke on the correct side");
+        check(std::any_of(frame.texts.begin(), frame.texts.end(), [](const auto& text) {
+            return text.text == "sf:arrow.clockwise";
+        }) == !compact, "Only Separate keeps Reload visible before hover");
+    }
+    {
+        BrowserToolbar bar;
+        bar.tabLayout = "separate";
+        bar.tabs = {{"chromiumembedded/cef: Chromium Embedded Framework (CEF). A simple framework for embedding Chromium",
+                     "https://github.com/chromiumembedded/cef"}, {"Start Page", {}}};
+        bar.layout(1029, 1190);
+        safarium::SeparateStrip strip;
+        strip.layout({0, 52, 1029, 38}, bar);
+        Renderer renderer;
+        auto event = [&](InputEvent::Type type, float dx) {
+            auto e = InputEvent::signal(type);
+            e.x = 250 + dx;
+            e.y = 68;
+            strip.input(e, bar);
+        };
+        auto checkTitle = [&](bool held) {
+            DrawList dl;
+            strip.draw(ElementContext{}, dl, renderer, bar);
+            const auto r = strip.tabRect(0).inset(2.5f, 3.f);
+            const auto label = std::find_if(dl.texts.begin(), dl.texts.end(), [](const auto& t) {
+                return t.text.starts_with("chromiumembedded");
+            });
+            check(label != dl.texts.end() && label->tier == (held ? 2 : 1) &&
+                  label->clipRect.x >= r.x && label->clipRect.x + label->clipRect.z <= r.right() &&
+                  label->x >= r.x && label->x + label->drawScale *
+                      renderer.measureTextWidth(label->text, label->sizePt, label->weight) <= r.right(),
+                  "Long titles must fit inside the lifted glass, including during landing");
+        };
+        event(InputEvent::MouseDown, 0);
+        event(InputEvent::MouseMove, 16);
+        strip.tick(.05f);
+        checkTitle(true);
+        strip.tick(.15f);
+        checkTitle(true);
+        event(InputEvent::MouseUp, 16);
+        strip.tick(.03f);
+        checkTitle(false);
+    }
     // SafariMetricsTests and CompactTabAddressBarTests in SafariShell.
     for (auto [width, expected] : std::vector<std::pair<int,int>>{
              {834,280}, {1000,280}, {1200,290}, {1440,348}, {1600,387}}) {
@@ -1361,6 +1428,7 @@ int main(int argc, char** argv) {
 
         // 6. SeparateStrip external drop gap, drop reflow, and MouseUp-only close button.
         BrowserToolbar sepBar;
+        sepBar.tabLayout = "separate";
         sepBar.tabs = {{"One", "https://one.example"}, {"Two", "https://two.example"}};
         sepBar.layout(1200, 800);
         safarium::SeparateStrip strip;
@@ -1374,7 +1442,18 @@ int main(int argc, char** argv) {
               "SeparateStrip trailing tab smoothly slides right to open gap");
         const auto sepPre = strip.currentSlots();
         const Rect sepGap = strip.externalDropSlotRect();
+        const BrowserTab incoming{"Incoming", "https://in.example"};
+        sepBar.setExternalDrop(1, false, &incoming, sepGap.center());
+        sepBar.tick(.07f);
+        DrawList entering;
+        Renderer dropRenderer;
+        strip.draw(ElementContext{}, entering, dropRenderer, sepBar);
+        check(!entering.glassOverlay.empty() &&
+              std::any_of(entering.texts.begin(), entering.texts.end(), [](const auto& text) {
+                  return text.text == "Incoming" && text.tier == 2 && text.color.w > 0 && text.color.w < .8f;
+              }), "Separate destination shows the incoming tab fading in over the insertion gap");
         strip.clearExternalDrop();
+        sepBar.clearExternalDrop();
         sepBar.tabs.insert(sepBar.tabs.begin() + 1, BrowserTab{"In", "https://in.example"});
         strip.layout({0, 52, 1200, safarium::SeparateStrip::kHeight}, sepBar);
         strip.beginDropReflow(sepPre, 1, {sepGap.x + 25.f, sepGap.y, sepGap.w, sepGap.h});
@@ -1618,7 +1697,7 @@ int main(int argc, char** argv) {
                 DrawList frame;
                 tb.draw(c, frame, r);
                 check(std::any_of(frame.texts.begin(), frame.texts.end(), [&](const auto& glyph) {
-                    return glyph.text == "sf:arrow.clockwise" && std::abs(glyph.x - x) < .5f;
+                    return glyph.text == "sf:arrow.clockwise" && glyph.sizePt == 13.5f && std::abs(glyph.x - x) < .5f;
                 }), "Reload uses the compact pitch and keeps the standalone trailing inset");
             }
             check(!hoverAddress(tb.tabLayout == "compact" ? tabControls(tab).page : tab.x + 20),
@@ -2200,7 +2279,7 @@ int main(int argc, char** argv) {
                              (g.hoverAmount > 0 && g.hdrHoverShine > 0);
             check(!shine, "Reordering tab strips never emits HDR pointer shine");
             check(!frame.glassOverlay.empty() &&
-                  frame.glassOverlay.back().fillColor.w == safarium::glassButtonWhiteTint(false).w &&
+                  frame.glassOverlay.back().fillColor.w <= safarium::glassButtonWhiteTint(false).w &&
                   frame.glassOverlay.back().refractionAmount >= 24.f && frame.glassOverlay.back().blurMix < .2f,
                   "Reordering lifts the entire strip control in toolbar glass");
             strip.tick(.15f);
@@ -2208,7 +2287,7 @@ int main(int argc, char** argv) {
             c.darkMode = true;
             strip.draw(c, raised, renderer, toolbar);
             check(!raised.glassOverlay.empty() && !frame.glassOverlay.empty() &&
-                  raised.glassOverlay.back().fillColor.w == safarium::glassButtonWhiteTint(true).w &&
+                  raised.glassOverlay.back().fillColor.w == (delta.x ? 0.f : safarium::glassButtonWhiteTint(true).w) &&
                   raised.glassOverlay.back().shapes[0].hy > frame.glassOverlay.back().shapes[0].hy,
                   "The lifted glass grows smoothly and follows the dark toolbar");
             const Vec2 edge = delta.x ? Vec2{start.x, start.y + 20.f} : Vec2{start.x + 30.f, start.y};
@@ -2218,8 +2297,8 @@ int main(int argc, char** argv) {
             detached.popupTarget = &popup;
             strip.draw(c, detached, renderer, toolbar);
             check(strip.detached() && detached.glassOverlay.empty() && popup.glassOverlay.empty() &&
-                  popup.popupIgnoresMouse && popup.popupFrame.h > 100,
-                  "Leaving a strip must switch to a full preview without glass");
+                  popup.popupIgnoresMouse && (delta.x ? popup.popupFrame.h == 50 : popup.popupFrame.h > 100),
+                  "The horizontal strip starts at pill height and the rail retains its full preview");
             move.x = start.x; move.y = start.y;
             strip.input(move, toolbar);
             check(!strip.detached(), "Returning to the strip resumes the reorder");

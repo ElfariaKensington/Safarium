@@ -87,19 +87,11 @@ void NotifyPanel::open(std::string url, NotifyMeStore& store, double now) {
     error_.clear(); displayedError_.clear(); submittedPrompt_.clear();
     promptArea_ = PromptField{};
     promptArea_.placeholder = "Describe a change…";
-    promptArea_.config.fillColor = Vec4::rgba(0.f, 0.f, 0.f, 0.f);
-    promptArea_.config.borderColor = Vec4{};
-    promptArea_.config.borderWidth = 0.f;
-    promptArea_.config.focusBorderColor = Vec4{};
-    promptArea_.config.focusBorderWidth = 0.f;
-    promptArea_.config.focusHaloWidth = 0.f;
-    promptArea_.config.showFocusRing = false;
-    promptArea_.config.textColor = Vec4::hex(0x262626);
-    promptArea_.config.placeholderColor = Vec4::rgba(0.45f, 0.45f, 0.45f, 1.f);
+    prompt_style::configureSurface(promptArea_);
     promptArea_.onChange = [this](std::string) { error_.clear(); };
     expandSpring_.snap(0.f);
     timeRowSpring_.snap(1.f);
-    modeThumbSpring_.snap(1.f);
+    modeSeg_.snap(1);
     promptFocusAnim_ = 1.f;
     canSubmitAnim_ = 0.f;
     errorAnim_ = 0.f;
@@ -158,7 +150,7 @@ void NotifyPanel::openEditing(const NotifyMeTask& task, NotifyMeStore& store, do
     schedule_ = task.schedule;
     frequencyUnit_ = task.schedule.unit;
     oneOff_ = task.schedule.isOneOff();
-    modeThumbSpring_.snap(oneOff_ ? 0.f : 1.f);
+    modeSeg_.snap(oneOff_ ? 0 : 1);
     timeRowSpring_.snap((oneOff_ || usesTime(frequencyUnit_)) ? 1.f : 0.f);
     canSubmitAnim_ = trim(task.prompt).empty() ? 0.f : 1.f;
     synchronizeScheduleFields();
@@ -170,6 +162,7 @@ void NotifyPanel::dismiss(bool notifyClosed) {
     unitPopup_.close();
     sheet_.dismiss();
     pressed_ = PressTarget::None;
+    modeSeg_.cancelInteraction(oneOff_ ? 0 : 1);
     deleteBtn_.blur();
     cancelBtn_.blur();
     cancelBtn_.setEnabled(true);
@@ -403,6 +396,7 @@ bool NotifyPanel::input(const InputEvent& e, double now) {
     if (e.type == E::FocusLost || e.type == E::Cancel) {
         unitPopup_.close();
         pressed_ = PressTarget::None;
+        modeSeg_.cancelInteraction(oneOff_ ? 0 : 1);
         deleteBtn_.input(e);
         cancelBtn_.input(e);
         doneBtn_.input(e);
@@ -455,6 +449,12 @@ bool NotifyPanel::input(const InputEvent& e, double now) {
         }
         return true;
     }
+    if (modeSeg_.dragging) {
+        int nextMode = -1;
+        modeSeg_.handleInput(e, layout_.segment, layout_.at, layout_.every, oneOff_ ? 0 : 1, &nextMode);
+        if (nextMode >= 0 && stage_ == Stage::Edit) chooseOneOff(nextMode == 0);
+        return true;
+    }
     if (e.type == E::PointerLeave) {
         if (editing_) deleteBtn_.input(e);
         cancelBtn_.input(e);
@@ -489,8 +489,6 @@ bool NotifyPanel::input(const InputEvent& e, double now) {
             if (target == PressTarget::Done && canSubmit && layout_.done.w && layout_.done.contains(mouse)) { submit(); return true; }
             if (stage_ == Stage::Edit) {
                 if (target == PressTarget::Edit && layout_.edit.w && layout_.edit.contains(mouse)) { expanded_ = true; return true; }
-                if (target == PressTarget::At && layout_.at.w && layout_.at.contains(mouse)) { chooseOneOff(true); return true; }
-                if (target == PressTarget::Every && layout_.every.w && layout_.every.contains(mouse)) { chooseOneOff(false); return true; }
             }
         } else if (layout_.prompt.contains({e.x, e.y})) {
             promptArea_.input(e, editTime());
@@ -536,8 +534,7 @@ bool NotifyPanel::input(const InputEvent& e, double now) {
     }
     setFocus(Focus::None);
     if (layout_.edit.w && layout_.edit.contains(mouse)) pressed_ = PressTarget::Edit;
-    else if (layout_.at.w && layout_.at.contains(mouse)) pressed_ = PressTarget::At;
-    else if (layout_.every.w && layout_.every.contains(mouse)) pressed_ = PressTarget::Every;
+    else if (modeSeg_.handleInput(e, layout_.segment, layout_.at, layout_.every, oneOff_ ? 0 : 1)) return true;
     else if (layout_.unit.w && layout_.unit.contains(mouse)) {
         openUnitMenu();
         unitPopup_.frame = layout_.unit;
@@ -567,15 +564,13 @@ void NotifyPanel::draw(const ElementContext& ctx, DrawList& out, Renderer& rende
     const bool promptFocusedNow = focus_ == Focus::Prompt && stage_ == Stage::Edit;
     expandSpring_.target = expanded ? 1.f : 0.f;
     timeRowSpring_.target = showsTime ? 1.f : 0.f;
-    modeThumbSpring_.target = oneOff_ ? 0.f : 1.f;
+    modeSeg_.tick(dt, ctx.reducedMotion, oneOff_ ? 0 : 1);
     if (ctx.reducedMotion) {
         expandSpring_.snap(expandSpring_.target);
         timeRowSpring_.snap(timeRowSpring_.target);
-        modeThumbSpring_.snap(modeThumbSpring_.target);
     } else if (dt > 0.f) {
         expandSpring_.step(dt);
         timeRowSpring_.step(dt);
-        modeThumbSpring_.step(dt);
     }
     if (dt > 0.f) {
         deleteBtn_.tick(dt, ctx.reducedMotion);
@@ -672,14 +667,9 @@ void NotifyPanel::draw(const ElementContext& ctx, DrawList& out, Renderer& rende
         text("What should Safari look for?", x, y + 9, 15, FontWeight::Semibold, muted); y += 32;
 
         layout_.prompt = {x, y, available, promptHeight};
-        if (promptFocusedNow) {
-            rect(layout_.prompt, 20.f, {}, Vec4::rgba(0.51f, 0.70f, 1.f, 0.46f), 2.75f);
-        }
-        Rect innerPrompt = layout_.prompt.inset(2.5f);
-        const Vec4 innerBorder = lerp4(Vec4::rgba(0.f, 0.f, 0.f, 0.13f),
-                                       Vec4::rgba(0.44f, 0.61f, 0.87f, 0.33f), promptFocusAnim_);
-        const Vec4 innerFill = lerp4(Vec4::hex(0xe7e7e7), Vec4::hex(0xfafafa), promptFocusAnim_);
-        rect(innerPrompt, promptArea_.config.cornerRadius, innerFill, innerBorder, 0.95f);
+        prompt_style::drawPillSurface(c, dl, layout_.prompt, promptFocusAnim_,
+                                      promptArea_.config.cornerRadius, clip(r));
+        Rect innerPrompt = layout_.prompt.inset(prompt_style::kOuterInset);
         promptArea_.frame = {innerPrompt.x, innerPrompt.y,
                              innerPrompt.w - spinnerWidth, innerPrompt.h};
         promptArea_.setEnabled(stage_ == Stage::Edit);
@@ -743,19 +733,12 @@ void NotifyPanel::draw(const ElementContext& ctx, DrawList& out, Renderer& rende
             const float left = right - controlsWidth;
 
             Rect segment{left, y, kSegW, kControlHeight};
+            layout_.segment = segment;
             layout_.at = {segment.x + 2, y + 2, 33, 22};
             layout_.every = {segment.x + 35, y + 2, 46, 22};
-            rect(segment, 7, pillFill);
-            // Smooth spring-animated sliding thumb (Swift matchedGeometryEffect id: "mode")
-            const float mt = clampf(modeThumbSpring_.value, 0.f, 1.f);
-            const Rect activeSeg{lerpf(layout_.at.x, layout_.every.x, mt), y + 2,
-                                 lerpf(layout_.at.w, layout_.every.w, mt), 22};
-            dl.uiOverlayRects.push_back(makeRectCmd(c, activeSeg, 5, Vec4::rgba(1.f, 1.f, 1.f, a), {}, 0,
-                Vec4::rgba(0.f, 0.f, 0.f, 0.12f * a), 1.f, 0.5f, clip(r)));
-            text("At", layout_.at.center().x, y + 13, 13.5f, oneOff_ ? FontWeight::Medium : FontWeight::Regular,
-                 lerp4(rowInk, rowMuted, mt), 1);
-            text("Every", layout_.every.center().x, y + 13, 13.5f, oneOff_ ? FontWeight::Regular : FontWeight::Medium,
-                 lerp4(rowMuted, rowInk, mt), 1);
+            modeSeg_.draw(c, dl, segment, layout_.at, layout_.every,
+                          "At", "Every", tc.textPrimary, tc.textPrimary,
+                          13.f, FontWeight::Regular, FontWeight::Regular, a, clip(r));
             if (oneOff_) {
                 layout_.date = {segment.right() + kGap, y, right - (segment.right() + kGap), kControlHeight};
                 drawPicker(date_, layout_.date, a);

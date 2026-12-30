@@ -26,6 +26,22 @@ constexpr float compactTabLabelMinWidth = 84.f;
 constexpr float addressEditDuration = .155f;
 constexpr auto addressPrompt = "Search or enter website name";
 
+// Match CompactTabAddressBar's 14 × 11 template and rounded stroke ends.
+void drawPageMenuGlyph(const ElementContext& c, DrawList& out, Vec2 center, float opacity) {
+    constexpr float stroke = 1.45f;
+    const auto ink = toolbarInk(c, opacity);
+    for (int row = 0; row < 3; ++row) {
+        const float width = row == 2 ? 7.5f : 11.5f;
+        const Rect line{center.x - 5.8f - stroke / 2, center.y - 4 + row * 4 - stroke / 2,
+                        width + stroke, stroke};
+        out.uiMainRects.push_back(makeRectCmd(c, line, stroke / 2, ink));
+    }
+}
+
+void drawReloadGlyph(const ElementContext& c, DrawList& out, Vec2 center, float opacity) {
+    putTextCmd(c, out, "sf:arrow.clockwise", center.x, center.y, 13.5f, regular, toolbarInk(c, opacity), 1);
+}
+
 // Keep the placeholder's existing advance so the magnifier, truncation and
 // editor origin stay aligned when switching between focused and resting states.
 void styleAddressPrompt(Renderer& renderer, DrawList& out, size_t first) {
@@ -703,6 +719,7 @@ void BrowserToolbar::layout(float w, float h) {
     float inset = sidebarVisible ? clampf(sidebarInset,0,std::max(0.f,w-416)) : 0.f;
     bool resized = w != width_ || h != height_ || inset != contentLeft_;
     const bool tabLayoutChanged = tabLayout != previousTabLayout_;
+    if (tabLayoutChanged) restingTabColor_ = {};
     previousTabLayout_ = tabLayout;
     const bool snapOverviewNav = std::exchange(snapOverviewNavigation_, false);
     const bool customizationChanged = customization != lastCustomization_ ||
@@ -922,11 +939,14 @@ void BrowserToolbar::layout(float w, float h) {
         nav_.buttons.front().size *= nav_.frame.h / 36;
     }
     if (extensions.buttons.size() == 2) ew += .5f * forward;
-    float gap = customization ? 2.5f : extensions.buttons.size() == 2 ? 4.f : 10.f;
+    // Customized groups reserve 7.5 pt between capsules. Complete the
+    // 10 pt field margin on both sides after placing extension groups.
+    const float gap = customization ? 10.f - Metrics::kToolbarGroupGap : 10.f;
     for (auto& b : side_.buttons) b.placeholder = draggedItem == CustomToolbarItem::sidebar;
     for (auto& b : nav_.buttons) b.placeholder = draggedItem == CustomToolbarItem::backForward;
     for (auto& b : privacy_.buttons) b.placeholder = draggedItem == CustomToolbarItem::privacyReport;
-    layoutExtensionClusters(left, right, ew, gap);
+    layoutExtensionClusters(left, right, ew, customization ? Metrics::kToolbarGroupGap : gap);
+    if (customization) left += gap;
     // Compare final cells on both sides. Comparing an already shifted cell
     // with its pre-extension position accumulates the entire extension width
     // on every layout, even when the pointer is stationary.
@@ -1141,22 +1161,7 @@ Rect BrowserToolbar::reflowTabRect(int index) const {
     if (index < 0 || index >= int(dropFromSlots_.size()) || end.w <= 0) return end;
     const Rect start = dropFromSlots_[index];
     if (start.w <= 0) return end;
-    // Swift SafariMetrics.tabReflowDuration and tabReflowTimingFunction.
-    const float x = clampf(dropElapsed_ / dropDuration_, 0.f, 1.f);
-    if (dropDuration_ == safarium::Metrics::kCrossWindowTabDropDuration) {
-        const float t = x * x * (3.f - 2.f * x);
-        return {lerpf(start.x,end.x,t), lerpf(start.y,end.y,t),
-                lerpf(start.w,end.w,t), lerpf(start.h,end.h,t)};
-    }
-    float low = 0, high = 1;
-    for (int i = 0; i < 16; ++i) {
-        float t = (low + high) * .5f;
-        float inverse = 1 - t;
-        float curve = 3 * inverse * inverse * t * .16f + 3 * inverse * t * t * .30f + t * t * t;
-        if (curve < x) low = t; else high = t;
-    }
-    const float q = 1 - (low + high) * .5f;
-    const float t = 1 - q*q*q;
+    const float t = Metrics::tabReflowProgress(dropElapsed_, dropDuration_);
     return {lerpf(start.x,end.x,t), lerpf(start.y,end.y,t),
             lerpf(start.w,end.w,t), lerpf(start.h,end.h,t)};
 }
@@ -1190,7 +1195,7 @@ void BrowserToolbar::beginDropReflow(std::vector<Rect> fromSlots, int insertedIn
     } else if (fromSlots.size() == tabs.size()) {
         dropFromSlots_ = std::move(fromSlots);
         dropElapsed_ = 0;
-        dropDuration_ = .27f;
+        dropDuration_ = Metrics::kTabReflowDuration;
     }
 }
 
@@ -1246,13 +1251,16 @@ void BrowserToolbar::recomputeExternalDropTargets() {
 
 void BrowserToolbar::setExternalDrop(int insertionIndex, bool pinned,
                                      const BrowserTab* ghostTab, Vec2 pointer) {
-    if (standaloneAddress() || tabs.empty() || visible_ <= 0) return;
+    if (tabs.empty() || visible_ <= 0) return;
     if (ghostTab) {
+        if (standaloneAddress()) externalDropPinned_ = pinned;
         externalDropGhostActive_ = true;
         externalDropGhostTab_ = *ghostTab;
         externalDropPointer_ = pointer;
         if (reducedMotion_) externalDropGhostMorph_ = 1.f;
     }
+    // SeparateStrip owns the gap, but shares the incoming tab animation.
+    if (standaloneAddress()) return;
     const int clamped = std::clamp(insertionIndex, 0, int(tabs.size()));
     const bool entering = externalDropIndex_ < 0;
     if (!entering && externalDropIndex_ == clamped && externalDropPinned_ == pinned) return;
@@ -1279,7 +1287,7 @@ void BrowserToolbar::clearExternalDrop(bool animateClose) {
         dropFromSlots_.assign(tabs.size(), {});
         for (int j = 0; j < visible_; ++j) dropFromSlots_[first_ + j] = externalDropSlots_[j];
         dropElapsed_ = 0;
-        dropDuration_ = .27f;
+        dropDuration_ = Metrics::kTabReflowDuration;
     }
     externalDropIndex_ = -1;
     externalDropPinned_ = false;
@@ -1586,6 +1594,7 @@ void BrowserToolbar::cancel() {
     dragSlots_.clear();
     reorderSlots_.clear();
     dragStartWidths_.clear();
+    dragVelocities_.clear();
     dragPreHome_ = {};
     dragTargetHome_ = {};
     dragHomeRect_ = {};
@@ -2311,16 +2320,18 @@ bool BrowserToolbar::input(const InputEvent &e) {
         active_ = true;
         return false;
     }
-    if (dragging_ && !drag_.outside && !reducedMotion_ &&
+    if (dragging_ && tabs.size() > 1 && !reducedMotion_ &&
         (e.type == E::Cancel || e.type == E::FocusLost ||
          (e.type == E::KeyDown && e.keyCode == KeyCode::Escape)) &&
         down_.i >= first_ && down_.i < first_ + visible_ && first_ + visible_ <= int(tabs.size()) &&
         int(dragSlots_.size()) == visible_) {
         dropFromSlots_.assign(tabs.size(), {});
         std::copy(dragSlots_.begin(), dragSlots_.end(), dropFromSlots_.begin() + first_);
-        dropFromSlots_[down_.i] = visualTabRect(down_.i);
+        auto row = drag_;
+        row.elapsed = 0;
+        dropFromSlots_[down_.i] = row.frame(dragHomeRect_, track_, origin_, mouse_).inset(-2.5f, -3.f);
         dropElapsed_ = 0;
-        dropDuration_ = .27f;
+        dropDuration_ = Metrics::kTabReflowDuration;
         reorderLift_.land(down_.i);
     }
     if (e.type == E::FocusLost || e.type == E::Cancel) {
@@ -2593,6 +2604,7 @@ bool BrowserToolbar::input(const InputEvent &e) {
                 dragDepartingTab_ = switchingBg && canAnimateMorph ? oldSelected : -1;
                 dragEdgeScrollAccum_ = 0.f;
                 dragHomeRect_ = canAnimateMorph ? dragPreHome_ : dragTargetHome_;
+                dragVelocities_.assign(visible_, 0.f);
                 dragSlots_.resize(visible_);
                 dragStartWidths_.resize(visible_);
                 for (int j = 0; j < visible_; ++j) {
@@ -2649,7 +2661,7 @@ bool BrowserToolbar::input(const InputEvent &e) {
                 if (!releaseFrames.empty()) reorderLift_.land(to, pressed.i);
                 dropFromSlots_ = std::move(releaseFrames);
                 dropElapsed_ = 0;
-                dropDuration_ = .27f;
+                dropDuration_ = Metrics::kTabReflowDuration;
             } else {
                 detachSlots_ = std::move(detachFrames);
                 if (onTabDetach) onTabDetach(pressed.i, mouse_);
@@ -3213,17 +3225,7 @@ void BrowserToolbar::tick(float dt) {
                 dragEdgeScrollAccum_ = 0.f;
                 first_ += pullLeft ? -1 : 1;
                 layout(width_, height_);
-                if (externalDropGhostActive_) {
-        externalDropGhostMorph_ = reducedMotion_ ? 1.f : clampf(externalDropGhostMorph_ + dt / .14f, 0.f, 1.f);
-    } else if (externalDropGhostMorph_ > 0.f) {
-        externalDropGhostMorph_ = reducedMotion_ ? 0.f : clampf(externalDropGhostMorph_ - dt / .14f, 0.f, 1.f);
-    }
-    if (externalDropHidden_) {
-        externalDropHideMorph_ = reducedMotion_ ? 1.f : clampf(externalDropHideMorph_ + dt / .12f, 0.f, 1.f);
-    } else if (externalDropHideMorph_ > 0.f) {
-        externalDropHideMorph_ = reducedMotion_ ? 0.f : clampf(externalDropHideMorph_ - dt / .12f, 0.f, 1.f);
-    }
-    if (!dragging_) return;
+                dragVelocities_.assign(visible_, 0.f);
                 dragSlots_ = reorderSlots_;
                 for (int j = 0; j < visible_; ++j)
                     dragStartWidths_[j] = reorderSlots_[j].w;
@@ -3269,7 +3271,8 @@ void BrowserToolbar::tick(float dt) {
     float cursor = drag_.outside ? targetTrack.x : reorderSlots_.front().x;
     for (size_t p = 0; p < order.size(); ++p) {
         const int j = order[p];
-        if (j != from) dragSlots_[j].x = lerpf(dragSlots_[j].x, cursor, follow);
+        if (j != from)
+            Metrics::stepTabPosition(dragSlots_[j].x, dragVelocities_[j], cursor, dt, reducedMotion_);
         cursor += (j == from ? dragHomeRect_.w : dragSlots_[j].w) + gapAfter(p);
     }
     if (dragTrack_.w <= 0.f) dragTrack_ = track_;
@@ -3482,7 +3485,7 @@ void BrowserToolbar::drawTab(const ElementContext &c, DrawList &out, Renderer &r
         const float boosted = pageHot ? (privateCurrent ? .98f : (dark ? 1.f : std::max(opacity, .82f))) : opacity;
         const float effAlpha = alpha * boosted;
         if (hintAlpha < 0.995f)
-            drawMoreOptions(c, out, {ui.page, cy}, effAlpha * (1.f - hintAlpha));
+            drawPageMenuGlyph(c, out, {ui.page, cy}, effAlpha * (1.f - hintAlpha));
         if (hintAlpha > 0.005f)
             drawReaderOutlineGlyph(c, out, {ui.page, cy}, toolbarInk(c, effAlpha * hintAlpha));
     };
@@ -3553,18 +3556,19 @@ void BrowserToolbar::drawTab(const ElementContext &c, DrawList &out, Renderer &r
         if (!empty) {
             pageIcon(privateCurrent ? .74f : (dark && (c.windowActive || c.blackBackdrop) ? .82f : disclosure ? .51f : .41f));
             if (pageLoading) putTextCmd(c,out,"sf:xmark",reloadX,cy,13,FontWeight::Regular,toolbarInk(c,reloadHot ? .96f : .74f),1);
-            else if (hot > .001f) drawTabReload(c, out, {reloadX, cy}, reloadHot ? (privateCurrent ? .96f : .88f) : hot * (privateCurrent ? .74f : .52f));
+            else if (hot > .001f) drawReloadGlyph(c, out, {reloadX, cy}, reloadHot ? (privateCurrent ? .96f : .88f) : hot * (privateCurrent ? .74f : .52f));
         }
         drawAddressEditor(c, out, renderer, {start, r.y, end - start, r.h}, label);
         return;
     }
-    if (moving) over = 1;
-    bool close = !overviewActive && tabs.size() > 1 && !tab.pinned && over > .02f && !(moving && layout.shared);
+    // Hover controls must not replace the favicon or truncate the lifted label.
+    if (moving) over = 0;
+    bool close = !overviewActive && tabs.size() > 1 && !tab.pinned && over > .02f;
     bool reload = page && !tab.readerActive && (over > .1f || pageLoading);
     if (page) {
         if (reload) {
             if (pageLoading) putTextCmd(c,out,"sf:xmark",ui.reload,cy,13,FontWeight::Regular,toolbarInk(c,(reloadHot ? .96f : .74f)*alpha),1);
-            else drawTabReload(c, out, {ui.reload, cy}, alpha * (reloadHot ? (privateCurrent ? .96f : .88f) : over * (privateCurrent ? .74f : .56f)));
+            else drawReloadGlyph(c, out, {ui.reload, cy}, alpha * (reloadHot ? (privateCurrent ? .96f : .88f) : over * (privateCurrent ? .74f : .56f)));
         }
         if ((disclosure || r.w >= 112.f) && tab.pageIndicator)
             tab.pageIndicator(c, out, {ui.indicator - 9, cy - 9, 18, 18}, 1);
@@ -3696,7 +3700,7 @@ void BrowserToolbar::drawStandaloneAddress(const ElementContext &c, DrawList &ou
             drawReaderCap(addressContext, out, r, controls.page, pageHot, 1.f);
         } else {
             if (hintAlpha < 0.995f)
-                drawMoreOptions(addressContext, out, {controls.page, cy}, pageAlpha * (1.f - hintAlpha));
+                drawPageMenuGlyph(addressContext, out, {controls.page, cy}, pageAlpha * (1.f - hintAlpha));
             if (hintAlpha > 0.005f)
                 drawReaderOutlineGlyph(addressContext, out, {controls.page, cy}, toolbarInk(addressContext, pageAlpha * hintAlpha));
         }
@@ -3716,7 +3720,7 @@ void BrowserToolbar::drawStandaloneAddress(const ElementContext &c, DrawList &ou
         if (pageLoading) {
             putTextCmd(addressContext, out, "sf:xmark", controls.reload, cy, 13, FontWeight::Regular, toolbarInk(addressContext, reloadHot ? .96f : .74f), 1);
         } else {
-            drawTabReload(addressContext, out, {controls.reload, cy}, reloadHot ? (privateMode ? .96f : .88f) : (privateMode ? .74f : .62f));
+            drawReloadGlyph(addressContext, out, {controls.reload, cy}, reloadHot ? (privateMode ? .96f : .88f) : (privateMode ? .74f : .62f));
         }
     }
     if (translate) {
@@ -4077,6 +4081,12 @@ void BrowserToolbar::drawTabs(const ElementContext &c, DrawList &out, Renderer &
             }
         }
         if (privateTint) applyPrivatePillSurface(c, out, firstGlass, firstRect);
+        if (out.glassMain.size() > firstGlass) {
+            auto& tab = out.glassMain.back();
+            const float landing = reorderLift_.landingProgress(selected);
+            if (!dragging_ && landing == 0.f) rememberTabColor(tab);
+            tintDraggedTab(addressContext, tab, landing, restingTabColor_);
+        }
         if (selection_.contains(selected))
             out.uiMainRects.push_back(makeRectCmd(c, pill, 15, {}, toolbarInk(c, c.darkMode ? .36f : .26f), 1.5f));
         safarium::drawSafariAddressFocusRing(c, out, pill, addressProgress());
@@ -4115,8 +4125,9 @@ void BrowserToolbar::drawTabs(const ElementContext &c, DrawList &out, Renderer &
         ElementContext tabCtx = c;
         if (current && privateMode) tabCtx.darkMode = true;
         const auto clip = reorderLift_.landingClip(i, r, [this](int n) { return visualTabRect(n); }, landing);
-        const ScopedPopoverTransform settle(out, {r.center(), reorderLift_.landingScale(i), 1.f}, clip);
-        drawTab(tabCtx, out, renderer, i, r, false, current);
+        const float scale = reorderLift_.landingScale(i);
+        const ScopedPopoverTransform settle(out, {r.center(), scale, 1.f}, clip);
+        drawTab(tabCtx, out, renderer, i, tabLiftBounds(r, scale), false, current);
         if (opacity < 1) {
             for (auto j = rectStart; j < out.uiMainRects.size(); ++j) {
                 out.uiMainRects[j].fillColor.w *= opacity;
@@ -4129,21 +4140,26 @@ void BrowserToolbar::drawTabs(const ElementContext &c, DrawList &out, Renderer &
         }
     }
     if (dragging_) drawDrag(c, out, renderer);
-    if (externalDropIndex_ >= 0 && externalDropGhostActive_ && externalDropGhostMorph_ > 0.01f &&
-        externalDropSlot_.w > 10.f && externalDropSlot_.h > 10.f) {
+    drawExternalTab(c, out, renderer, track_, externalDropSlotRect());
+}
+
+void BrowserToolbar::drawExternalTab(const ElementContext& c, DrawList& out, Renderer& renderer,
+                                     Rect track, Rect slot) {
+    if (externalDropGhostActive_ && externalDropGhostMorph_ > 0.01f &&
+        slot.w > 10.f && slot.h > 10.f) {
         const float pm = externalDropGhostMorph_ * externalDropGhostMorph_ * (3.f - 2.f * externalDropGhostMorph_);
-        const float pillW = std::max(28.f, externalDropSlot_.w - 5.f);
-        const float pillH = std::max(24.f, externalDropSlot_.h - 6.f);
-        const float cx = clampf(externalDropPointer_.x, track_.x + pillW * 0.5f,
-                                std::max(track_.x + pillW * 0.5f, track_.right() - pillW * 0.5f));
-        const float cy = track_.center().y;
+        const float pillW = std::max(28.f, slot.w - 5.f);
+        const float pillH = std::max(24.f, slot.h - 6.f);
+        const float cx = clampf(externalDropPointer_.x, track.x + pillW * 0.5f,
+                                std::max(track.x + pillW * 0.5f, track.right() - pillW * 0.5f));
+        const float cy = track.center().y;
         Rect card{cx - pillW * 0.5f, cy - pillH * 0.5f, pillW, pillH};
         const float liftScale = lerpf(0.92f, 1.035f, pm);
         const ScopedPopoverTransform lift(out, {card.center(), liftScale, 1.f});
         card = tabLiftBounds(card, liftScale);
         auto face = c;
         if (privateMode) face.darkMode = true;
-        drawReorderingTabGlass(face, out, card);
+        drawReorderingTabGlass(face, out, card, pm, restingTabColor_);
         if (!out.glassOverlay.empty()) {
             auto& g = out.glassOverlay.back();
             g.transparency = 1.f - (1.f - g.transparency) * pm;
@@ -4194,33 +4210,27 @@ void BrowserToolbar::drawTabs(const ElementContext &c, DrawList &out, Renderer &
 void BrowserToolbar::drawDrag(const ElementContext &c, DrawList &out, Renderer &renderer) {
     Rect card = drag_.frame(dragHomeRect_, track_, origin_, mouse_);
     const float morph = drag_.progress();
-    if (drag_.outside || tabs.size() == 1) {
-        detachedPreviewRelative_ = {card.x - mouse_.x, card.y - mouse_.y, card.w, card.h};
-    }
-    if ((drag_.outside || tabs.size() == 1) && externalDropHideMorph_ >= 0.99f) return;
-    const size_t r0 = out.popupTarget ? out.popupTarget->uiOverlayRects.size() : out.uiOverlayRects.size();
-    const size_t i0 = out.popupTarget ? out.popupTarget->images.size() : out.images.size();
-    const size_t t0 = out.popupTarget ? out.popupTarget->texts.size() : out.texts.size();
-    if ((drag_.outside || tabs.size() == 1) && externalDropHideMorph_ > 0.f) {
-        const float pm = externalDropHideMorph_ * externalDropHideMorph_ * (3.f - 2.f * externalDropHideMorph_);
-        const float w = lerpf(card.w, std::max(28.f, dragHomeRect_.w - 5.f), pm);
-        const float h = lerpf(card.h, std::max(24.f, dragHomeRect_.h - 6.f), pm);
+    if (drag_.outside || morph > 0.f)
+        drawDetachedTab(c, out, renderer, down_.i, mouse_, card, morph, reorderLift_.scale());
+    else
+        drawDragCard(c, out, renderer, down_.i, card, 0.f, reorderLift_.scale(), false);
+}
+
+void BrowserToolbar::drawDetachedTab(const ElementContext& c, DrawList& out, Renderer& renderer, int index,
+                                     Vec2 pointer, Rect card, float morph, float lift, const DragFace& drawFace) {
+    detachedPreviewRelative_ = {card.x - pointer.x, card.y - pointer.y, card.w, card.h};
+    if (externalDropHideMorph_ >= .99f) return;
+    const float pm = externalDropHideMorph_ * externalDropHideMorph_ * (3.f - 2.f * externalDropHideMorph_);
+    DrawList& layer = out.popupTarget ? *out.popupTarget : out;
+    const ScopedPopoverTransform fade(layer, {card.center(), 1.f, 1.f - pm});
+    if (pm > 0.f) {
+        const auto home = drawFace && separateTabRect ? separateTabRect(index) : dragHomeRect_;
+        const float w = lerpf(card.w, std::max(28.f, home.w - 5.f), pm);
+        const float h = lerpf(card.h, std::max(24.f, home.h - 6.f), pm);
         const Vec2 center = card.center();
         card = {center.x - w * 0.5f, center.y - h * 0.5f, w, h};
     }
-    drawDragCard(c, out, renderer, down_.i, card, morph);
-    if ((drag_.outside || tabs.size() == 1) && externalDropHideMorph_ > 0.f) {
-        const float pm = externalDropHideMorph_ * externalDropHideMorph_ * (3.f - 2.f * externalDropHideMorph_);
-        const float alpha = 1.f - pm;
-        DrawList& layer = out.popupTarget ? *out.popupTarget : out;
-        for (size_t j = r0; j < layer.uiOverlayRects.size(); ++j) {
-            layer.uiOverlayRects[j].fillColor.w *= alpha;
-            layer.uiOverlayRects[j].borderColor.w *= alpha;
-            layer.uiOverlayRects[j].shadowColor.w *= alpha;
-        }
-        for (size_t j = i0; j < layer.images.size(); ++j) layer.images[j].style.opacity *= alpha;
-        for (size_t j = t0; j < layer.texts.size(); ++j) layer.texts[j].color.w *= alpha;
-    }
+    drawDragCard(c, out, renderer, index, card, morph, lift, true, drawFace);
 }
 
 void BrowserToolbar::drawSingleTabDragPreview(const ElementContext& c, DrawList& out, Renderer& renderer,
@@ -4228,28 +4238,27 @@ void BrowserToolbar::drawSingleTabDragPreview(const ElementContext& c, DrawList&
     if (index < 0 || index >= int(tabs.size())) return;
     const float w = drag_.previewWidth, h = drag_.previewHeight;
     detachedPreviewRelative_ = {-w * .5f, -h * .5f, w, h};
-    drawDragCard(c, out, renderer, index, detachedPreviewAt(pointer), 1.f);
+    drawDragCard(c, out, renderer, index, detachedPreviewAt(pointer), 1.f, 1.f, true);
 }
 
 void BrowserToolbar::drawDragCard(const ElementContext& c, DrawList& out, Renderer& renderer,
-                                 int index, Rect card, float t) {
+                                 int index, Rect card, float t, float liftScale, bool detached, const DragFace& drawFace) {
     const bool overflow =
-        out.popupTarget && (tabs.size() == 1 || drag_.outside || t > 0 ||
+        out.popupTarget && (detached ||
                             card.y < 0 || card.bottom() > height_ || card.x < 0 || card.right() > width_);
     DrawList &layer = overflow ? *out.popupTarget : out;
     if (overflow) {
         layer.popupFrame = card.inset(-12);
         layer.popupIgnoresMouse = true;
     }
-    const bool reordering = dragging_ && !drag_.outside && tabs.size() > 1 && t == 0.f;
-    const float scale = dragging_ ? lerpf(reorderLift_.scale(), 1.f, t) : 1.f;
+    const float scale = lerpf(liftScale, 1.f, t);
     const ScopedPopoverTransform lift(layer, {card.center(), scale, 1.f});
     card = tabLiftBounds(card, scale);
     const float width = card.w, height = card.h;
-    if (reordering) {
+    if (!detached) {
         auto face = c;
         if (privateMode && index == selected) face.darkMode = true;
-        drawReorderingTabGlass(face, layer, card);
+        drawReorderingTabGlass(face, layer, card, reducedMotion_ ? 1.f : reorderLift_.progress(), restingTabColor_);
     } else {
         // The framework selects glass at exactly zero. The first detached
         // frame can be drawn before tick has advanced the card transition.
@@ -4258,6 +4267,9 @@ void BrowserToolbar::drawDragCard(const ElementContext& c, DrawList& out, Render
             layer.uiOverlayRects.back().radius = lerpf(15.f, 0.f, t);
     }
     const float imageAlpha = clampf((t - .25f) * 2, 0, 1);
+    // Retire the address/title before the thumbnail (or its fallback title)
+    // appears at the same center point.
+    const float faceAlpha = 1.f - clampf((t - .05f) / .25f, 0.f, 1.f);
     if (imageAlpha > 0) {
         const auto first = layer.uiOverlayRects.size(), label = layer.texts.size(), image = layer.images.size();
         if (drawDragPreview)
@@ -4275,33 +4287,34 @@ void BrowserToolbar::drawDragCard(const ElementContext& c, DrawList& out, Render
             layer.images[j].style.opacity *= imageAlpha;
         for (auto j = label; j < layer.texts.size(); ++j)
             layer.texts[j].color.w *= imageAlpha;
-        if (imageAlpha >= 1) return;
     }
+    if (faceAlpha <= 0.f) return;
     static thread_local DrawList lifted;
     lifted.clear();
     ElementContext tabCtx = c;
     if (index == selected && privateMode) tabCtx.darkMode = true;
-    drawTab(tabCtx, lifted, renderer, index, {card.x - 2.5f, card.center().y - 18, width + 5, 36}, true, index == selected);
+    if (drawFace) drawFace(lifted, card);
+    else drawTab(tabCtx, lifted, renderer, index, {card.x - 2.5f, card.center().y - 18, width + 5, 36}, true, index == selected);
     const size_t baseOverlayRects = layer.uiOverlayRects.size();
     for (auto &rect : lifted.uiMainRects) {
-        rect.fillColor.w *= 1 - imageAlpha;
-        rect.borderColor.w *= 1 - imageAlpha;
+        rect.fillColor.w *= faceAlpha;
+        rect.borderColor.w *= faceAlpha;
         layer.uiOverlayRects.push_back(rect);
     }
     for (auto &rect : lifted.uiOverlayRects) {
-        rect.fillColor.w *= 1 - imageAlpha;
-        rect.borderColor.w *= 1 - imageAlpha;
+        rect.fillColor.w *= faceAlpha;
+        rect.borderColor.w *= faceAlpha;
         layer.uiOverlayRects.push_back(rect);
     }
     for (auto &image : lifted.images) {
         image.style.layer = ImageLayer::Overlay;
-        image.style.opacity *= 1 - imageAlpha;
+        image.style.opacity *= faceAlpha;
         image.afterRects = baseOverlayRects + std::min(image.afterRects, lifted.uiMainRects.size());
         layer.images.push_back(std::move(image));
     }
     for (auto &text : lifted.texts) {
         text.tier = 2;
-        text.color.w *= 1 - imageAlpha;
+        text.color.w *= faceAlpha;
         layer.texts.push_back(std::move(text));
     }
 }

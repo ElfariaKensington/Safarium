@@ -14,7 +14,7 @@ string(REPLACE "LiquidGlass" "SafariumGlass" source_text "${source_text}")
 file(CONFIGURE OUTPUT "${_glass_dir}/CMakeLists.txt" CONTENT "@source_text@" @ONLY)
 file(GLOB _glass_files RELATIVE "${LG_SOURCE_DIR}" "${LG_SOURCE_DIR}/src/*")
 foreach(source IN LISTS _glass_files)
-    if(NOT source MATCHES "/(control_elements|presentation)[.]inl$")
+    if(NOT source MATCHES "/(control_elements|presentation)[.]inl$" AND NOT source STREQUAL "src/elements.hpp")
         configure_file("${LG_SOURCE_DIR}/${source}" "${_glass_dir}/${source}" COPYONLY)
     endif()
 endforeach()
@@ -35,6 +35,27 @@ file(CONFIGURE OUTPUT "${_glass_dir}/src/control_elements.inl" CONTENT "@source_
 file(READ "${LG_SOURCE_DIR}/src/presentation.inl" source_text)
 safarium_glass_setting("float maxStretch = 0.032f" "float maxStretch = 0.f")
 file(CONFIGURE OUTPUT "${_glass_dir}/src/presentation.inl" CONTENT "@source_text@" @ONLY)
+
+# Backport distant shine tracking until the pinned library includes it.
+file(READ "${LG_SOURCE_DIR}/src/elements.hpp" source_text)
+safarium_glass_setting([=[    } else {
+        // The closest point on the inner box is the origin of the rounded cap.]=]
+[=[    } else {
+        // Keep short drags direct, then ease travel along flat edges with distance.
+        const Vec2 center{s.cx, s.cy};
+        const Vec2 offset = p - center;
+        const float ox = std::max(0.f, std::abs(offset.x) - w);
+        const float oy = std::max(0.f, std::abs(offset.y) - h);
+        constexpr float direct = 24.f;
+        if (ox * ox + oy * oy > direct * direct) {
+            const float beyond = std::hypot(ox, oy) - direct;
+            // The half-diagonal keeps the shortened ray outside the box.
+            const float reach = std::hypot(w, h);
+            p = center + offset * (reach / std::hypot(reach, beyond));
+        }
+
+        // The closest point on the inner box is the origin of the rounded cap.]=])
+file(CONFIGURE OUTPUT "${_glass_dir}/src/elements.hpp" CONTENT "@source_text@" @ONLY)
 unset(source_text)
 
 function(safarium_add_private_glass)

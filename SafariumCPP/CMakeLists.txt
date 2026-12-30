@@ -15,7 +15,7 @@ if(MSVC)
 endif()
 
 # Desktop builds share a single, verified upstream release.
-set(SAFARIUM_LIQUIDGLASS_REVISION b629b67b0c54af5c95db4ea74b9cb0a1c110b702)
+set(SAFARIUM_LIQUIDGLASS_REVISION d526fe55e564e9c709fae761665181a45ee4d491)
 set(SAFARIUM_LIQUIDGLASS_DIR "" CACHE PATH "Optional clean checkout of the pinned LiquidGlassCPP revision")
 if(SAFARIUM_LIQUIDGLASS_DIR)
     find_package(Git REQUIRED)
@@ -44,7 +44,7 @@ else()
     FetchContent_Declare(liquidglasscpp
         SOURCE_SUBDIR safarium_deferred_build
         URL "https://codeload.github.com/ElfariaKensington/LiquidGlassCPP/tar.gz/${SAFARIUM_LIQUIDGLASS_REVISION}"
-        URL_HASH SHA256=fa6fc8ba00f7a4e4243c4070b64b1528395822146878c3ab76f1cd5a08422517)
+        URL_HASH SHA256=7195e960d10344571f4f8df740e77f8a9d0968bf2896f16ccb6632bf471416b5)
     FetchContent_MakeAvailable(liquidglasscpp)
     set(LG_SOURCE_DIR "${liquidglasscpp_SOURCE_DIR}")
 endif()

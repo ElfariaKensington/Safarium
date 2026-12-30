@@ -1258,6 +1258,7 @@ private:
     std::array<float,5> describePillHover_{};
     bool describeRevealField_ = false;
     float describeHomeFocus_ = 0.f;
+    float describeSubmittedFocus_ = 0.f;
     float describeNextReady_ = 0.f;
     float describeBackHover_ = 0.f;
     float describeBuildAnim_ = 0.f;
@@ -1443,6 +1444,18 @@ private:
         }
         return -1;
     }
+    struct FavoriteExit {
+        FavoriteSite site;
+        TileMotion motion;
+        FavoritePose pose;
+        int index, previousCount;
+        lg::Animated<float> opacity{1.f};
+        lg::PopoverTransform transform(lg::Vec2 center) const {
+            return {center, .68f + .32f * opacity.value(), opacity.value()};
+        }
+    };
+    std::vector<FavoriteExit> startFavoriteExits_, addressFavoriteExits_;
+    void removeFavorite(int index, const std::string& url, bool panel);
     std::vector<TileMotion> tileMotion_;
     FavoriteJiggle favoriteJiggle_;
     bool drewFavorites_ = false;
@@ -1457,6 +1470,7 @@ private:
     std::vector<RecentVisit::Page> recentPillMenuPages_;
     struct RecentDetailState {
         bool open = false;
+        bool historyLoaded = false;
         std::string domain;
         std::string title;
         uint32_t brandColor = 0x007AFF;

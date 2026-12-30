@@ -1,6 +1,7 @@
 #pragma once
 #include "glass_button_style.hpp"
 #include "prompt_field.hpp"
+#include "square_segmented_control.hpp"
 
 #include "context_menu.hpp"
 #include "browsing_stores.hpp"
@@ -18,7 +19,7 @@ public:
     bool isAnimating() const {
         if (!sheet_.isRendered()) return false;
         return methodAlert_.isAnimating() || sheet_.animating() || expandSpring_.moving() || timeRowSpring_.moving() ||
-               modeThumbSpring_.moving() || animMoving_ ||
+               modeSeg_.moving() || animMoving_ ||
                (sheet_.isOpen() && (stage_ == Stage::Analyzing || stage_ == Stage::Saved));
     }
     bool input(const lg::InputEvent&, double now);
@@ -44,9 +45,9 @@ private:
     enum class Stage { Edit, Analyzing, Choosing, Saved };
     SitePermissionDialog methodAlert_;
     enum class Focus { None, Prompt, Interval, Date, Time };
-    enum class PressTarget { None, Cancel, Done, Edit, At, Every };
+    enum class PressTarget { None, Cancel, Done, Edit };
     struct Layout {
-        lg::Rect prompt, edit, at, every, interval, unit, date, time, cancel, done;
+        lg::Rect prompt, edit, segment, at, every, interval, unit, date, time, cancel, done;
     } layout_;
     lg::ModalSheet sheet_;
     lg::PopUpButton unitPopup_;
@@ -66,7 +67,7 @@ private:
     bool animMoving_ = false;
     lg::Spring1D expandSpring_{0.f, 0.28f, 0.86f};
     lg::Spring1D timeRowSpring_{1.f, 0.28f, 0.86f};
-    lg::Spring1D modeThumbSpring_{1.f, 0.26f, 0.86f};
+    SquareSegmentedControl modeSeg_{};
     float promptFocusAnim_ = 0.f;
     float canSubmitAnim_ = 0.f;
     float errorAnim_ = 0.f;
