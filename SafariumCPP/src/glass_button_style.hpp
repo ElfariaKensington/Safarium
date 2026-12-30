@@ -328,15 +328,20 @@ inline void tintDraggedTab(const lg::ElementContext& ctx, lg::GlassCmdGPU& glass
     if (restingColor.w <= 0.f) restingColor = glass.fillColor;
     if (ctx.darkMode) {
         // Dark-mode webpage pills and fallback glass buttons use high-RGB, low-alpha
-        // lifts (e.g. #d1d1cb @ 0.16 or #ffffff @ 0.095) over a dark base. Composite
-        // them against #17191a before applying 0.85 alpha so dark tabs never whiten.
+        // lifts (e.g. #d1d1cb @ 0.16 or #ffffff @ 0.095) over a dark base, and a
+        // stale light-tab color can arrive when dragging an inactive dark tab.
+        // Never allow a light/white tint on a dark-mode tab.
         const float luma = 0.2126f * restingColor.x + 0.7152f * restingColor.y + 0.0722f * restingColor.z;
-        if (luma > 0.45f && restingColor.w < 0.45f) {
-            const auto base = lg::Vec4::hex(0x17191a);
-            const float a = lg::clampf(restingColor.w, 0.f, 1.f);
-            restingColor.x = lg::lerpf(base.x, restingColor.x, a);
-            restingColor.y = lg::lerpf(base.y, restingColor.y, a);
-            restingColor.z = lg::lerpf(base.z, restingColor.z, a);
+        if (luma > 0.45f) {
+            if (restingColor.w < 0.45f) {
+                const auto base = lg::Vec4::hex(0x17191a);
+                const float a = lg::clampf(restingColor.w, 0.f, 1.f);
+                restingColor.x = lg::lerpf(base.x, restingColor.x, a);
+                restingColor.y = lg::lerpf(base.y, restingColor.y, a);
+                restingColor.z = lg::lerpf(base.z, restingColor.z, a);
+            } else {
+                restingColor = lg::Vec4::hex(0x3a3a3e, .28f);
+            }
         }
     }
     const float alpha = .85f * amount;

@@ -582,7 +582,11 @@ void SeparateStrip::draw(const ElementContext& ctx, DrawList& out, Renderer& ren
             auto& tab = out.glassMain.back();
             const float landing = reorderLift_.landingProgress(index);
             if (!dragging_ && landing == 0.f) toolbar.rememberTabColor(tab);
-            tintDraggedTab(ctx, tab, landing, toolbar.restingTabColor_);
+            if (landing > 0.f) {
+                const auto restColor = tab.tintColor.w > 0.f ? tab.tintColor : tab.fillColor;
+                tintDraggedTab(ctx, tab, landing, restColor);
+                tab.fillColor.w *= 1.f - landing;
+            }
         }
     };
     if (!dragging_ || pressed_ != toolbar.selected) pill(toolbar.selected, active);

@@ -7536,6 +7536,23 @@ static bool renderTabPreviews(SafariumApp& app, Renderer& renderer, const fs::pa
     if (std::abs(pixel(252, 232) - pixel(564, 232)) < 10 ||
         std::abs(pixel(252, 120) - pixel(564, 120)) > 3) return false;
 
+    // A dark webpage with blackBackdrop must keep the hover preview card in dark mode.
+    {
+        auto darkCtx = ctx;
+        darkCtx.darkMode = true;
+        darkCtx.blackBackdrop = true;
+        auto darkCard = scene();
+        darkCard.backdropRects.push_back(makeRectCmd(darkCtx, {0, 0, 660, 300}, 0, Vec4::hex(0x0f0f0f)));
+        app.toolbar().drawPreviewCard(darkCtx, darkCard, renderer, 0, {36, 38, 276, 224});
+        bool whiteTitle = false;
+        for (const auto& text : darkCard.texts)
+            if (text.tier == 2 && text.text == "Start Page" && text.color.x > .8f) whiteTitle = true;
+        if (darkCard.glassOverlay.empty() || darkCard.glassOverlay.back().darkMode == 0u || !whiteTitle) {
+            std::cerr << "Dark preview card lost dark mode on blackBackdrop\n";
+            return false;
+        }
+    }
+
     BrowserToolbar bar;
     bar.tabs = {{"A long page title that wraps across three lines in the active address field preview",
                  "https://www.example.org/articles/example"}};

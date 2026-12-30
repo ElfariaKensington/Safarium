@@ -39,7 +39,8 @@ void drawPageMenuGlyph(const ElementContext& c, DrawList& out, Vec2 center, floa
 }
 
 void drawReloadGlyph(const ElementContext& c, DrawList& out, Vec2 center, float opacity) {
-    putTextCmd(c, out, "sf:arrow.clockwise", center.x, center.y, 13.5f, regular, toolbarInk(c, opacity), 1);
+    // Compensate for sf:arrow.clockwise's top arrowhead overhang so the circular loop aligns with adjacent icons.
+    putTextCmd(c, out, "sf:arrow.clockwise", center.x, center.y - 1.f, 13.5f, regular, toolbarInk(c, opacity), 1);
 }
 
 // Keep the placeholder's existing advance so the magnifier, truncation and
@@ -4085,7 +4086,11 @@ void BrowserToolbar::drawTabs(const ElementContext &c, DrawList &out, Renderer &
             auto& tab = out.glassMain.back();
             const float landing = reorderLift_.landingProgress(selected);
             if (!dragging_ && landing == 0.f) rememberTabColor(tab);
-            tintDraggedTab(addressContext, tab, landing, restingTabColor_);
+            if (landing > 0.f) {
+                const auto restColor = tab.tintColor.w > 0.f ? tab.tintColor : tab.fillColor;
+                tintDraggedTab(addressContext, tab, landing, restColor);
+                tab.fillColor.w *= 1.f - landing;
+            }
         }
         if (selection_.contains(selected))
             out.uiMainRects.push_back(makeRectCmd(c, pill, 15, {}, toolbarInk(c, c.darkMode ? .36f : .26f), 1.5f));
@@ -4540,7 +4545,7 @@ void BrowserToolbar::drawPreviewCard(const ElementContext& c, DrawList& out, Ren
                                      int index, Rect box, bool reserveCloseButton) const {
     const auto& tab = tabs[index];
     ElementContext preview = c;
-    if (preview.blackBackdrop) preview.darkMode = false;
+    preview.blackBackdrop = false;
     drawPreviewGlass(preview, out, box);
     if (drawHoverPreview) drawHoverPreview(preview, out, index, box);
     else if (drawDragPreview) drawDragPreview(preview, out, index, {box.x, box.y, box.w, box.h - 60});

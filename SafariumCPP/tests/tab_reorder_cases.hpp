@@ -168,22 +168,23 @@ inline void checkTabReorderMotion(const std::function<void(bool, const char*)>& 
                 send(E::KeyDown, origin);
                 frame(.4f);
             }
-            // Dark webpage pills (#d1d1cb @ 0.16) and empty fallbacks (#ffffff @ 0.095)
-            // must stay dark charcoal at 0.85 tint alpha instead of whitening.
+            // Dark webpage pills (#d1d1cb @ 0.16), empty fallbacks (#ffffff @ 0.095), and
+            // stale light-tab fills (#ffffff @ 0.54) must stay dark charcoal at 0.85 tint alpha.
             {
                 ElementContext darkCtx{};
                 darkCtx.vpW = 900;
                 darkCtx.vpH = 600;
                 darkCtx.darkMode = true;
                 darkCtx.windowActive = true;
-                for (Vec4 src : {Vec4::hex(0xd1d1cb, .16f), Vec4::hex(0x868686, .16f), Vec4{}}) {
+                for (Vec4 src : {Vec4::hex(0xd1d1cb, .16f), Vec4::hex(0x868686, .16f),
+                                 Vec4::hex(0xffffff, .54f), Vec4{}}) {
                     DrawList dl;
                     drawReorderingTabGlass(darkCtx, dl, {20, 10, 180, 30}, 1.f, src);
                     check(!dl.glassOverlay.empty(), "Missing dark dragged tab glass");
                     const auto t = dl.glassOverlay.back().tintColor;
                     const float luma = 0.2126f * t.x + 0.7152f * t.y + 0.0722f * t.z;
                     check(std::abs(t.w - .85f) < .01f && luma < .30f,
-                          "Dark dragged tab must not whiten when resting fill is a low-alpha light lift");
+                          "Dark dragged tab must not whiten when resting fill is a light lift or stale light tab");
                 }
             }
         }
