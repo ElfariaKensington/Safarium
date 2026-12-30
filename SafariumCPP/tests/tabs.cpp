@@ -651,15 +651,19 @@ int main(int argc, char** argv) {
     check(bar.displayAddress({"Start Page", {}}) == "Start Page", "Missing URL display");
     check(bar.displayAddress({"History", "safarium://history"}) == "Search or enter website name",
           "Internal address placeholder");
-    for (auto mode : {"compact", "separate"}) {
+    for (auto mode : {"compact", "separate", "vertical"}) {
         BrowserToolbar chrome;
         safarium::ToolbarCustomizationStore store(false, false);
         chrome.customization = &store;
         chrome.tabLayout = mode;
         chrome.tabs.resize(4);
         chrome.tabs[0].address = "https://example.test/";
+        bool drewFavicon = false;
+        chrome.tabs[0].favicon = [&](const ElementContext&, DrawList&, Rect, float) { drewFavicon = true; };
         chrome.extensions.buttons.resize(3);
+        chrome.setTranslateState(true, false);
         chrome.layout(900, 600);
+        for (int i = 0; i < 30; ++i) chrome.tick(1.f / 60.f);
         const auto field = chrome.tabRect(0);
         check(field.x - chrome.extensions.frame.right() >= 10.f,
               "The address field must clear neighboring extension glass");
@@ -671,14 +675,56 @@ int main(int argc, char** argv) {
         const bool compact = chrome.tabLayout == "compact";
         const float pageX = compact ? field.right() - 20 : field.x + 20;
         std::vector<float> bars;
+        float pageAlpha = -1.f;
         for (const auto& rect : frame.uiMainRects)
-            if (std::abs(rect.x - pageX + 6.525f) < .01f && std::abs(rect.h - 1.45f) < .01f)
+            if (std::abs(rect.x - (pageX - 6.0f)) < .01f && std::abs(rect.h - 1.0f) < .01f) {
                 bars.push_back(rect.w);
+                pageAlpha = rect.fillColor.w;
+            }
         check(bars.size() == 3 && bars[0] == bars[1] && bars[1] > bars[2],
               "Page Menu has two equal strokes and a short final stroke on the correct side");
         check(std::any_of(frame.texts.begin(), frame.texts.end(), [](const auto& text) {
             return text.text == "sf:arrow.clockwise";
-        }) == !compact, "Only Separate keeps Reload visible before hover");
+        }) == !compact, "Only Separate and Vertical keep Reload visible before hover");
+        check(drewFavicon == compact,
+              "Separate and Vertical omit the site favicon from the resting address bar");
+        check(std::none_of(frame.texts.begin(), frame.texts.end(), [](const auto& text) {
+            return text.text == "sf:globe";
+        }) || compact, "Separate and Vertical never draw a fallback globe next to a webpage domain");
+        if (!compact) {
+            float domainX = -1.f, reloadAlpha = -1.f, translateAlpha = -1.f;
+            for (const auto& text : frame.texts) {
+                if (text.text == "example.test") domainX = text.x;
+                if (text.text == "sf:arrow.clockwise") reloadAlpha = text.color.w;
+                if (text.text == "sf:translate") translateAlpha = text.color.w;
+            }
+            const float expectedX = field.center().x - renderer.measureTextWidth("example.test", 13, FontWeight::Regular) * .5f;
+            check(domainX > 0 && std::abs(domainX - expectedX) < .5f,
+                  "Standalone address bar centers the domain without a leading icon slot");
+            check(pageAlpha > 0 && std::abs(reloadAlpha - pageAlpha) < .01f && std::abs(translateAlpha - pageAlpha) < .01f,
+                  "Standalone Page Menu, Translate, and Reload share matching resting opacity");
+            // Active frosted standalone address bar must match toolbar capsule glass (toolbarSurface == 2)
+            // so light-page HDR reflection matches adjacent buttons, while inactive light keeps gray fill.
+            DrawList frostedActive, frostedInactive;
+            ElementContext fc{};
+            fc.windowActive = true;
+            fc.frostedToolbar = true;
+            fc.displayHeadroom = 4.f;
+            chrome.draw(fc, frostedActive, renderer);
+            const bool hasToolbarSurface2 = std::any_of(frostedActive.glassMain.begin(), frostedActive.glassMain.end(),
+                [&](const auto& g) {
+                    return g.shapeCount && std::abs(g.shapes[0].cx - field.center().x) < 1.f && g.toolbarSurface == 2u;
+                });
+            check(hasToolbarSurface2, "Active frosted standalone address bar uses toolbar capsule HDR glass");
+            fc.windowActive = false;
+            chrome.input(InputEvent::signal(InputEvent::FocusLost));
+            chrome.draw(fc, frostedInactive, renderer);
+            const bool hasGrayInactiveFill = std::any_of(frostedInactive.uiMainRects.begin(), frostedInactive.uiMainRects.end(),
+                [&](const auto& r) {
+                    return std::abs(r.w - (field.w - .5f)) < 1.f && r.fillColor.x < .95f && r.fillColor.w >= .4f;
+                });
+            check(hasGrayInactiveFill, "Inactive light standalone address bar keeps neutral gray fill instead of hollow white");
+        }
     }
     {
         BrowserToolbar bar;

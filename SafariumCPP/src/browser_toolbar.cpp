@@ -26,21 +26,21 @@ constexpr float compactTabLabelMinWidth = 84.f;
 constexpr float addressEditDuration = .155f;
 constexpr auto addressPrompt = "Search or enter website name";
 
-// Match CompactTabAddressBar's 14 × 11 template and rounded stroke ends.
+// Match Safari's 12 × 9 page-menu bars (two 12pt bars + one 8pt bar, crisp 1pt stroke).
 void drawPageMenuGlyph(const ElementContext& c, DrawList& out, Vec2 center, float opacity) {
-    constexpr float stroke = 1.45f;
+    constexpr float stroke = 1.0f;
     const auto ink = toolbarInk(c, opacity);
     for (int row = 0; row < 3; ++row) {
-        const float width = row == 2 ? 7.5f : 11.5f;
-        const Rect line{center.x - 5.8f - stroke / 2, center.y - 4 + row * 4 - stroke / 2,
-                        width + stroke, stroke};
+        const float width = row == 2 ? 8.0f : 12.0f;
+        const Rect line{center.x - 6.0f, center.y - 4.0f + row * 4.0f - stroke / 2,
+                        width, stroke};
         out.uiMainRects.push_back(makeRectCmd(c, line, stroke / 2, ink));
     }
 }
 
 void drawReloadGlyph(const ElementContext& c, DrawList& out, Vec2 center, float opacity) {
     // Compensate for sf:arrow.clockwise's top arrowhead overhang so the circular loop aligns with adjacent icons.
-    putTextCmd(c, out, "sf:arrow.clockwise", center.x, center.y - 1.f, 13.5f, regular, toolbarInk(c, opacity), 1);
+    putTextCmd(c, out, "sf:arrow.clockwise", center.x, center.y - .5f, 13.5f, regular, toolbarInk(c, opacity), 1);
 }
 
 // Keep the placeholder's existing advance so the magnifier, truncation and
@@ -1326,7 +1326,7 @@ bool BrowserToolbar::hasTranslateButton(Rect r, bool editor) const {
 
 float BrowserToolbar::translateButtonX(const TabControls& ui, bool hasIndicator, bool hasDistractionBadge) const {
     if (standaloneAddress()) {
-        return ui.reload - 24.f;
+        return ui.reload - 22.f;
     }
     const int slots = 1 + (hasIndicator ? 1 : 0) + (hasDistractionBadge ? 1 : 0);
     return ui.page - 24.f * float(slots);
@@ -3589,7 +3589,7 @@ void BrowserToolbar::drawTab(const ElementContext &c, DrawList &out, Renderer &r
                                                       : (privateCurrent ? .74f : (dark && (c.windowActive || c.blackBackdrop) ? .82f : .56f))) * alpha);
                 if (translateActive_ && translateHot) { tc.x *= .82f; tc.y *= .82f; tc.z *= .82f; }
                 tc.w *= pulse * trAlpha;
-                putTextCmd(c, out, "sf:translate", tx, cy, 13.5f, FontWeight::Medium, tc, 1);
+                putTextCmd(c, out, "sf:translate", tx, cy, 12.2f, FontWeight::Regular, tc, 1);
             }
         }
         pageIcon(privateCurrent ? .74f : (dark && (c.windowActive || c.blackBackdrop) ? .82f : disclosure ? .51f : .41f));
@@ -3667,36 +3667,54 @@ void BrowserToolbar::drawStandaloneAddress(const ElementContext &c, DrawList &ou
     const auto firstGlass = out.glassMain.size();
     const auto firstRect = out.uiMainRects.size();
     GlassStyleOverride standaloneStyle;
-    if (!privateMode && addressContext.windowActive && !c.custom) {
+    const bool standardPill = !privateMode && addressContext.windowActive && !c.custom;
+    const bool frostedPill = standardPill && addressContext.frostedToolbar;
+    const bool lightPill = standardPill && !addressContext.darkMode;
+    if (standardPill) {
         standaloneStyle.fillColor = safarium::glassButtonWhiteTint(addressContext.darkMode);
-        if (addressContext.darkMode) {
+    }
+    if (frostedPill) {
+        standaloneStyle.rimHighlightAmount = (addressContext.darkMode ? .22f : .095f) * addressContext.optRim;
+        if (!addressContext.darkMode) {
+            standaloneStyle.faceBlack = .07f;
+            standaloneStyle.shadowAlpha = .012f * addressContext.optShadow;
+        } else {
             standaloneStyle.faceBlack = .04f;
             standaloneStyle.faceWhite = .76f;
-            standaloneStyle.rimHighlightAmount = .22f * addressContext.optRim;
         }
+    } else if (lightPill) {
+        standaloneStyle.faceWhite = 1.05f;
+        standaloneStyle.shadowAlpha = .012f * addressContext.optShadow;
     }
     drawToolbarSurface(addressContext, out, r, hover > 0, 0.f, standaloneStyle);
-    if (!privateMode && !addressContext.windowActive && !c.custom && out.uiMainRects.size() > firstRect) {
-        out.uiMainRects[firstRect].fillColor = addressContext.darkMode
-            ? Vec4::rgba(1.f, 1.f, 1.f, .10f)
-            : Vec4::rgba(1.f, 1.f, 1.f, .24f);
-        out.uiMainRects[firstRect].borderColor = addressContext.darkMode
-            ? Vec4::rgba(1.f, 1.f, 1.f, .16f)
-            : Vec4::rgba(0.f, 0.f, 0.f, .18f);
+    if (out.glassMain.size() > firstGlass && !privateMode) {
+        auto& glass = out.glassMain.back();
+        if (frostedPill) {
+            glass.toolbarSurface = 2;
+            glass.shapes[0].hx += .5f;
+            if (addressContext.darkMode) glass.tabContact = .68f;
+        } else if (lightPill) {
+            glass.shapes[0].hy += .08f;
+        }
+    }
+    if (!privateMode && !addressContext.windowActive && addressContext.darkMode && !c.custom && out.uiMainRects.size() > firstRect) {
+        out.uiMainRects[firstRect].fillColor = Vec4::rgba(1.f, 1.f, 1.f, .10f);
+        out.uiMainRects[firstRect].borderColor = Vec4::rgba(1.f, 1.f, 1.f, .16f);
     }
     if (privateMode) applyPrivatePillSurface(c, out, firstGlass, firstRect);
     drawLoadingProgress(addressContext, out, r);
     if (selection_.contains(selected))
         out.uiMainRects.push_back(makeRectCmd(c, r, 18, {}, toolbarInk(c, c.darkMode ? .36f : .26f), 1.5f));
     safarium::drawSafariAddressFocusRing(c, out, r, addressProgress());
+    const float restingControlAlpha = privateMode ? .74f : (addressContext.darkMode && c.windowActive ? .82f : .51f);
+    const float hotControlAlpha = privateMode ? .98f : (addressContext.darkMode ? 1.f : .84f);
     if (page) {
         if (indicator) drawButtonPress(addressContext, out, {Part::Audio, selected}, {controls.indicator, cy});
         if (badge) drawButtonPress(addressContext, out, {Part::DistractionBadge, selected}, {distractionBadgeX(controls, indicator), cy});
         const bool pageHot = hover_ == Hit{Part::Page, selected} || (menu_.isOpen() && menuTrigger_ == Hit{Part::Page, selected});
         const bool badgeHot = hover_ == Hit{Part::DistractionBadge, selected} ||
                               (menu_.isOpen() && menuTrigger_ == Hit{Part::DistractionBadge, selected});
-        const float pageAlpha = pageHot ? (privateMode ? .98f : (addressContext.darkMode ? 1.f : .82f))
-                                        : (privateMode ? .74f : (addressContext.darkMode && c.windowActive ? .82f : .51f));
+        const float pageAlpha = pageHot ? hotControlAlpha : restingControlAlpha;
         if (tab.readerActive && !editor) {
             drawReaderCap(addressContext, out, r, controls.page, pageHot, 1.f);
         } else {
@@ -3721,7 +3739,7 @@ void BrowserToolbar::drawStandaloneAddress(const ElementContext &c, DrawList &ou
         if (pageLoading) {
             putTextCmd(addressContext, out, "sf:xmark", controls.reload, cy, 13, FontWeight::Regular, toolbarInk(addressContext, reloadHot ? .96f : .74f), 1);
         } else {
-            drawReloadGlyph(addressContext, out, {controls.reload, cy}, reloadHot ? (privateMode ? .96f : .88f) : (privateMode ? .74f : .62f));
+            drawReloadGlyph(addressContext, out, {controls.reload, cy}, reloadHot ? hotControlAlpha : restingControlAlpha);
         }
     }
     if (translate) {
@@ -3733,46 +3751,42 @@ void BrowserToolbar::drawStandaloneAddress(const ElementContext &c, DrawList &ou
             drawButtonPress(addressContext, out, {Part::Translate, selected}, {tx, cy});
             const float pulse = translateBusy_ ? (0.55f + 0.35f * std::sin(time_ * 6.5f)) : 1.f;
             Vec4 tc = translateActive_ ? themeFor(addressContext).accentBlue
-                    : toolbarInk(addressContext, translateHot ? (privateMode ? .98f : (addressContext.darkMode ? 1.f : .84f))
-                                                              : (privateMode ? .74f : (addressContext.darkMode && c.windowActive ? .82f : .56f)));
+                    : toolbarInk(addressContext, translateHot ? hotControlAlpha : restingControlAlpha);
             if (translateActive_ && translateHot) { tc.x *= .82f; tc.y *= .82f; tc.z *= .82f; }
             tc.w *= pulse * trAlpha;
-            putTextCmd(addressContext, out, "sf:translate", tx, cy, 13.5f, FontWeight::Medium, tc, 1);
+            putTextCmd(addressContext, out, "sf:translate", tx, cy, 12.2f, FontWeight::Regular, tc, 1);
         }
     }
-    // accessories. On focus, the favicon glides to the leading editing slot.
+    // Separate and Vertical omit the site favicon/globe from the address pill because the separate
+    // tab strip or vertical rail already shows each tab's icon. Keep the leading icon only on
+    // Start Page / Tab Overview or when inline address completion supplies an override.
+    const bool hasCompletionIcon = editor && (bool(addressCompletion.iconOverride) || !addressCompletion.symbolOverride.empty());
+    const bool showIcon = !page || hasCompletionIcon;
     const float pageEnd = tab.readerActive && !editor ? controls.leading : r.x + 34.f;
     const float left = page ? pageEnd + (indicator ? 24.f : 0.f) + (badge ? 24.f : 0.f) : r.x + 12.f;
-    const float right = r.right() - (reload ? (translate ? 58.f : 34.f) : 12.f);
+    const float right = r.right() - (reload ? (translate ? 56.f : 34.f) : 12.f);
     const float available = right - left;
     const std::string title = (overviewActive || (!page && !c.windowActive)) ? addressPrompt :
         (tab.address.starts_with("chrome-extension://") && !tab.title.empty() ? tab.title : displayAddress(tab));
-    const std::string label = fitToolbarLabel(renderer, title, available - 22.f);
+    const float iconSlot = showIcon ? 22.f : 0.f;
+    const std::string label = fitToolbarLabel(renderer, title, available - iconSlot);
     const float labelWidth = renderer.measureTextWidth(label, 13, FontWeight::Regular);
-    const float total = label.empty() ? 16.f : 22.f + labelWidth;
-    const float restingIcon = clampf(r.center().x - total / 2, left, std::max(left, right - total));
+    const float total = showIcon ? (label.empty() ? 16.f : 22.f + labelWidth) : labelWidth;
+    const float restingStart = clampf(r.center().x - total / 2, left, std::max(left, right - total));
     if (available < 16 && !editor) return;
     const float p = addressProgress();
-    const float iconX = lerpf(restingIcon, r.x + (page ? 34.f : 10.5f), p);
-    const float titleX = lerpf(restingIcon + 22.f, r.x + (page ? 52.f : 30.f), p);
-    bool urlContext = page;
-    if (editor) {
-        const auto& input = edit_.text;
-        urlContext = !input.empty() && (input.starts_with("http://") || input.starts_with("https://") ||
-            input.starts_with("chrome-extension://") || input == editableAddress(tab.address));
-    }
-    const Rect icon{iconX, cy - 8, 16, 16};
-    if (hintAlpha < 0.995f) {
+    const float iconX = lerpf(restingStart, r.x + (page ? 34.f : 10.5f), p);
+    const float titleX = lerpf(restingStart + iconSlot, r.x + (page ? (showIcon ? 52.f : 34.f) : 30.f), p);
+    if (showIcon && hintAlpha < 0.995f) {
         const float contentAlpha = 1.f - hintAlpha;
+        const Rect icon{iconX, cy - 8, 16, 16};
         if (editor && addressCompletion.iconOverride)
             drawToolbarArtwork(addressContext, out, addressCompletion.iconOverride, icon, contentAlpha, addressContext.darkMode ? 1.f : 0.f);
         else if (editor && !addressCompletion.symbolOverride.empty())
             putTextCmd(addressContext, out, addressCompletion.symbolOverride, icon.center().x, cy - .5f,
                        13.5f, FontWeight::Regular, toolbarInk(addressContext, (privateMode ? .76f : .51f) * contentAlpha), 1);
-        else if (tab.favicon && urlContext)
-            drawToolbarArtwork(addressContext, out, tab.favicon, icon, contentAlpha, addressContext.darkMode ? 1.f : 0.f);
         else
-            putTextCmd(addressContext, out, urlContext ? "sf:globe" : "sf:magnifyingglass", icon.center().x, cy - .5f,
+            putTextCmd(addressContext, out, "sf:magnifyingglass", icon.center().x, cy - .5f,
                        13.5f, FontWeight::Regular, toolbarInk(addressContext, (privateMode ? .76f : .51f) * contentAlpha), 1);
     }
     if (editor) {
