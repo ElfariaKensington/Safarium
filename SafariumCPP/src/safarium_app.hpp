@@ -159,6 +159,7 @@ struct WebTabSlot {
     PageFailureState failure;
     PagePrivacy navigationPrivacy;
     std::string url, pageTitle;
+    std::string privateExtensionHostId;
     SiteFavicon pageIcon;
     double lastActive = notificationTime();
     bool isLoading = false;
@@ -1596,6 +1597,9 @@ private:
     std::mutex pendingNewTabMu_;
     struct PageOpen { uint64_t opener; std::string url; OpenDisposition disposition; };
     std::vector<PageOpen> pendingNewTabUrls_;
+    std::mutex pendingPrivateExtNavMu_;
+    std::vector<std::pair<uint64_t, std::string>> pendingPrivateExtNavs_;
+    std::string allowedPrivateExtensionId(const std::string& url) const;
     std::vector<uint64_t> pendingDownloadTabClosures_;
     std::unordered_map<uint64_t, std::unique_ptr<WebTab>> downloadBrowsers_;
     bool hasActiveDownloads(uint64_t slotId) const;

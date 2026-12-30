@@ -5682,6 +5682,18 @@ WebTabCallbacks SafariumApp::callbacksForTab(uint64_t sid) {
         int idx = findTabIndexBySlotId(sid);
         if (idx < 0 || idx >= int(bar_.tabs.size())) return;
         auto& slot = webTabs_[idx];
+        // Chromium blocks spanning-mode extension pages in off-the-record contexts with
+        // ERR_BLOCKED_BY_CLIENT (-20), even when the extension is allowed in Private Browsing.
+        // Re-host the page in an extension-locked regular context and return to Private on escape.
+        if (privateMode_ && error.errorCode == -20 && slot.privateExtensionHostId.empty() &&
+            !allowedPrivateExtensionId(error.failedUrl).empty()) {
+            {
+                std::lock_guard<std::mutex> lk(pendingPrivateExtNavMu_);
+                pendingPrivateExtNavs_.emplace_back(sid, error.failedUrl);
+            }
+            wakeDisplay();
+            return;
+        }
         clearReloadHold(slot);
         slot.frame = {};
         slot.failure.fail(error);
@@ -6362,7 +6374,28 @@ WebTabCallbacks SafariumApp::callbacksForTab(uint64_t sid) {
                 }
             });
     };
+    if (const int idx = findTabIndexBySlotId(sid); idx >= 0 && idx < int(webTabs_.size()))
+        cbs.privateExtensionHostId = webTabs_[idx].privateExtensionHostId;
+    cbs.onEscapeExtensionHost = [this, sid](const std::string& nextUrl) {
+        {
+            std::lock_guard<std::mutex> lk(pendingPrivateExtNavMu_);
+            pendingPrivateExtNavs_.emplace_back(sid, nextUrl);
+        }
+        wakeDisplay();
+    };
     return cbs;
+}
+
+std::string SafariumApp::allowedPrivateExtensionId(const std::string& url) const {
+    if (!privateMode_ || !url.starts_with("chrome-extension://")) return {};
+    constexpr size_t prefixLen = 19; // strlen("chrome-extension://")
+    const size_t slash = url.find('/', prefixLen);
+    if (slash == std::string::npos || slash <= prefixLen) return {};
+    const std::string extId = url.substr(prefixLen, slash - prefixLen);
+    for (const auto& ext : extensionStore_.extensions()) {
+        if (ext.id == extId) return (ext.enabled && ext.allowInPrivate) ? extId : std::string{};
+    }
+    return {};
 }
 
 void SafariumApp::ensureWebTabFor(int index, const std::string& url, bool browserInitiated) {
@@ -6378,9 +6411,22 @@ void SafariumApp::ensureWebTabFor(int index, const std::string& url, bool browse
     uint64_t sid = slot.slotId;
     Rect web = webBounds();
     int w = int(std::round(web.w)), h = int(std::round(web.h));
+    const std::string wantedExtHost = allowedPrivateExtensionId(url);
+    if (slot.tab && slot.privateExtensionHostId != wantedExtHost) {
+        slot.tab->setFocus(false);
+        slot.tab->setTabActive(false);
+        slot.tab->syncNativeChildView(tabWindowHandle_, {}, {}, false);
+        slot.tab->close();
+        slot.tab.reset();
+        slot.privateExtensionHostId.clear();
+        slot.frame = {};
+        slot.failure.clearError();
+        slot.failure.dismissBanner();
+    }
 
     if (!slot.tab) {
         auto cbs = callbacksForTab(sid);
+        cbs.privateExtensionHostId = wantedExtHost;
         cbs.startActive = (index == bar_.selected);
         cbs.initialNavigationBrowserInitiated = browserInitiated;
         if (!browserInitiated && slot.awaitingLinkCommit && slot.openerId) {
@@ -6389,6 +6435,7 @@ void SafariumApp::ensureWebTabFor(int index, const std::string& url, bool browse
                 cbs.initialLinkReferrer = mediaLinkReferrer(webTabs_[parent].url, url);
         }
         slot.tab = WebEngine::shared().createTab(url, w, h, webDeviceScale(), std::move(cbs));
+        slot.privateExtensionHostId = slot.tab ? wantedExtHost : std::string{};
         slot.url = url;
         slot.bgSnapshotDueAt = 0.0;
         slot.bgSnapshotRetryAt = 0.0;
@@ -10745,6 +10792,20 @@ void SafariumApp::tick(float dt) {
     if (const float height = pageBannerBounds().h + applicationMenuBarInset(); lastBannerHeight_ != height) {
         lastBannerHeight_ = height;
         resizeWebTabs();
+    }
+    {
+        decltype(pendingPrivateExtNavs_) extNavs;
+        {
+            std::lock_guard<std::mutex> lk(pendingPrivateExtNavMu_);
+            extNavs.swap(pendingPrivateExtNavs_);
+        }
+        for (const auto& [sid, nextUrl] : extNavs) {
+            const int idx = findTabIndexBySlotId(sid);
+            if (idx < 0 || idx >= int(bar_.tabs.size())) continue;
+            bar_.tabs[idx].address = nextUrl;
+            ensureWebTabFor(idx, nextUrl, true);
+            if (idx == bar_.selected) resizeWebTabs();
+        }
     }
     {
         decltype(pendingNewTabUrls_) urls;
@@ -17792,6 +17853,10 @@ void SafariumApp::updateDisplayIdleState() {
     if (!busy) {
         std::lock_guard<std::mutex> lk(pendingNewTabMu_);
         if (!pendingNewTabUrls_.empty()) busy = true;
+    }
+    if (!busy) {
+        std::lock_guard<std::mutex> lk(pendingPrivateExtNavMu_);
+        if (!pendingPrivateExtNavs_.empty()) busy = true;
     }
 
     if (busy) {

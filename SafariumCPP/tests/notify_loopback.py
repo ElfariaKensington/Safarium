@@ -99,6 +99,17 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(READER_PAGE)
             return
+        if self.path == "/crowded-clock":
+            rows = "".join(f"<p>Time result {i} discusses time zones and world time information in detail.</p>"
+                           for i in range(95))
+            body = (f"<!doctype html><title>Time Search</title><main>{rows}"
+                    f"<section><div>16:07:50</div><span>Wednesday, 30 December 2026</span></section></main>").encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         if self.path == "/app-link":
             self.send_response(302)
             self.send_header("Location", "fixture-app://connector/oauth_callback?state=return-marker%2B1&scope=a%20b#done")
@@ -194,10 +205,15 @@ class Handler(BaseHTTPRequestHandler):
                           "summary": "Notify when the local store listing is appealing."}
         elif "Verify the user's alert" in instruction:
             elements = data["elements"]
-            item = next(x for x in elements if "Price" in x["text"])
-            quote = "Invented quote" if data["request"] == "Bad quote fixture" else "Price"
-            status = "unmet" if data["request"] == "Unmet fixture" else "met"
-            result = {"status": status, "evidence": [{"id": item["id"], "quote": quote}]}
+            if data["request"] == "time showing 16:06 or above":
+                clock = next((x for x in elements if "16:07:50" in x["text"]), None)
+                result = ({"status": "met", "evidence": [{"id": clock["id"], "quote": "16:07:50"}]}
+                          if clock else {"status": "unknown"})
+            else:
+                item = next(x for x in elements if "Price" in x["text"])
+                quote = "Invented quote" if data["request"] == "Bad quote fixture" else "Price"
+                status = "unmet" if data["request"] == "Unmet fixture" else "met"
+                result = {"status": status, "evidence": [{"id": item["id"], "quote": quote}]}
         elif data.get("description") == "Malformed fixture":
             result = {"unsupported": "Fixture unavailable"}
         else:

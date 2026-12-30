@@ -37,7 +37,7 @@ private:
     std::optional<NotifyCheckResult> result_;
     std::optional<NotifySample> lastSample_;
     std::shared_ptr<AICompletion> aiRequest_;
-    std::string url_, previous_;
+    std::string url_, previous_, failureReason_;
     double nextPoll_ = 0, deadline_ = 0, retryAfter_ = 0;
     int sampleCount_ = 0;
     bool loading_ = true, pending_ = false, aiPageReady_ = false;

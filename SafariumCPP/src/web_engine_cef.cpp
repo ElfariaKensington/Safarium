@@ -5213,6 +5213,15 @@ public:
                 return true;
             }
         }
+        if (!callbacks_.privateExtensionHostId.empty()) {
+            const std::string allowedPrefix = "chrome-extension://" + callbacks_.privateExtensionHostId + "/";
+            if (!url.starts_with(allowedPrefix)) {
+                if (callbacks_.onEscapeExtensionHost &&
+                    (url.starts_with("https://") || url.starts_with("http://") || url.starts_with("chrome-extension://")))
+                    callbacks_.onEscapeExtensionHost(url);
+                return true;
+            }
+        }
         if (isSpeculativePrefetchOrPrerender(request)) return false;
         // OAuth redirects and location changes often have no gesture. The
         // active window still requires explicit confirmation before launch.
@@ -7783,7 +7792,10 @@ std::unique_ptr<WebTab> WebEngine::createTab(const std::string& initialUrl,
     if (!initialized_) return mockFallback_ ? createMockBrowserTab(initialUrl,widthPt,heightPt,std::move(callbacks)) : nullptr;
 
     CefRefPtr<CefRequestContext> context;
-    if (callbacks.privateMode && !callbacks.extensionPopup) {
+    if (!callbacks.privateExtensionHostId.empty()) {
+        if (initialUrl.rfind("chrome-extension://" + callbacks.privateExtensionHostId + "/", 0) != 0)
+            return nullptr;
+    } else if (callbacks.privateMode && !callbacks.extensionPopup) {
         auto& cfg = engineConfig();
         std::lock_guard lock(cfg.mu);
         if (!cfg.privateContext.context)

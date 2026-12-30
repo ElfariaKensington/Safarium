@@ -205,11 +205,13 @@ struct WebTabCallbacks {
     std::function<void(bool hasVideo)> onHasVideoChange;
     std::function<void(bool audible)> onAudioStateChange;
     std::function<void(const std::string& url, OpenDisposition)> onOpenNewTab;
+    std::function<void(const std::string& url)> onEscapeExtensionHost;
     std::function<void(uint32_t dragOp)> onDragCursorChange;
     std::function<void(lg::CursorShape cursor)> onCursorChange;
     std::function<bool(const lg::DragData& data, uint32_t allowedOps,
                        const lg::Image& dragImage, lg::Vec2 hotspot, int x, int y)> onStartDragging;
     bool privateMode = false;
+    std::string privateExtensionHostId; // regular-context extension host locked to chrome-extension://<id>/ for private windows
     std::string profileId; // empty or "personal" uses the default profile context
     bool backgroundCheck = false;
     bool initialDarkMode = false;

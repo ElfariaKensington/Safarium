@@ -324,9 +324,10 @@ inline void drawGlassButtonFace(const lg::ElementContext& ctx, lg::DrawList& out
 // resting tab. Keep any existing private-window or custom tint on landing.
 inline void tintDraggedTab(const lg::ElementContext& ctx, lg::GlassCmdGPU& glass, float amount,
                            lg::Vec4 restingColor) {
+    (void)ctx;
     if (amount <= 0.f) return;
     if (restingColor.w <= 0.f) restingColor = glass.fillColor;
-    const float alpha = (ctx.darkMode ? .08f : .06f) * amount;
+    const float alpha = .85f * amount;
     restingColor.w = glass.tintColor.w + (1.f - glass.tintColor.w) * alpha;
     glass.tintColor = restingColor;
 }

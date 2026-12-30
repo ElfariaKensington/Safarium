@@ -361,6 +361,28 @@ inline int exerciseNotifyLive(safarium::SafariumApp& app, lg::Renderer& renderer
                 (stored[0].priorEvidence == task.priorEvidence) != (prompt == "Bad quote fixture") ||
                 !service.store.removeTask(saved->id)) return fail(prompt.c_str());
         }
+        // Regression: a clock element without prompt keywords must not be evicted by 95 keyword-heavy results.
+        {
+            NotifyMeTask task;
+            task.url = url.substr(0, url.find('/', 7)) + "/crowded-clock";
+            task.prompt = "time showing 16:06 or above";
+            task.summary = "Notify when time reaches 16:06.";
+            task.aiDestination = configuredNotifyAI(providers);
+            task.priorEvidence = std::vector<std::string>{"previous"};
+            task.schedule = {1, NotifyFrequency::minutes};
+            const double start = notificationTime();
+            auto saved = service.store.saveTask(task, start);
+            if (!saved) return fail("Crowded clock alert could not be scheduled");
+            const auto began = Clock::now();
+            service.tick(start + 61);
+            if (!service.isBusy() || !until([&] {
+                    service.tick(start + 61 + std::chrono::duration<double>(Clock::now() - began).count());
+                    return !service.isBusy();
+                })) return fail("Crowded clock AI review did not finish");
+            const auto stored = persisted();
+            if (stored.size() != 1 || !stored[0].wasMatching || sent != 2 ||
+                !service.store.removeTask(saved->id)) return fail("Crowded clock element was dropped before AI verification");
+        }
         return 0;
     }
 

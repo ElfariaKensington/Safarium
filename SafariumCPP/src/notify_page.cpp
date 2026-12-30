@@ -160,17 +160,51 @@ void logNotifyEvent(const std::string& message){
         if(out)out<<line;
     }
 }
+bool containsDigit(const std::string& s) {
+    return std::any_of(s.begin(), s.end(), [](unsigned char ch) { return std::isdigit(ch) != 0; });
+}
+bool containsClock(const std::string& s) {
+    for (size_t i = 0; i + 3 < s.size(); ++i) {
+        if (!std::isdigit(static_cast<unsigned char>(s[i]))) continue;
+        size_t colon = i + 1;
+        if (colon < s.size() && std::isdigit(static_cast<unsigned char>(s[colon]))) ++colon;
+        if (colon + 2 < s.size() && s[colon] == ':' &&
+            std::isdigit(static_cast<unsigned char>(s[colon + 1])) &&
+            std::isdigit(static_cast<unsigned char>(s[colon + 2])))
+            return true;
+    }
+    return false;
+}
 Json notificationInput(const std::string& prompt,const std::string& url,const std::vector<NotifyCandidate>& candidates,
                        const std::optional<std::vector<std::string>>& previous,size_t byteLimit,size_t countLimit) {
     std::set<std::string> terms;std::string word;
+    const auto flushWord = [&] {
+        if ((word.size() >= 4 || containsDigit(word)) && terms.size() < 24) terms.insert(word);
+        word.clear();
+    };
     for(unsigned char ch:lower(prompt)+" "){
-        if(std::isalnum(ch))word+=char(ch);
-        else{if(word.size()>=4&&terms.size()<20)terms.insert(word);word.clear();}
+        if(std::isalnum(ch)||ch==':')word+=char(ch);
+        else flushWord();
+    }
+    const bool wantClock = containsClock(prompt);
+    const bool wantNumber = containsDigit(prompt);
+    std::vector<uint8_t> isNewFlags(candidates.size(), 0);
+    if (previous) {
+        std::set<std::string> prevSet(previous->begin(), previous->end());
+        for (size_t i = 0; i < candidates.size(); ++i)
+            isNewFlags[i] = prevSet.find(candidateDigest(candidates[i])) == prevSet.end() ? 1 : 0;
     }
     std::vector<std::pair<size_t,size_t>> score;
+    score.reserve(candidates.size());
     for(size_t i=0;i<candidates.size();++i){
         auto text=lower(candidates[i].context+" "+candidates[i].text);
         size_t relevance=std::count_if(terms.begin(),terms.end(),[&](const auto& term){return text.find(term)!=std::string::npos;});
+        if (wantClock) {
+            if (containsClock(candidates[i].text)) relevance += 4;
+            else if (containsClock(candidates[i].context)) relevance += 2;
+        }
+        if (wantNumber && containsDigit(candidates[i].text)) relevance += 2;
+        if (isNewFlags[i]) relevance += 6;
         score.push_back({relevance,i});
     }
     std::stable_sort(score.begin(),score.end(),[](auto a,auto b){return a.first>b.first;});
@@ -179,7 +213,7 @@ Json notificationInput(const std::string& prompt,const std::string& url,const st
         const auto& candidate=candidates[i];
         Json element=Json::object();element["id"]=int(i);element["element"]=candidate.target.tag;
         element["text"]=candidate.text;element["context"]=candidate.context;
-        if(previous)element["isNew"]=std::find(previous->begin(),previous->end(),candidateDigest(candidate))==previous->end();
+        if(previous)element["isNew"]=bool(isNewFlags[i]);
         auto size=element.dump(-1).size();if(size>byteLimit)continue;
         byteLimit-=size;elements.push(std::move(element));if(elements.aval.size()>=countLimit)break;
     }
@@ -445,7 +479,8 @@ void NotifyService::completeRun(bool sent, double now) {
             ? ("notify=" + std::string(result_->notify ? "true" : "false") +
                " matching=" + std::string(result_->matching ? "true" : "false") +
                " sent=" + std::string(sent ? "true" : "false"))
-            : (task.pendingNotice ? ("pendingNotice sent=" + std::string(sent ? "true" : "false")) : "page unreadable");
+            : (task.pendingNotice ? ("pendingNotice sent=" + std::string(sent ? "true" : "false"))
+               : (failureReason_.empty() ? "page unreadable" : ("page unreadable (" + failureReason_ + ")")));
         logNotifyEvent("checked " + BrowserSettingsStore::extractHost(task.url) + " " + task.summary + " [" + kind + "]: " + outcome);
     }
     if (!store.finishCheck(*run_, result_, sent, now)) retryAfter_ = now + 60;
@@ -474,6 +509,7 @@ void NotifyService::close() {
     sampleCount_ = 0;
     url_.clear();
     previous_.clear();
+    failureReason_.clear();
 }
 
 void NotifyService::stop() {
@@ -569,37 +605,47 @@ void NotifyService::tick(double now) {
         const auto prompt=run_->task.prompt;
         const auto previous=run_->task.priorEvidence;
         AIProviderStore storeConfig;
-        if(!previous||configuredNotifyAI(storeConfig)!=destination){pending_=false;deadline_=now;return;}
+        if(!previous||configuredNotifyAI(storeConfig)!=destination){failureReason_="provider mismatch";pending_=false;deadline_=now;return;}
         evaluatePage(*tab_,url_,Json::object(),[this,expected,destination,prompt,previous](Json rows){
             if(!run_||run_->token!=expected||!store.isCurrent(*run_)){pending_=false;return;}
             auto candidates=snapshotCandidates(rows);
             if(candidates.empty()){pending_=false;aiPageReady_=false;return;}
             // Give dynamic pages one extra cycle after initial load before sending to AI (matching Swift).
             if(!aiPageReady_){aiPageReady_=true;pending_=false;return;}
-            auto input=notificationInput(prompt,url_,candidates,previous,11000,60);
+            auto input=notificationInput(prompt,url_,candidates,previous,28000,140);
             auto elements=input.get("elements");
             if(elements.aval.empty()){pending_=false;return;}
             AIProviderStore current;
-            if(configuredNotifyAI(current)!=destination){pending_=false;deadline_=notificationTime();return;}
+            if(configuredNotifyAI(current)!=destination){failureReason_="provider changed";pending_=false;deadline_=notificationTime();return;}
             auto digests=candidateDigests(candidates);
             aiRequest_=AICompletion::start(current,AIFeature::NotifyMe,input.dump(-1),verificationInstructions,
                 [this,expected,elements=std::move(elements),digests=std::move(digests)](std::string response,std::string error){
                     pending_=false;
                     if(!run_||run_->token!=expected||!store.isCurrent(*run_))return;
                     Json verdict;
-                    if(!error.empty()||!decodeObject(response,verdict)){deadline_=notificationTime();return;}
+                    if(!error.empty()){failureReason_="ai error: "+error;deadline_=notificationTime();return;}
+                    if(!decodeObject(response,verdict)){failureReason_="ai invalid json";deadline_=notificationTime();return;}
                     const auto status=verdict.get("status").asString();const auto& evidence=verdict.get("evidence").aval;
-                    if((status!="met"&&status!="unmet")||evidence.empty()||evidence.size()>3){deadline_=notificationTime();return;}
+                    if((status!="met"&&status!="unmet")||evidence.empty()||evidence.size()>3){
+                        failureReason_="ai status="+status+" evidence="+std::to_string(evidence.size());
+                        deadline_=notificationTime();return;
+                    }
                     for(const auto& cited:evidence){
                         const int id=cited.get("id").asInt(-1);const auto quote=trimWhitespace(cited.get("quote").asString());
+                        const auto normQuote=collapseWhitespace(quote);
                         if(quote.empty()||std::none_of(elements.aval.begin(),elements.aval.end(),[&](const auto& element){
-                            return element.get("id").asInt(-1)==id&&element.get("text").sval.find(quote)!=std::string::npos;
-                        })){deadline_=notificationTime();return;}
+                            if(element.get("id").asInt(-1)!=id)return false;
+                            const auto& text=element.get("text").sval;
+                            const auto& context=element.get("context").sval;
+                            return text.find(quote)!=std::string::npos||context.find(quote)!=std::string::npos||
+                                   (!normQuote.empty()&&(collapseWhitespace(text).find(normQuote)!=std::string::npos||
+                                                         collapseWhitespace(context).find(normQuote)!=std::string::npos));
+                        })){failureReason_="ai quote mismatch";deadline_=notificationTime();return;}
                     }
                     const bool matching=status=="met";
                     result_=NotifyCheckResult{matching&&(run_->task.schedule.isOneOff()||!run_->task.wasMatching),matching,{},std::move(digests)};
-                },45);
-            deadline_=std::max(deadline_,notificationTime()+55);
+                },75);
+            deadline_=std::max(deadline_,notificationTime()+85);
         });
         return;
     }

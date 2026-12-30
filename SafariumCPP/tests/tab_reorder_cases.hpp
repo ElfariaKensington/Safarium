@@ -148,8 +148,8 @@ inline void checkTabReorderMotion(const std::function<void(bool, const char*)>& 
                 if (!lifted.glassOverlay.empty()) {
                     const auto& glass = lifted.glassOverlay.back();
                     const auto tint = glass.tintColor;
-                    check(glass.fillColor.w + tint.w < .1f && glass.blurMix < .5f,
-                          "The lifted tab must transmit the backdrop with only a light tint");
+                    check(glass.fillColor.w < .05f && std::abs(tint.w - .85f) < .05f && glass.blurMix < .5f,
+                          "The lifted tab must crossfade fill and apply the calibrated 0.85 tint");
                     check(tint.w > 0 && tint.x == before.x && tint.y == before.y && tint.z == before.z,
                           "The lifted tab must reuse the resting glass color");
                 }
@@ -178,7 +178,7 @@ inline void checkTabReorderMotion(const std::function<void(bool, const char*)>& 
             frame(.02f);
             const float returningTint = glassTint(render(), false);
             frame(.3f);
-            check(returningTint > 0 && returningTint < .06f && glassTint(render(), false) == 0,
+            check(returningTint > 0 && returningTint < .85f && glassTint(render(), false) == 0,
                   "Returning glass must fade the tint and restore the resting surface");
             send(E::MouseDown, origin);
             send(E::MouseMove, drop);
