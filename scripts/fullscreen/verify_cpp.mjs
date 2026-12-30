@@ -16,6 +16,7 @@ writeFileSync(page, `<!doctype html><title>Video fullscreen</title>
 <style>
 body{margin:0}button{width:220px;height:60px}video{display:block;width:480px}
 #player:fullscreen video{width:100%;height:100%;object-fit:contain}
+video.returning{position:fixed;inset:0;width:100vw;height:100vh;object-fit:cover}
 </style>
 <button id="go">Fullscreen</button><div id="player"><video muted autoplay playsinline></video></div>
 <script>
@@ -26,12 +27,26 @@ setInterval(() => {
     ctx.fillStyle = 'white'; ctx.fillText(String(performance.now()),80,80);
 }, 40);
 video.srcObject = canvas.captureStream(25);
+// The click case models a player that stays enlarged after the viewport
+// has returned to its original width. The F case still restores immediately.
+let returnWidth = 0;
+function restorePlayer() {
+    if (!returnWidth || document.fullscreenElement || innerWidth !== returnWidth) return;
+    returnWidth = 0;
+    video.classList.add('returning');
+    setTimeout(() => video.classList.remove('returning'), 380);
+}
+document.addEventListener('fullscreenchange', restorePlayer);
+addEventListener('resize', restorePlayer);
 let failure = '';
 function toggle(target) {
     const result = document.fullscreenElement ? document.exitFullscreen() : target.requestFullscreen();
     result.catch(error => failure = error.message);
 }
-document.querySelector('button').onclick = () => toggle(video);
+document.querySelector('button').onclick = () => {
+    returnWidth = innerWidth;
+    toggle(video);
+};
 onkeydown = e => { if (e.key === 'f') toggle(document.querySelector('#player')); };
 </script>`);
 const url = pathToFileURL(page).href;
@@ -79,7 +94,7 @@ try {
     }
     async function state() {
         const { result } = await call('Runtime.evaluate', {
-            expression: '({failure, fs:!!document.fullscreenElement, w:innerWidth, h:innerHeight, time:video.currentTime})',
+            expression: '({failure, fs:!!document.fullscreenElement, w:innerWidth, h:innerHeight, time:video.currentTime, player:video.offsetWidth})',
             returnByValue: true,
         });
         if (result.value?.failure) throw Error('Fullscreen request failed: ' + result.value.failure);
@@ -117,7 +132,10 @@ try {
         else if (mode === 'F') await key('f', 'KeyF', 70, 3);
         else nativeKey(mode === 'native F/Escape' ? 53 : 3);
         await until('Windowed playback', async () => {
+            if (!log.includes('exit placeholder fade')) return false;
             const s = await state();
+            if (!log.includes('exit placeholder fade painted=1') || s.player !== initial.player)
+                throw Error('Fullscreen exit revealed the page before the windowed player was ready');
             return !s.fs && s.w === initial.w && s.h === initial.h && s.time > full.time && log.includes('finalizeExitIfReady');
         });
         const landing = log.match(/pre-shrink exit from=.* to=(\{.*?\}\})/)?.[1];

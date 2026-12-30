@@ -2288,6 +2288,10 @@ static const NSTimeInterval kSXSameSpaceExitDuration = 0.38;
     [CATransaction commit];
     [CATransaction flush];
 
+    // The still now owns the animation. Release the native view so Chromium
+    // can lay out the windowed page behind it during the Space transition.
+    if (_hostedTab && _hostedTab->hasNativeChildView()) _liveWebView.tab = nullptr;
+
     const NSTimeInterval duration = _sameSpace ? kSXSameSpaceExitDuration : 0.32;
     CAMediaTimingFunction* timing = [CAMediaTimingFunction functionWithControlPoints:0.25f :0.1f :0.25f :1.0f];
 
@@ -3264,9 +3268,9 @@ struct FullscreenHost::Impl {
                 if (!matched && abs(sw - targetWpx) <= 4 && abs(sh - targetHpx) <= 4) {
                     matched = YES;
                 }
-                if (tab->hasNativeChildView() && matched && (now - started) >= 0.06) {
-                    nonBlank = true;
-                } else if (matched && (now - started) >= 0.12) {
+                // Native frame size reflects the requested viewport. Only the
+                // renderer can confirm that the windowed layout has painted.
+                if (!tab->hasNativeChildView() && matched && (now - started) >= 0.12) {
                     std::vector<uint8_t> bgra;
                     int bw = 0, bh = 0;
                     if (tab->copyCurrentFrameBGRA(bgra, bw, bh) &&
@@ -3279,6 +3283,8 @@ struct FullscreenHost::Impl {
             const bool signalled = hasPaintedSignal && ((now - paintedSignalAt) >= 0.017);
             const bool settled = fsWinGone && ((matched && signalled) || nonBlank);
             if (!settled && (now - started) < 2.2) return;
+            SXFsLog([NSString stringWithFormat:@"exit placeholder fade painted=%d after %.0fms",
+                                               signalled, (now - started) * 1000]);
             [t invalidate];
             if (placeholderRemovalTimer == t) placeholderRemovalTimer = nil;
             WebTab* tabToNotify = placeholderTab;
@@ -3404,6 +3410,13 @@ struct FullscreenHost::Impl {
             isHTMLFullscreenActive = false;
             fsTabSlotId = 0;
         };
+        auto requestWindowedPaint = [this](WebTab* returnedTab, CGFloat width) {
+            const float zoom = cb.pageZoomFactor ? fmax(.25f, cb.pageZoomFactor()) : 1.f;
+            char js[128];
+            snprintf(js, sizeof(js), "window.__sxFsNotifyPainted && window.__sxFsNotifyPainted(%d);",
+                     (int)lround(width / zoom));
+            returnedTab->executeJavaScript(js);
+        };
         ctrl.onPrepareTabForWindowedReturn = ^(WebTab* returnedTab) {
             if (!aliveFlag->load(std::memory_order_acquire)) return;
             hideTabOverlay();
@@ -3414,11 +3427,9 @@ struct FullscreenHost::Impl {
             if (returnedTab && NSWidth(webLocal) > 10.0) {
                 const int width = (int)lround(NSWidth(webLocal));
                 returnedTab->resize(width, (int)lround(NSHeight(webLocal)), fmax(1.0, browser.backingScaleFactor));
-                const float zoom = cb.pageZoomFactor ? fmax(.25f, cb.pageZoomFactor()) : 1.f;
-                char js[128];
-                snprintf(js, sizeof(js), "window.__sxFsNotifyPainted && window.__sxFsNotifyPainted(%d);",
-                         (int)lround(width / zoom));
-                returnedTab->executeJavaScript(js);
+                // The probe consumes the saved player rect. For native tabs
+                // keep it for the probe after the view returns to the browser.
+                if (!returnedTab->hasNativeChildView()) requestWindowedPaint(returnedTab, width);
             }
             if (cb.onRestoreWindowedWebSize) cb.onRestoreWindowedWebSize();
         };
@@ -3429,12 +3440,7 @@ struct FullscreenHost::Impl {
             hasPaintedSignal = false;
             NSWindow* bw = resolveBrowserWindow();
             const NSRect webLocal = bw ? webContentAppKitRectInWindow(bw) : NSZeroRect;
-            if (returnedTab && webLocal.size.width > 10.0) {
-                char js[128];
-                snprintf(js, sizeof(js), "window.__sxFsNotifyPainted && window.__sxFsNotifyPainted(%d);",
-                         (int)llround(webLocal.size.width));
-                returnedTab->executeJavaScript(js);
-            }
+            if (returnedTab && NSWidth(webLocal) > 10.0) requestWindowedPaint(returnedTab, NSWidth(webLocal));
             schedulePlaceholderRemoval(tabSlotId, returnedTab);
         };
         ctrl.onDidFinishExit = ^{
@@ -3641,7 +3647,7 @@ struct FullscreenHost::Impl {
         if (ev.id == "fullscreen-painted") {
             if (ev.srcUrl == "fs") {
                 if (fsController) [fsController notePagePaintedAtFullscreenSize];
-            } else {
+            } else if (tabSlotId == placeholderTabSlotId && tab == placeholderTab) {
                 hasPaintedSignal = true;
                 paintedSignalAt = CACurrentMediaTime();
             }

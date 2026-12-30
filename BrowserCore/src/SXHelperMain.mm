@@ -1769,9 +1769,12 @@ class SXHelperApp : public CefApp,
               const rr = r ? [r.left, r.top, r.width, r.height] : null;
               const sig = Math.round(window.scrollY) + ':' + (rr ? rr.map(Math.round).join(',') : '-');
               if (sig !== last) { last = sig; since = now; frames = 0; } else { frames++; }
-              const matches = !!(pre && pre.r && rr && pre.w === window.innerWidth &&
-                                 rr.every(function(x, i) { return Math.abs(x - pre.r[i]) <= 2.5; }));
-              if ((matches && frames >= 2) || (frames >= 4 && now - since >= 80) || now - t1 > 450) {
+              const expected = pre && pre.w === window.innerWidth && pre.r;
+              const matches = expected && rr && rr.every(function(x, i) { return Math.abs(x - expected[i]) <= 2.5; });
+              // A player can keep its fullscreen dimensions for several stable frames after resize.
+              // Give it the full settle window to shrink before revealing the page.
+              const enlarged = expected && rr && (rr[2] > expected[2] + 2.5 || rr[3] > expected[3] + 2.5);
+              if ((matches && frames >= 2) || (!enlarged && frames >= 4 && now - since >= 80) || now - t1 > 450) {
                 sxWaitChildPaint('paint-win', 0, 260, function() {
                   sxFsChildWin = null;
                   report();
