@@ -65,7 +65,7 @@ inline void runPipOverlayTests() {
           cmd.darkMode == 1u && cmd.transparency < 0.01f,
           "Glass Prism preset configures refraction, subtle rim, and default HDR shine even when panel is inactive");
 
-    // Verify elastic drag stretch on pressed PiP lens
+    // Verify translation and rim tracking on a fixed-size PiP lens.
     {
         PipOverlay dragOv;
         dragOv.reducedMotion = false;
@@ -82,11 +82,25 @@ inline void runPipOverlayTests() {
         for (int i = 0; i < 8; ++i) dragOv.tick(0.016f);
         DrawList dl{};
         dragOv.draw(ctx, dl);
-        bool sawStretch = false;
+        bool sawMovement = false;
         for (const auto& g : dl.glassOverlay) {
-            if (g.shapes[0].stretchX > 1.005f) sawStretch = true;
+            const auto& s = g.shapes[0];
+            check(s.stretchX == 1 && s.stretchY == 1 && s.scale == 1, "PiP drag resized a control");
+            if (near(s.hx, l.play.w * .5f) && g.pressAmount > 0 && s.cx > l.play.center().x)
+                sawMovement = true;
         }
-        check(sawStretch, "Pressed drag on PiP glass button applies elastic stretchX");
+        check(sawMovement, "Pressed PiP button follows the pointer");
+        dragOv.input(mkEv(InputEvent::MouseMove, {l.play.center().x + 100.f, l.play.center().y}));
+        for (int i = 0; i < 8; ++i) dragOv.tick(0.016f);
+        dl.clear();
+        dragOv.draw(ctx, dl);
+        bool shineOnRim = false;
+        for (const auto& g : dl.glassOverlay) {
+            const auto& s = g.shapes[0];
+            if (near(s.hx, l.play.w * .5f) && s.stretchX == 1 && s.stretchY == 1 && g.pressAmount > 0)
+                shineOnRim = near(g.pointerX, s.cx + s.hx * s.scale * s.stretchX) && near(g.pointerY, s.cy);
+        }
+        check(shineOnRim, "PiP play button shine reaches the circular rim on drag-out");
     }
 
     // 4. Interactive overlay controls, scrub, keyboard, auto-hide, and draw commands

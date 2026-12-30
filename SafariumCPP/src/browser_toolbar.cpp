@@ -197,6 +197,7 @@ void ToolbarGroup::draw(const ElementContext &c, DrawList &out, float wiggleTime
     }
     const bool interactive = material.effectIsInteractive.value_or(true) &&
                              (!c.custom || c.custom->globalGlass.effectIsInteractive.value_or(true));
+    // Move the glass and icons together. Only the normal press lift changes the pill's size.
     const auto motion = dragMotion_.effectiveOffset(c.windowActive, interactive);
     auto surfaceFrame = frame;
     surfaceFrame.x += motion.x + edgeOffsets_.x;
@@ -206,7 +207,6 @@ void ToolbarGroup::draw(const ElementContext &c, DrawList &out, float wiggleTime
     if (out.glassMain.size() > surface) {
         auto& glass = out.glassMain.back();
         auto& shape = glass.shapes[0];
-        dragMotion_.applyShinePoint(glass);
         if (!dragMotion_.shinePoint && shineCell_ >= 0 && shineCell_ < int(buttons.size())) {
             const auto center = hitBounds(shineCell_).center() + motion;
             glass.pointerX = center.x;
@@ -221,13 +221,11 @@ void ToolbarGroup::draw(const ElementContext &c, DrawList &out, float wiggleTime
         } else if (lightPill && !material.suppressOutline.value_or(false)) {
             shape.hy += .08f;
         }
-        const auto stretch = dragMotion_.effectiveStretch(c.windowActive, interactive);
-        shape.stretchX *= stretch.x;
-        shape.stretchY *= stretch.y;
         // Pill and circle toolbar controls must stay round under unequal press scales.
         if (!material.cornerRadius && shape.stretchX > 0 && shape.stretchY > 0)
             shape.radius = std::min(shape.hx * shape.stretchX, shape.hy * shape.stretchY) /
                            std::min(shape.stretchX, shape.stretchY);
+        dragMotion_.applyShinePoint(glass);
         if (opacity < 1) {
             glass.transparency = 1 - opacity * (1 - glass.transparency);
             glass.shadowAlpha *= opacity;

@@ -15,7 +15,7 @@ if(MSVC)
 endif()
 
 # Desktop builds share a single, verified upstream release.
-set(SAFARIUM_LIQUIDGLASS_REVISION 25ef86c6306bb740f4fe4f29510bd5e7122d788e)
+set(SAFARIUM_LIQUIDGLASS_REVISION b629b67b0c54af5c95db4ea74b9cb0a1c110b702)
 set(SAFARIUM_LIQUIDGLASS_DIR "" CACHE PATH "Optional clean checkout of the pinned LiquidGlassCPP revision")
 if(SAFARIUM_LIQUIDGLASS_DIR)
     find_package(Git REQUIRED)
@@ -35,7 +35,6 @@ if(SAFARIUM_LIQUIDGLASS_DIR)
 endif()
 
 if(_lg_checkout)
-    add_subdirectory("${_lg_checkout}" "${CMAKE_BINARY_DIR}/LiquidGlassCPP" EXCLUDE_FROM_ALL)
     set(LG_SOURCE_DIR "${_lg_checkout}")
 else()
     include(FetchContent)
@@ -43,13 +42,15 @@ else()
         cmake_policy(SET CMP0135 NEW)
     endif()
     FetchContent_Declare(liquidglasscpp
+        SOURCE_SUBDIR safarium_deferred_build
         URL "https://codeload.github.com/ElfariaKensington/LiquidGlassCPP/tar.gz/${SAFARIUM_LIQUIDGLASS_REVISION}"
-        URL_HASH SHA256=28c9d33d7afe08f98cc748847cca253f3b003d8ba9bd03924ff86451920c48c0)
-    set(LG_BUILD_DEMO OFF)
+        URL_HASH SHA256=fa6fc8ba00f7a4e4243c4070b64b1528395822146878c3ab76f1cd5a08422517)
     FetchContent_MakeAvailable(liquidglasscpp)
     set(LG_SOURCE_DIR "${liquidglasscpp_SOURCE_DIR}")
 endif()
 message(STATUS "SafariumCPP: LiquidGlassCPP ${SAFARIUM_LIQUIDGLASS_REVISION} at ${LG_SOURCE_DIR}")
+
+include(cmake/GlassMotion.cmake)
 
 set(_ui_font_dir "${CMAKE_CURRENT_SOURCE_DIR}/resources/fonts")
 function(safarium_embed_fonts header)
@@ -671,6 +672,7 @@ if(BUILD_TESTING)
             add_test(NAME SafariumExtensionDetailTests COMMAND SafariumLiveTabTests --test-type)
             set_tests_properties(SafariumExtensionDetailTests PROPERTIES ENVIRONMENT "SAFARIUM_TEST_EXTENSIONS_ONLY=1;SAFARIUM_TEST_EXTENSION_DETAILS=1" TIMEOUT 60)
             add_test(NAME SafariumSettingsPreviewTests COMMAND SafariumLiveTabTests --verify-settings-previews)
+            add_test(NAME SafariumSegmentLensTests COMMAND SafariumLiveTabTests --verify-segment-lenses)
             add_test(NAME SafariumFavoriteMotionTests COMMAND SafariumLiveTabTests --verify-favorite-motion)
             add_test(NAME SafariumMenuDismissalTests COMMAND SafariumLiveTabTests --verify-menu-fade)
             add_test(NAME SafariumLiveTabTests COMMAND SafariumLiveTabTests --test-type)

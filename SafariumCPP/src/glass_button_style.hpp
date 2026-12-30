@@ -200,10 +200,8 @@ inline void configureDestructiveGlassCapsuleButton(lg::GlassButton& button, cons
 
 // A drag can disarm the action while its original surface still owns the light.
 struct GlassButtonState : lg::ControlState {
-    std::optional<lg::Vec2> shine;
+    lg::GlassShineAnchor shine;
     lg::Vec2 offset{};
-    lg::Vec2 stretch{1.f, 1.f};
-    float scale = 1.f;
 };
 
 inline GlassButtonState buttonState(const lg::ElementContext& ctx, lg::Rect r, bool down, bool enabled = true) {
@@ -215,7 +213,7 @@ inline GlassButtonState buttonState(const lg::ElementContext& ctx, lg::Rect r, b
 }
 
 // Each input owner retains one press. Use the real event path, including moves
-// between draws, and the library's local anchor for the first boundary crossing.
+// between draws, and project the local anchor onto the final glass contour.
 class GlassPress {
     std::optional<lg::Vec2> origin_;
     lg::Vec2 pointer_{};
@@ -266,8 +264,6 @@ public:
             lastTime_ = ctx.time;
             motion_.step(dt, true);
             state.offset = motion_.effectiveOffset(true, true);
-            state.stretch = motion_.effectiveStretch(true, true);
-            state.scale = motion_.effectiveScale(true, true);
             return state;
         }
         if (!owner || !origin_ || !active) return state;
@@ -284,10 +280,8 @@ public:
         lastTime_ = ctx.time;
         motion_.step(dt, true);
         state.pressed = state.hovered;
-        state.shine = anchor_.point(r);
+        state.shine = anchor_;
         state.offset = motion_.effectiveOffset(true, true);
-        state.stretch = motion_.effectiveStretch(true, true);
-        state.scale = motion_.effectiveScale(true, true);
         return state;
     }
 };
@@ -302,23 +296,10 @@ inline void drawGlassButtonFace(const lg::ElementContext& ctx, lg::DrawList& out
     const lg::Rect visualR{r.x + (active ? state.offset.x : 0.f),
                            r.y + (active ? state.offset.y : 0.f), r.w, r.h};
     auto face = lg::makeGlassCmd(ctx, visualR, visualR.h * .5f, variant, tint, clip,
-                                 active && state.hovered, active && (state.pressed || state.shine.has_value()));
-    if (active && state.shine) {
-        face.pointerX = state.shine->x + state.offset.x;
-        face.pointerY = state.shine->y + state.offset.y;
-    }
+                                 active && state.hovered, active && (state.pressed || state.shine.tracking));
     lg::applyGlassButtonMaterial(ctx, face, nullptr, tinted);
     if (!tinted) face.fillColor = glassButtonWhiteTint(ctx.darkMode);
-    if (active && face.shapeCount > 0) {
-        auto& shape = face.shapes[0];
-        shape.scale = state.scale;
-        shape.stretchX = state.stretch.x;
-        shape.stretchY = state.stretch.y;
-        if (shape.radius >= std::min(shape.hx, shape.hy) - .5f &&
-            shape.stretchX > 0 && shape.stretchY > 0)
-            shape.radius = std::min(shape.hx * shape.stretchX, shape.hy * shape.stretchY) /
-                           std::min(shape.stretchX, shape.stretchY);
-    }
+    if (active && face.shapeCount > 0) state.shine.apply(face, visualR);
     face.transparency = 1.f - opacity * (state.enabled ? 1.f : .5f);
     (overlay ? out.glassOverlay : out.glassMain).push_back(face);
     if (active && state.focused && ctx.showButtonFocusRings) {

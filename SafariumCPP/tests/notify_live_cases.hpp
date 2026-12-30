@@ -866,7 +866,7 @@ inline int exerciseNotifyLive(safarium::SafariumApp& app, lg::Renderer& renderer
     if (!until([&]{ return !visible("Manage Website Data"); }) || !app.isSettingsSheetOpen())
         return fail("Website data sheet dismissal did not return to settings");
 
-    // Live end-to-end Settings -> Profiles delete dialog test: elastic drag stretch, toolbar drag isolation, rebound, and confirm.
+    // Live end-to-end Settings -> Profiles delete dialog test: elastic translation, toolbar drag isolation, rebound, and confirm.
     app.setSettingsTab(11);
     pumpFor(200ms);
     if (!hit("Start Using Profiles")) return fail("Start Using Profiles button was not clickable");
@@ -897,7 +897,7 @@ inline int exerciseNotifyLive(safarium::SafariumApp& app, lg::Renderer& renderer
         const float restDelScale = restDelTxt->drawScale;
         const Vec2 grab{restHeadTxt->x + 12.f, restHeadTxt->y};
 
-        // 1. Horizontal drag right: glass and content must shift right and stretch X / squash Y together.
+        // 1. Horizontal drag right: glass and content must move together without changing scale.
         auto down = InputEvent::signal(InputEvent::MouseDown);
         down.x = grab.x; down.y = grab.y; app.onInput(down);
         auto move = InputEvent::signal(InputEvent::MouseMove);
@@ -909,10 +909,14 @@ inline int exerciseNotifyLive(safarium::SafariumApp& app, lg::Renderer& renderer
         if (!dragDelTxt || dragDl.glassOverlay.empty())
             return fail("Delete Profile dialog disappeared while dragging");
         const auto dragGlass = dragDl.glassOverlay.back().shapes[0];
-        if (!(dragGlass.cx > restGlass.cx + 2.5f) || !(dragGlass.stretchX > 1.012f) || !(dragGlass.stretchY < 0.992f) ||
-            !(dragDelTxt->x > restDelX + 2.5f) || !(dragDelTxt->drawScale > restDelScale * 1.012f) ||
-            !(dragDelTxt->drawScaleY > 0.f && dragDelTxt->drawScaleY < 0.992f))
-            return fail("Delete Profile dialog glass and content did not translate/stretch together on horizontal drag");
+        auto sameSize = [&](const auto& glass) {
+            return glass.stretchX == restGlass.stretchX && glass.stretchY == restGlass.stretchY &&
+                   glass.hx == restGlass.hx && glass.hy == restGlass.hy && glass.scale == restGlass.scale;
+        };
+        if (dragGlass.cx <= restGlass.cx + 2.5f || !sameSize(dragGlass) ||
+            std::abs((dragDelTxt->x - restDelX) - (dragGlass.cx - restGlass.cx)) > .1f ||
+            dragDelTxt->drawScale != restDelScale || dragDelTxt->drawScaleY != restDelScale)
+            return fail("Delete Profile dialog glass and content must move together at fixed size");
 
         // Release and verify controlled single rebound & settle.
         auto up = InputEvent::signal(InputEvent::MouseUp);
@@ -939,8 +943,8 @@ inline int exerciseNotifyLive(safarium::SafariumApp& app, lg::Renderer& renderer
         const auto upDragDl = draw();
         if (upDragDl.glassOverlay.empty()) return fail("Delete Profile dialog disappeared during upward toolbar drag");
         const auto upGlass = upDragDl.glassOverlay.back().shapes[0];
-        if (!(upGlass.cy < restGlass.cy - 2.0f) || !(upGlass.stretchY > 1.01f) || !(upGlass.stretchX < 0.994f))
-            return fail("Delete Profile dialog did not stay captured and stretch vertically when dragged over toolbar");
+        if (!(upGlass.cy < restGlass.cy - 2.0f) || !sameSize(upGlass))
+            return fail("Delete Profile dialog did not move vertically at fixed size when dragged over toolbar");
         up.x = move.x; up.y = move.y; app.onInput(up);
         for (int i = 0; i < 90; ++i) app.tick(1.f / 60.f);
         const auto afterUpDl = draw();

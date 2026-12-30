@@ -666,7 +666,6 @@ void PipOverlay::draw(const ElementContext& ctx, DrawList& out) const {
         const float hAmt = std::max(hoverAnim_[idx], inter.effectiveHover(true));
         const float pAmt = std::max(pressAnim_[idx], inter.effectivePress(true));
         const Vec2 offset = inter.effectiveOffset(true, !reducedMotion);
-        const Vec2 stretch = inter.effectiveStretch(true, !reducedMotion);
         const float radius = std::min(16.f, bounds_.w * 0.55f);
         Rect tab = bounds_;
         const float bleed = radius + 4.f;
@@ -681,8 +680,6 @@ void PipOverlay::draw(const ElementContext& ctx, DrawList& out) const {
         const auto prism = PipGlassPrismConfig::preset(PipGlassPrismConfig::Surface::TuckTab);
         auto cmd = prism.makeCmd(dark, tab, radius, 1.f, hAmt, pAmt, 1.f, clip);
         inter.applyShinePoint(cmd);
-        cmd.shapes[0].stretchX *= stretch.x;
-        cmd.shapes[0].stretchY *= stretch.y;
         out.glassOverlay.push_back(cmd);
 
         const char* glyph = (tuckSide_ == PipTuckSide::Right) ? "sf:chevron.left" : "sf:chevron.right";
@@ -707,8 +704,6 @@ void PipOverlay::draw(const ElementContext& ctx, DrawList& out) const {
         const float hAmt = std::max(hoverAnim_[idx], inter.effectiveHover(true));
         const float pAmt = std::max(pressAnim_[idx], inter.effectivePress(true));
         const Vec2 offset = inter.effectiveOffset(true, !reducedMotion);
-        const Vec2 stretch = inter.effectiveStretch(true, !reducedMotion);
-        const float scale = reducedMotion ? 1.f : inter.effectiveScale(true, true);
         const float side = std::max(20.f, std::min(r.w, r.h));
 
         Rect shifted = r;
@@ -716,22 +711,15 @@ void PipOverlay::draw(const ElementContext& ctx, DrawList& out) const {
         shifted.y += offset.y;
 
         const auto prism = PipGlassPrismConfig::preset(surf);
-        auto cmd = prism.makeCmd(dark, shifted, side * 0.5f, alpha, hAmt, pAmt, scale, clip);
+        auto cmd = prism.makeCmd(dark, shifted, side * 0.5f, alpha, hAmt, pAmt, 1.f, clip);
         inter.applyShinePoint(cmd);
-        auto& shape = cmd.shapes[0];
-        shape.stretchX *= stretch.x;
-        shape.stretchY *= stretch.y;
-        if (shape.stretchX > 0.f && shape.stretchY > 0.f) {
-            shape.radius = std::min(shape.hx * shape.stretchX, shape.hy * shape.stretchY) /
-                           std::min(shape.stretchX, shape.stretchY);
-        }
         out.glassOverlay.push_back(cmd);
 
         const float fontSize = std::max(11.f, std::round(side * iconRatio));
         const float xOff = std::round(fontSize * xOpticalOffsetRatio);
         putTextCmd(dark, out, std::string("sf:") + symbol,
                    shifted.center().x + xOff, shifted.center().y, fontSize, weight,
-                   Vec4::rgba(1.f, 1.f, 1.f, 0.96f * alpha), 1, 2, clip, scale);
+                   Vec4::rgba(1.f, 1.f, 1.f, 0.96f * alpha), 1, 2, clip);
     };
 
     // Top-left Close (X) and top-right Return to Tab (pip.exit)
@@ -760,18 +748,10 @@ void PipOverlay::draw(const ElementContext& ctx, DrawList& out) const {
         const auto& pillInt = interactions_[pillIdx];
         const float hAmt = std::max({hoverAnim_[scrubIdx], hoverAnim_[pillIdx], pillInt.effectiveHover(true)});
         const float pAmt = scrubbing_ ? 1.f : std::max(pressAnim_[scrubIdx], pillInt.effectivePress(true));
-        const Vec2 stretch = pillInt.effectiveStretch(true, !reducedMotion);
 
         const auto pillPrism = PipGlassPrismConfig::preset(PipGlassPrismConfig::Surface::ScrubberPill);
         auto pillCmd = pillPrism.makeCmd(dark, l.pill, l.pill.h * 0.5f, alpha, hAmt, pAmt, 1.f, clip);
         pillInt.applyShinePoint(pillCmd);
-        pillCmd.shapes[0].stretchX *= stretch.x;
-        pillCmd.shapes[0].stretchY *= stretch.y;
-        if (pillCmd.shapes[0].stretchX > 0.f && pillCmd.shapes[0].stretchY > 0.f) {
-            pillCmd.shapes[0].radius = std::min(pillCmd.shapes[0].hx * pillCmd.shapes[0].stretchX,
-                                                pillCmd.shapes[0].hy * pillCmd.shapes[0].stretchY) /
-                                       std::min(pillCmd.shapes[0].stretchX, pillCmd.shapes[0].stretchY);
-        }
         out.glassOverlay.push_back(pillCmd);
 
         const float trackRadius = l.scrubTrack.h * 0.5f;

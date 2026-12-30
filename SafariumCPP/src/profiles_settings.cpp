@@ -978,7 +978,6 @@ void ProfilesSettingsPane::draw(const ElementContext& c, DrawList& out, Renderer
                 thumbGlass.transparency = 1.f - restAlpha;
                 out.glassOverlay.push_back(thumbGlass);
             }
-            // Labels drawn inside overlay group so glassTopLens refracts & magnifies them on press/drag
             text("General", tabGeneralRect_.center().x, tabGeneralRect_.center().y,
                  tc.textPrimary, 1, 13.f, FontWeight::Regular);
             text("Extensions", tabExtensionsRect_.center().x, tabExtensionsRect_.center().y,
@@ -997,7 +996,9 @@ void ProfilesSettingsPane::draw(const ElementContext& c, DrawList& out, Renderer
             lens.dispersion *= lift;
             lens.rimHighlightAmount *= lift;
             lens.shadowAlpha *= lift;
-            out.glassTopLens.push_back(lens);
+            // glassTopLens runs before panels. Sample the labels in the next panel pass.
+            DrawList::ScopedOverlayGroup lensGroup(out, DrawList::OverlayLayer::Panel);
+            out.glassOverlay.push_back(lens);
         }
 
         const float tabEase = 1.f - std::pow(1.f - clampf(detailContentAnim_, 0.f, 1.f), 3.f);
@@ -1297,7 +1298,7 @@ void ProfilesSettingsPane::drawModals(const ElementContext& c, DrawList& out, Re
 
     // =========================================================================
     // 4. Delete Profile confirmation modal sheet (iconless Liquid Glass alert
-    //    with native ModalSheet elastic drag stretch and rebound)
+    //    with native ModalSheet translation and rebound)
     // =========================================================================
     if (deleteSheet_.isRendered()) {
         constexpr float panelW = 256.f;

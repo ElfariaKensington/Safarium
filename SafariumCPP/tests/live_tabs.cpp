@@ -3514,10 +3514,15 @@ static int exerciseTabs(SafariumApp& app, const fs::path& page, Renderer& render
         const auto down = send(InputEvent::MouseDown, 0, 0);
         const auto edge = send(InputEvent::MouseMove, 90, 0);
         const auto far = send(InputEvent::MouseMove, 120, 90);
-        if (down.size()!=1 || edge.size()!=1 || far.size()!=1 ||
-            std::abs(edge[0].pointerX - p.x - down[0].shapes[0].hx) > .01f ||
-            edge[0].pointerX!=far[0].pointerX || edge[0].pointerY!=far[0].pointerY)
-            return fail("History drag lost the first exit point or lit the search field");
+        if (down.size()!=1 || edge.size()!=1 || far.size()!=1)
+            return fail("History drag lost capture or lit the search field");
+        const auto& side = edge[0].shapes[0];
+        const auto& cap = far[0].shapes[0];
+        const float rim = std::hypot(far[0].pointerX - (cap.cx + cap.hx - cap.hy), far[0].pointerY - cap.cy);
+        if (cap.scale != 1 || cap.stretchX != 1 || cap.stretchY != 1 ||
+            std::abs(edge[0].pointerX - side.cx - side.hx) > .01f ||
+            far[0].pointerY <= cap.cy || std::abs(rim - cap.hy) > .01f)
+            return fail("History drag must keep the shine on the fixed-size button rim");
         if (!send(InputEvent::MouseUp, 120, 90).empty() || has(history, "Last Hour"))
             return fail("Outside release retained the press or opened Clear History");
     }
@@ -11504,9 +11509,9 @@ static bool exerciseDescribedEditorVisual(const fs::path& shotDir) {
         point(InputEvent::MouseDown, title);
         point(InputEvent::MouseMove, title + Vec2{300,0});
         advance(12);
-        if (panel().stretchX <= resting.stretchX || panel().stretchY >= resting.stretchY ||
-            label("Done").x <= resting.cx || bar.draggedItem || !capture("toolbar_stretched.png"))
-            return fail("Background drag did not stretch the whole toolbar dialog");
+        if (panel().cx <= resting.cx || panel().stretchX != resting.stretchX || panel().stretchY != resting.stretchY ||
+            label("Done").x <= resting.cx || bar.draggedItem || !capture("toolbar_translated.png"))
+            return fail("Background drag must move the whole toolbar dialog at fixed size");
         point(InputEvent::MouseUp, title + Vec2{300,0});
         advance(9);
         if (panel().cx >= resting.cx || !capture("toolbar_rebound.png"))
@@ -12145,6 +12150,83 @@ static bool exerciseDescribedEditorVisual(const fs::path& shotDir) {
         return 0;
     });
     return rc == 0;
+}
+
+static int exerciseSegmentLenses(const fs::path& shots) {
+    fs::create_directories(shots);
+    for (bool privacy : {true, false}) {
+        SafariumApp app(false);
+        std::shared_ptr<SafariumApp> window;
+        app.onOpenWindow = [&](std::shared_ptr<PlatformApp> child, WindowKind) {
+            window = std::static_pointer_cast<SafariumApp>(child);
+            window->recordedWindow.emplace();
+            return true;
+        };
+        if (privacy) app.setPrivacySheetOpen(true);
+        else {
+            app.browserProfile()->profiles.createProfile("Work", "sf:briefcase.fill", 0, "Favorites");
+            app.setSettingsTab(11);
+            app.setSettingsSheetOpen(true);
+        }
+        if (!window) return 1;
+        const int result = runHeadlessSession(*window, 2, [&](Renderer& renderer) {
+            window->setViewport(880, 580);
+            window->setReducedMotion(true);
+            window->onInput(InputEvent::signal(InputEvent::FocusGained));
+            auto draw = [&] {
+                for (int i = 0; i < 12; ++i) window->tick(1.f / 60);
+                DrawList frame;
+                window->buildDrawList(frame, renderer);
+                return frame;
+            };
+            const std::string name = privacy ? "Websites" : "General";
+            Vec2 point{};
+            for (const auto& text : draw().texts)
+                if (text.text == name && text.y > 96) point = {text.x, text.y};
+            if (point.x < 24 || point.y < 8 || point.x > 856 || point.y > 572) return 1;
+            auto down = InputEvent::signal(InputEvent::MouseDown);
+            down.x = point.x; down.y = point.y;
+            window->onInput(down);
+            auto held = draw();
+            renderer.resize(1760, 1160, 2);
+            auto capture = [&](const char* suffix) -> Image {
+                const auto path = shots / (name + suffix);
+                if (!renderer.captureNextFrameToPNG(path.string()) || !renderer.renderImmediate(held, true)) return {};
+                return loadImageFile(path);
+            };
+            const auto glass = capture("-lens.png");
+            // Neutralize only the lens optics. The label must change even away from the rim.
+            for (auto* layer : {&held.glassTopLens, &held.glassOverlay})
+                for (auto& cmd : *layer) if (cmd.lensContentScale > 0) cmd.lensContentScale = 1.f;
+            const auto neutral = capture("-neutral.png");
+            if (!glass || !neutral || glass.width() != 1760 || glass.height() != 1160 ||
+                neutral.width() != glass.width() || neutral.height() != glass.height()) return 1;
+            const auto a = glass.pixels(), b = neutral.pixels();
+            int changed = 0;
+            for (int y = int(point.y * 2) - 13; y < int(point.y * 2) + 13; ++y)
+                for (int x = int(point.x * 2) - 44; x < int(point.x * 2) + 44; ++x) {
+                    const auto i = (y * glass.width() + x) * 4;
+                    if (std::abs(int(a[i]) - int(b[i])) > 12) ++changed;
+                }
+            std::cerr << name << " label pixels refracted: " << changed << '\n';
+            if (changed < 40) return 1;
+            auto move = InputEvent::signal(InputEvent::MouseMove);
+            move.x = point.x + (privacy ? 52.5f : 43.f);
+            move.y = point.y;
+            window->onInput(move);
+            held = draw();
+            const auto lens = std::find_if(held.glassOverlay.begin(), held.glassOverlay.end(), [&](const auto& cmd) {
+                return cmd.lensContentScale > 0 && cmd.lensContentScale != 1.f && cmd.shapeCount == 1 &&
+                       std::abs(cmd.shapes[0].cx - move.x) < 1.f && std::abs(cmd.shapes[0].cy - move.y) < 1.f;
+            });
+            if (lens == held.glassOverlay.end() || !capture("-drag.png")) return 1;
+            move.type = InputEvent::MouseUp;
+            window->onInput(move);
+            return 0;
+        });
+        if (result) return result;
+    }
+    return 0;
 }
 
 static int exerciseSettingsPreviews(const fs::path& dir, const fs::path& shots) {
@@ -12804,6 +12886,11 @@ int main(int argc, char** argv) {
     }
     if (argc >= 2 && std::string_view(argv[1]) == "--verify-menu-fade") {
         const int result = exerciseMenuDismissal(argc >= 3 ? fs::path(argv[2]) : fs::path{});
+        fs::remove_all(dir);
+        return result;
+    }
+    if (argc >= 2 && std::string_view(argv[1]) == "--verify-segment-lenses") {
+        const int result = exerciseSegmentLenses(argc >= 3 ? fs::path(argv[2]) : dir / "shots");
         fs::remove_all(dir);
         return result;
     }

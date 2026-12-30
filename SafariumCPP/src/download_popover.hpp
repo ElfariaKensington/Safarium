@@ -567,10 +567,8 @@ class DownloadPopover {
             state.hovered = hovered_ == ClearHit;
             state.pressed = pressed_ == ClearHit;
             // The press owns the highlight even after dragging outside the hit area.
-            if (state.pressed) state.shine = clearShine_.point(pill);
+            if (state.pressed) state.shine = clearShine_;
             state.offset = offset * xf.scale;
-            state.stretch = clearMotion_.effectiveStretch(active, true);
-            state.scale = clearMotion_.effectiveScale(active, true);
             const auto before = out.glassOverlay.size();
             drawGlassButtonFace(ctx, out, pill, state, true, {}, {}, xf.opacity);
             // Lift the resting face off the popover. During capture the standard

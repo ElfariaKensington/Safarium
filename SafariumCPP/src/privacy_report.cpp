@@ -283,7 +283,9 @@ void SafariumApp::drawPrivacyReportSheet(const ElementContext& ctx, DrawList& ou
             lens.dispersion *= lift;
             lens.rimHighlightAmount *= lift;
             lens.shadowAlpha *= lift;
-            dl.glassTopLens.push_back(lens);
+            // glassTopLens runs before panels. Sample the labels in the next panel pass.
+            DrawList::ScopedOverlayGroup lensGroup(dl, DrawList::OverlayLayer::Panel);
+            dl.glassOverlay.push_back(lens);
         }
         text(number(int(indices.size()),trackers?"tracker":"website"),r.right()-24,layout.modes[0].center().y,12,false,tc.textSecondary,2);
         const float top = layout.bodyY;

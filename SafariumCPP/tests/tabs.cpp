@@ -67,6 +67,14 @@ int main(int argc, char** argv) {
     auto check = [&](bool good, const char* what) {
         if (!good) { ++failures; std::cerr << what << '\n'; }
     };
+    auto shineOnPillRim = [](const GlassCmdGPU& glass) {
+        const auto& s = glass.shapes[0];
+        const float halfWidth = s.hx * s.scale * s.stretchX;
+        const float radius = s.hy * s.scale * s.stretchY;
+        // A horizontal capsule's rim is one radius from its center segment.
+        const float dx = std::max(0.f, std::abs(glass.pointerX - s.cx) - (halfWidth - radius));
+        return std::abs(std::hypot(dx, glass.pointerY - s.cy) - radius) < .01f;
+    };
     checkTabReorderMotion(check);
     {
         safarium::StickyHeaderScrollState s;
@@ -245,8 +253,9 @@ int main(int argc, char** argv) {
             auto edge = send(InputEvent::MouseMove, target + Vec2{0, 48});
             auto farDrag = send(InputEvent::MouseMove, target + Vec2{100, 80});
             check(edge.pressAmount > 0 && farDrag.pressAmount > 0 && edge.pointerX == target.x &&
-                  edge.pointerY == target.y + 14 && farDrag.pointerX == edge.pointerX && farDrag.pointerY == edge.pointerY,
-                  "Permission sheet holds the first exit point for a captured drag");
+                  edge.pointerY > target.y && shineOnPillRim(edge) && shineOnPillRim(farDrag) &&
+                  farDrag.pointerX > edge.pointerX && farDrag.pointerY > target.y,
+                  "Permission sheet shine follows the captured drag around the button rim");
             auto released = send(InputEvent::MouseUp, target + Vec2{100, 80});
             check(released.pressAmount == 0 && sheet.isRendered(), "Outside release neither lights nor accepts");
             send(InputEvent::MouseDown, target);
@@ -321,7 +330,8 @@ int main(int argc, char** argv) {
         pointer(InputEvent::MouseDown, center);
         pointer(InputEvent::MouseMove, center + Vec2{28, 0});
         auto held = draw();
-        check(held.cx > rest.cx && held.stretchX > 1 && held.stretchY < 1 &&
+        check(held.cx > rest.cx && held.stretchX == rest.stretchX && held.stretchY == rest.stretchY &&
+              std::abs(held.scale - rest.scale) < .001f &&
               out.glassOverlay.back().pressAmount > 0, "Glass sheet action follows the held pointer");
         pointer(InputEvent::MouseUp, buttons.cancel.frame.center());
         check(!accepted && !cancelled, "Dragging between actions cancels both");
@@ -1758,10 +1768,10 @@ int main(int argc, char** argv) {
                 actionFrame(InputEvent::MouseDown, point, i);
                 auto edge = actionFrame(InputEvent::MouseMove, point + Vec2{0, -35}, i);
                 auto farDrag = actionFrame(InputEvent::MouseMove, point + Vec2{80, -80}, i);
-                check(farDrag.pressAmount > .95f &&
-                      std::abs(edge.pointerY - (edge.shapes[0].cy - face.hy)) < .15f &&
-                      farDrag.shapes[0].stretchY > 1.0f,
-                      "Download Clear glass button holds shine at its edge and stretches on drag");
+                check(farDrag.pressAmount > .95f && shineOnPillRim(edge) && edge.pointerY < edge.shapes[0].cy &&
+                      shineOnPillRim(farDrag) && farDrag.pointerX > edge.pointerX &&
+                      farDrag.shapes[0].stretchX == 1 && farDrag.shapes[0].stretchY == 1 && farDrag.shapes[0].scale == 1,
+                      "Download Clear shine follows the fixed-size rim during a drag");
                 auto back = actionFrame(InputEvent::MouseMove, point + Vec2{1, 2}, i);
                 check(std::abs(back.pointerX - back.shapes[0].cx - 1) < .5f &&
                       std::abs(back.pointerY - back.shapes[0].cy - 2) < .5f,
@@ -1786,7 +1796,7 @@ int main(int argc, char** argv) {
                       drag.hdrPressShine == GlassShine::defaults(false).press &&
                       drag.hdrMaxHeadroom == toolbarGlassCeiling(drag, GlassShine::pressedExposure) &&
                       drag.hdrMaxHeadroom > 1.f && drag.fillColor.w == safarium::glassButtonWhiteTint(false).w &&
-                      std::abs(drag.pointerX - drag.shapes[0].cx - face.hx) < .15f,
+                      drag.pointerX > drag.shapes[0].cx && shineOnPillRim(drag),
                       "Light Clear uses default glass shine from first press through an outside drag");
                 light.enablePressHdrShine = false;
                 check(clearFrame(InputEvent::MouseMove, point).hdrPressShine == 0.f &&
@@ -1885,6 +1895,37 @@ int main(int argc, char** argv) {
             check(!panel.animating(), "Downloads reflow stops requesting frames once settled");
         }
 
+        // Drag travel must not resize either a single button or a shared toolbar pill.
+        for (bool frosted : {false, true}) for (int count : {1, 5}) {
+            safarium::ToolbarGroup group;
+            group.buttons.resize(count);
+            group.frame = {40, 8, 36.f * count, 36};
+            ElementContext ctx{};
+            ctx.frostedToolbar = frosted;
+            const auto start = group.cell(0).center();
+            auto sample = [&](Vec2 delta, bool held) {
+                ctx.mouse = start + delta;
+                for (int i = 0; i < 45; ++i)
+                    group.tick(1.f / 60, group.hit(ctx.mouse), held ? 0 : -1, ctx.mouse);
+                DrawList frame;
+                group.draw(ctx, frame);
+                return frame.glassMain.at(0).shapes[0];
+            };
+            const auto pressed = sample({}, true);
+            for (auto delta : {Vec2{220, 0}, Vec2{0, 100}, Vec2{-90, 90}}) {
+                const auto drag = sample(delta, true);
+                check(drag.hx * drag.scale * drag.stretchX == pressed.hx * pressed.scale * pressed.stretchX &&
+                      drag.hy * drag.scale * drag.stretchY == pressed.hy * pressed.scale * pressed.stretchY &&
+                      drag.radius == pressed.radius, "Toolbar drag preserves pressed dimensions and radius");
+                check((!delta.x || (drag.cx - pressed.cx) * delta.x > 0) &&
+                      (!delta.y || (drag.cy - pressed.cy) * delta.y > 0),
+                      "Toolbar glass still follows the drag");
+            }
+            const auto released = sample({-90, 90}, false);
+            check(std::abs(released.cx - pressed.cx) < .01f && std::abs(released.cy - pressed.cy) < .01f,
+                  "Toolbar glass returns after release");
+        }
+
         // The frosted toolbar uses the full button bounds with a one-point vertical lift.
         {
             BrowserToolbar toolbar;
@@ -1946,20 +1987,21 @@ int main(int argc, char** argv) {
             const auto dragged = actionFrame(-1, 0, away);
             const Vec2 below{target.x, cell.bottom() + 60};
             const auto moved = actionFrame(-1, 0, below);
-            auto pinned = [&](const DrawList& frame) {
+            auto onLowerRim = [&](const DrawList& frame) {
                 const auto& g = frame.glassMain.at(0);
-                return std::abs(g.pointerX - cell.right()) < .001f && std::abs(g.pointerY - target.y) < .001f;
+                return shineOnPillRim(g) && g.pointerY > g.shapes[0].cy && g.pointerX < cell.right();
             };
-            check(!hasCircle(dragged) && pinned(dragged) && pinned(moved) &&
+            check(!hasCircle(dragged) && std::abs(dragged.glassMain.at(0).pointerX - away.x) < .001f &&
+                  std::abs(dragged.glassMain.at(0).pointerY - away.y) < .001f && onLowerRim(moved) &&
                   moved.glassMain.at(0).shapes[0].cy > cell.center().y,
-                  "Shine stays at the first exit while the toolbar follows the drag");
+                  "Captured shine crosses toolbar cells and follows the moving capsule rim");
             const Vec2 inside{target.x + 2, target.y};
             const auto back = actionFrame(0, 0, inside);
             check(back.glassMain.at(0).pointerX == inside.x, "Shine resumes tracking on re-entry");
             actionFrame(-1, 0, away);
             const auto settling = actionFrame(-1, -1, below);
-            check(pinned(settling) && settling.glassMain.at(0).pressAmount > 0,
-                  "Wide group shine fades at the exit point after release");
+            check(onLowerRim(settling) && settling.glassMain.at(0).pressAmount > 0,
+                  "Wide group shine fades on the rim nearest the release point");
             group.tick(.016f, 0, -1, c.mouse);
             DrawList released;
             group.draw(c, released);
@@ -3491,7 +3533,7 @@ int main(int argc, char** argv) {
                         }
                         check(privClicks == 0, "Privacy button is inactive in Tab Overview");
 
-                        // GlassPress applies gelatinous drag stretch and elastic offset to glass capsule buttons.
+                        // GlassPress translates a capsule without deforming it.
                         safarium::GlassPress gp;
                         const Rect gpRect{100.f, 100.f, 96.f, 28.f};
                         InputEvent gpDown = InputEvent::signal(InputEvent::MouseDown);
@@ -3510,9 +3552,11 @@ int main(int argc, char** argv) {
                         DrawList gpDL;
                         safarium::drawGlassCapsuleButton(gpCtx, gpDL, gpRect, "Import", st1);
                         check(!gpDL.glassOverlay.empty() &&
-                              gpDL.glassOverlay.back().shapes[0].stretchX > 1.0f &&
+                              gpDL.glassOverlay.back().shapes[0].stretchX == 1.f &&
+                              gpDL.glassOverlay.back().shapes[0].stretchY == 1.f &&
+                              gpDL.glassOverlay.back().shapes[0].scale == 1.f &&
                               gpDL.glassOverlay.back().shapes[0].cx > gpRect.center().x,
-                              "GlassPress applies elastic drag offset and stretch to glass capsule buttons");
+                              "GlassPress keeps capsule dimensions during a drag");
 
                         // 10) Reader mode URL eligibility, fragment normalization, scripts, and active toolbar badge.
                         check(safarium::readerEligibleUrl("https://en.wikipedia.org/wiki/Father") &&

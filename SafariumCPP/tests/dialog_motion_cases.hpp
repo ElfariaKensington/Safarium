@@ -42,9 +42,8 @@ inline void runDialogMotionTests() {
             reference.step(1.f/60, true);
             auto face = frame();
             check(std::abs(face.cx - rest.cx - reference.offset().x) < .01f &&
-                  std::abs(face.stretchX - rest.stretchX * reference.stretch().x) < .0001f &&
-                  std::abs(face.stretchY - rest.stretchY * reference.stretch().y) < .0001f,
-                  "Dialog must track the default LiquidGlassCPP stretch");
+                  face.stretchX == rest.stretchX && face.stretchY == rest.stretchY && face.scale == rest.scale,
+                  "Horizontal panel movement must preserve its size");
         }
         send(E::MouseUp, end);
         check(moving(), "Release must keep drawing the return spring");
@@ -54,7 +53,9 @@ inline void runDialogMotionTests() {
         for (auto cancel : {E::FocusLost, E::Cancel}) {
             send(E::MouseDown, start);
             send(E::MouseMove, start + Vec2{0,280});
-            check(frame().stretchY > rest.stretchY, "Vertical drag did not stretch the panel");
+            const auto vertical = frame();
+            check(vertical.cy > rest.cy && vertical.stretchY == rest.stretchY && vertical.stretchX == rest.stretchX,
+                  "Vertical panel movement must preserve its size");
             send(cancel, end);
             send(E::MouseMove, end);
             for (int i = 0; i < 64; ++i) frame();
