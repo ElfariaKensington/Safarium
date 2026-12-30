@@ -1,5 +1,6 @@
 #pragma once
 #include "page_tool_cases.hpp"
+#include "youtube_theater.hpp"
 #include <cstdlib>
 
 inline int exerciseProfileWebsiteData(safarium::SafariumApp& app, lg::Renderer& renderer,
@@ -67,6 +68,19 @@ inline int exerciseProfileWebsiteData(safarium::SafariumApp& app, lg::Renderer& 
     if (!profiles.find(work)) return fail("Missing Work after restart");
     if (phase == "seed" || phase == "verify") {
         if (!checkStorage("personal", "personal")) return fail("Personal storage did not survive");
+        if (phase == "seed") {
+            // Exercise the exact script on loopback, without a network dependency.
+            app.executeActiveTabJs(youtube::theaterModeScript);
+            app.executeActiveTabJs(R"JS(
+                cookieStore.addEventListener('change', event => {
+                    if (event.changed.some(c => c.name === 'wide' && c.value === '1' && c.expires))
+                        document.title = 'wide persisted';
+                });
+                document.cookie = 'sessionOnly=1; path=/';
+                document.cookie = 'wide=1; path=/';
+            )JS");
+            if (!until([&] { return title() == "wide persisted"; })) return fail("Theater mode did not persist");
+        }
         if (!checkStorage(work, phase == "seed" ? work : "null")) return fail("Unexpected Work storage");
         if (fs::exists(personalMarker) || fs::exists(workMarker)) return fail("Cleanup marker left behind");
         if (phase == "verify") {
@@ -86,7 +100,12 @@ inline int exerciseProfileWebsiteData(safarium::SafariumApp& app, lg::Renderer& 
     }
     if (phase != "clear" || !checkStorage(work, work)) return fail("Work storage did not survive restart");
     app.setActiveProfile(ProfileStore::kPersonalId);
-    if (!load() || !mark("Personal")) return fail("Could not seed Personal");
+    if (!load()) return fail("Could not load Personal");
+    app.executeActiveTabJs("document.title='restart:' + document.cookie");
+    if (!until([&] { return title().starts_with("restart:"); }) || title() != "restart:wide=1")
+        return fail("Restart should only restore the theater preference");
+    app.executeActiveTabJs("document.cookie='wide=; path=/; max-age=0'");
+    if (!mark("Personal")) return fail("Could not seed Personal");
     app.setActiveProfile(work);
     if (!load()) return fail("Could not load Work");
     app.executeActiveTabJs("document.title=document.cookie || 'empty'");

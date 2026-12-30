@@ -1,4 +1,5 @@
 #include "web_engine.hpp"
+#include "youtube_theater.hpp"
 #include "described_extension.hpp"
 #include "pip_page_script.hpp"
 #include "tab_drop_window.hpp"
@@ -4606,6 +4607,8 @@ public:
         cancelPermissionRequests();
         const auto url = frame->GetURL().ToString();
         if (url.starts_with("chrome-error:")) return;
+        if (youtube::rememberTheaterMode(url, private_))
+            frame->ExecuteJavaScript(youtube::theaterModeScript, frame->GetURL(), 0);
         mainLoadFailed_ = false;
         if (!audibleFrames_.empty()) {
             audibleFrames_.clear();

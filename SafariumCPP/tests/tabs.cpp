@@ -1,5 +1,6 @@
 #include "../resources/fonts/ui_fonts.hpp"
 #include "site_permission.hpp"
+#include "youtube_theater.hpp"
 #include "dialog_motion_cases.hpp"
 #include "welcome_cases.hpp"
 #include "sf_icons.hpp"
@@ -76,6 +77,16 @@ int main(int argc, char** argv) {
         return std::abs(std::hypot(dx, glass.pointerY - s.cy) - radius) < .01f;
     };
     checkTabReorderMotion(check);
+    {
+        using safarium::youtube::rememberTheaterMode;
+        check(rememberTheaterMode("https://www.youtube.com/watch?v=test", false) &&
+              rememberTheaterMode("https://youtube.com/", false) &&
+              !rememberTheaterMode("https://www.youtube.com/", true) &&
+              !rememberTheaterMode("https://www.youtube.com.example.org/", false) &&
+              !rememberTheaterMode("https://www.youtube.com@other.example.org/", false) &&
+              !rememberTheaterMode("http://www.youtube.com/", false),
+              "Theater preference must be scoped to regular HTTPS YouTube pages");
+    }
     {
         safarium::StickyHeaderScrollState s;
         s.hasNativeChildView = true;
