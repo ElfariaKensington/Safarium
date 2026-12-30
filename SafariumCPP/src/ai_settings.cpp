@@ -294,6 +294,11 @@ void AISettingsPane::close() {
 void AISettingsPane::tick(float dt, bool reducedMotion) {
     if (pollPendingModels() && onLayoutChanged) onLayoutChanged();
     const bool anim = !reducedMotion;
+    for (auto& form : forms_) form.actionBtn.tick(dt, reducedMotion);
+    revokeAllBtn_.tick(dt, reducedMotion);
+    disconnectAllBtn_.tick(dt, reducedMotion);
+    copyInstructionsBtn_.tick(dt, reducedMotion);
+    for (auto& [_, btn] : revokeButtons_) btn.tick(dt, reducedMotion);
     gateEnabledCheck_.config.animate = anim;
     allowPrivateCheck_.config.animate = anim;
     allowScriptsCheck_.config.animate = anim;

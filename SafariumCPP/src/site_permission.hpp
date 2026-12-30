@@ -34,6 +34,8 @@ class SitePermissionDialog {
     GlassPress glassPress_;
     float offset_ = 0, limit_ = 0;
     float suppressionAnim_ = 0.f, prevDrawTime_ = -1.f;
+    bool closing_ = false;
+    float openedAt_ = -1.f, closedAt_ = -1.f, closeStartP_ = 1.f, lastP_ = 0.f, lastTime_ = 0.f;
 
     void finishActionIndex(size_t index) {
         if (index < actions_.size() && !actions_[index].enabled) return;
@@ -66,16 +68,30 @@ class SitePermissionDialog {
     }
 
 public:
-    bool isRendered() const { return bool(reply_); }
+    bool isOpen() const { return bool(reply_); }
+    bool isRendered() const { return bool(reply_) || closing_; }
     bool isAnimating() const {
-        if (!reply_) return false;
-        if (surface_.animating()) return true;
+        if (!isRendered()) return false;
+        if (closing_ || openedAt_ < 0.f || lastP_ < 0.999f) return true;
+        if (surface_.animating() || glassPress_.animating()) return true;
         if (!suppression_) return false;
         const float target = suppression_->checked ? 1.f : 0.f;
         return std::abs(suppressionAnim_ - target) > 0.001f;
     }
     std::string promptText() const { return field_ ? field_->value() : std::string{}; }
-    void dismiss() { *this = {}; }
+    void dismiss() {
+        reply_ = {};
+        down_ = focus_ = -1;
+        glassPress_ = {};
+        if (!closing_ && openedAt_ >= 0.f && lastP_ > 0.001f) {
+            closing_ = true;
+            closedAt_ = lastTime_;
+            closeStartP_ = lastP_;
+            surface_.cancel();
+            return;
+        }
+        *this = {};
+    }
     void present(lg::Image icon, std::string question, std::string detail, std::function<void(bool)> reply) {
         lg::AlertOptions options;
         options.headline = std::move(question);
@@ -87,7 +103,7 @@ public:
     }
     void presentAlert(lg::Image icon, const lg::AlertOptions& options, lg::AlertCompletion reply,
                       std::string help = {}) {
-        dismiss();
+        *this = {};
         actions_ = options.actions;
         help_ = std::move(help);
         icon_ = std::move(icon);
@@ -184,10 +200,33 @@ public:
 
     void draw(const lg::ElementContext& c, lg::DrawList& out, lg::Renderer& renderer) {
         using namespace lg;
-        if (!reply_) return;
+        if (!isRendered()) return;
         const float dt = (prevDrawTime_ >= 0.f && c.time >= prevDrawTime_)
             ? std::min(0.1f, c.time - prevDrawTime_) : 0.f;
         prevDrawTime_ = c.time;
+        lastTime_ = c.time;
+        float p = 1.f;
+        if (isOpen()) {
+            if (c.reducedMotion) {
+                openedAt_ = c.time;
+                p = 1.f;
+            } else {
+                if (openedAt_ < 0.f) openedAt_ = c.time;
+                constexpr float openDuration = 0.22f;
+                const float u = clampf((c.time - openedAt_) / openDuration, 0.f, 1.f);
+                const float inv = 1.f - u;
+                p = 1.f - inv * inv * inv;
+            }
+            lastP_ = p;
+        } else {
+            if (c.reducedMotion) { *this = {}; return; }
+            constexpr float closeDuration = 0.20f;
+            const float u = clampf((c.time - closedAt_) / closeDuration, 0.f, 1.f);
+            if (u >= 1.f) { *this = {}; return; }
+            const float inv = 1.f - u;
+            p = closeStartP_ * (1.f - (1.f - inv * inv * inv));
+            lastP_ = p;
+        }
         const float width = std::min(260.f, c.vpW - 16), inner = width - 32;
         if (inner <= 0 || c.vpH < 100) { for (auto& b : buttons_) b = {}; return; }
         auto wrap = [&](const std::string& text, float size, FontWeight weight) {
@@ -219,14 +258,15 @@ public:
         float accessory = field_ || suppression_ ? 36.f : 0.f;
         float footer = (multi3 ? (28.f + 34.f * multiCount) : (stack ? 96.f : 62.f)) + accessory;
         float h = std::min(height + footer + 18, c.vpH - 16);
-        lg::Rect box{std::round((c.vpW-width)/2), std::round((c.vpH-h)/2), width, h};
+        lg::Rect box{std::round((c.vpW-width)/2), std::round((c.vpH-h)/2 - 18.f * (1.f - p)), width, h};
         body_ = {box.x+16,box.y+18,inner,std::max(0.f,h-footer-18)};
         limit_ = std::max(0.f,height-body_.h);
         offset_ = std::min(offset_,limit_);
         DrawList::ScopedOverlayGroup overlay(out, DrawList::OverlayLayer::Alert);
         auto theme = themeFor(c);
-        out.uiOverlayRects.push_back(makeRectCmd(c,{0,0,c.vpW,c.vpH},0,Vec4::hex(0,.28f)));
+        out.uiOverlayRects.push_back(makeRectCmd(c,{0,0,c.vpW,c.vpH},0,Vec4::hex(0,.28f * p)));
         surface_.draw(c, out, box, [&] {
+            const auto surfaceStart = detail::beginOverlaySurface(out);
             drawFloatingPanel(c,out,box);
             Vec4 clip{body_.x,body_.y,inner,body_.h};
             float x = body_.x+6, y = body_.y-offset_;
@@ -291,6 +331,7 @@ public:
                     drawGlassCapsuleButton(c, out, r, actions_[1-i].title, state, i == 1 && state.enabled, true, buttonClip);
                 }
             }
+            detail::finishOverlaySurface(out, surfaceStart, box.center(), {0.f, 0.f}, {1.f, 1.f}, p);
         });
     }
 };

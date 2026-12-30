@@ -72,6 +72,52 @@ inline void runDialogMotionTests() {
     SitePermissionDialog alert;
     bool replied = false;
     alert.present({}, "Allow access?", "", [&](bool) { replied = true; });
+    {
+        // Verify smooth entrance, stationary button drag release, and smooth exit.
+        ElementContext ctx{};
+        ctx.vpW = 960;
+        ctx.vpH = 720;
+        ctx.windowActive = true;
+        DrawList out;
+        auto drawAt = [&](float t) {
+            ctx.time = t;
+            out.clear();
+            alert.draw(ctx, out, renderer);
+        };
+        drawAt(1.0f);
+        check(alert.isOpen() && alert.isRendered() && alert.isAnimating(), "Alert entrance must animate");
+        const float startY = out.glassOverlay.front().shapes[0].cy;
+        drawAt(1.10f);
+        const float midY = out.glassOverlay.front().shapes[0].cy;
+        check(midY > startY, "Alert entrance must slide smoothly into place");
+        drawAt(1.30f);
+        check(!alert.isAnimating(), "Alert entrance must settle");
+        Vec2 allowPt{};
+        for (const auto& t : out.texts) if (t.text == "Allow") allowPt = {t.x, t.y};
+        check(allowPt.x > 0 && allowPt.y > 0, "Missing Allow button");
+        const float restBtnX = out.glassOverlay.back().shapes[0].cx;
+        alert.input(InputEvent{E::MouseDown, allowPt.x, allowPt.y});
+        alert.input(InputEvent{E::MouseMove, allowPt.x + 120.f, allowPt.y});
+        for (int i = 1; i <= 30; ++i) drawAt(1.30f + i / 60.f);
+        const float draggedBtnX = out.glassOverlay.back().shapes[0].cx;
+        check(draggedBtnX > restBtnX + 4.f, "Dragged alert button must pull toward pointer");
+        // Release after holding stationary: offset must rebound smoothly, not snap on frame 1.
+        alert.input(InputEvent{E::MouseUp, allowPt.x + 120.f, allowPt.y});
+        check(alert.isAnimating(), "Released alert button must keep display awake");
+        drawAt(1.80f + 1.f / 60.f);
+        const float releaseFrame1X = out.glassOverlay.back().shapes[0].cx;
+        check(releaseFrame1X > restBtnX + 2.f, "Stationary button drag release must not snap abruptly");
+        for (int i = 2; i <= 45; ++i) drawAt(1.80f + i / 60.f);
+        check(std::abs(out.glassOverlay.back().shapes[0].cx - restBtnX) < 0.05f, "Released button must settle");
+        // Smooth exit animation on dismiss.
+        alert.dismiss();
+        check(!alert.isOpen() && alert.isRendered() && alert.isAnimating(), "Alert exit must animate out");
+        drawAt(2.65f);
+        check(alert.isRendered() && !out.glassOverlay.empty(), "Alert must remain visible mid-exit");
+        drawAt(2.90f);
+        check(!alert.isRendered() && !alert.isAnimating(), "Alert must clear after exit completes");
+    }
+    alert.present({}, "Allow access?", "", [&](bool) { replied = true; });
     exercise([&](auto e, auto) { alert.input(e); },
              [&](auto c, auto& out) { alert.draw(c, out, renderer); },
              [&] { return alert.isAnimating(); }, {480,320});

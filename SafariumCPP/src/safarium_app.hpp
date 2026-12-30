@@ -766,6 +766,7 @@ private:
     lg::ModalSheet privacySheet_{};
     lg::ModalSheet settingsSheet_{};
     lg::PreferenceToolbar settingsToolbar_;
+    float settingsToolbarReleaseUntil_ = 0.f;
     lg::ModalSheet clearHistorySheet_{};
     BrowserAlert jsAlert_{};
     SitePermissionDialog permissionAlert_{};

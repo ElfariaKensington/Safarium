@@ -222,6 +222,7 @@ class GlassPress {
     lg::GlassShineAnchor anchor_;
     lg::GlassInteractionState motion_;
     float lastTime_ = -1.f;
+    bool releasing_ = false;
 
     static bool sameRect(lg::Rect a, lg::Rect b) {
         return std::abs(a.x - b.x) < 1.f && std::abs(a.y - b.y) < 1.f &&
@@ -229,16 +230,24 @@ class GlassPress {
     }
 
 public:
+    bool animating() const { return !origin_ && (releasing_ || motion_.moving()); }
+
     void input(const lg::InputEvent& event) {
         using E = lg::InputEvent;
         if (event.type == E::MouseDown) {
             anchor_ = {};
             pointer_ = {event.x, event.y};
             origin_ = pointer_;
+            releasing_ = false;
             motion_.onPointerDown(pointer_);
         } else if (event.type == E::MouseUp || event.type == E::FocusLost || event.type == E::Cancel ||
                    (event.type == E::KeyDown && event.keyCode == lg::KeyCode::Escape)) {
-            if (motion_.captured) motion_.onPointerUp(pointer_, bounds_.contains(pointer_), bounds_);
+            if (motion_.captured) {
+                motion_.onPointerUp(pointer_, bounds_.contains(pointer_), bounds_);
+                // Update spring targets immediately so releasing_ stays true even after a stationary hold.
+                motion_.step(0.f, true);
+                releasing_ = motion_.moving();
+            }
             origin_.reset();
             anchor_ = {};
         } else if (origin_ && (event.type == E::MouseMove || event.type == E::PointerLeave)) {
@@ -259,12 +268,13 @@ public:
     GlassButtonState button(const lg::ElementContext& ctx, lg::Rect r, bool owner, bool enabled = true) {
         auto state = buttonState(ctx, r, false, enabled);
         const bool active = enabled && ctx.windowActive;
-        const bool releasing = !origin_ && motion_.moving() && sameRect(bounds_, r);
+        const bool releasing = !origin_ && (releasing_ || motion_.moving()) && sameRect(bounds_, r);
         if (releasing && active) {
             const float dt = lastTime_ >= 0.f ? lg::clampf(ctx.time - lastTime_, 0.f, 0.05f) : 0.f;
             lastTime_ = ctx.time;
-            motion_.step(dt, true);
-            state.offset = motion_.effectiveOffset(true, true);
+            motion_.step(dt, true, ctx.reducedMotion);
+            if (!motion_.moving()) releasing_ = false;
+            state.offset = motion_.effectiveOffset(true, !ctx.reducedMotion);
             return state;
         }
         if (!owner || !origin_ || !active) return state;
@@ -279,10 +289,10 @@ public:
         motion_.onPointerMove(pointer_, r.contains(pointer_), r);
         const float dt = lastTime_ >= 0.f ? lg::clampf(ctx.time - lastTime_, 0.f, 0.05f) : 0.f;
         lastTime_ = ctx.time;
-        motion_.step(dt, true);
+        motion_.step(dt, true, ctx.reducedMotion);
         state.pressed = state.hovered;
         state.shine = anchor_;
-        state.offset = motion_.effectiveOffset(true, true);
+        state.offset = motion_.effectiveOffset(true, !ctx.reducedMotion);
         return state;
     }
 };

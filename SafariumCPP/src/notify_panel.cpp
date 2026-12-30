@@ -389,7 +389,7 @@ bool NotifyPanel::input(const InputEvent& e, double now) {
     if (!isOpen()) return false;
     using E = InputEvent;
     continueSheetDrag(sheet_, e);
-    if (methodAlert_.isRendered()) { methodAlert_.input(e, editTime()); return true; }
+    if (methodAlert_.isOpen()) { methodAlert_.input(e, editTime()); return true; }
     if (e.type == E::FocusGained) {
         return false;
     }

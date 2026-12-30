@@ -238,7 +238,8 @@ void ProfilesSettingsPane::tick(float dt, bool reducedMotion) {
 }
 
 bool ProfilesSettingsPane::isAnimating() const {
-    if (startBtn_.needsAnimation() || createCancelBtn_.needsAnimation() || createConfirmBtn_.needsAnimation())
+    if (startBtn_.needsAnimation() || createCancelBtn_.needsAnimation() ||
+        createConfirmBtn_.needsAnimation() || pmPress_.animating())
         return true;
     const float nameGoal = nameFocused_ ? 1.f : 0.f;
     const float createNameGoal = (createModalOpen_ && createNameFocused_) ? 1.f : 0.f;
@@ -906,8 +907,7 @@ void ProfilesSettingsPane::draw(const ElementContext& c, DrawList& out, Renderer
         const bool canRemove = cur && !cur->isPersonal();
         const bool pmInteractive = !createModalOpen_ && !deleteModalOpen_ && !colorPopoverOpen_ && !symbolPopoverOpen_;
         const bool pmPressed = pmInteractive && (pressedControl_ == 1 || (pressedControl_ == 2 && canRemove));
-        const Rect pmHit = pmPressed ? (pressedControl_ == 1 ? addBtnRect_ : removeBtnRect_) : pmBar;
-        GlassButtonState pmState = pmInteractive ? pmPress_.button(c, pmHit, pmPressed) : GlassButtonState{};
+        GlassButtonState pmState = pmInteractive ? pmPress_.button(c, pmBar, pmPressed) : GlassButtonState{};
         const Vec2 pmOff = (pmState.enabled && c.windowActive) ? pmState.offset : Vec2{};
         drawGlassButtonFace(c, out, pmBar, pmState, true);
         out.uiOverlayRects.push_back(makeRectCmd(c,

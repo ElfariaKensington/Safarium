@@ -21,8 +21,17 @@ public:
     void close();
     void tick(float dt, bool reducedMotion);
     bool isAnimating() const {
-        return gateEnabledCheck_.isAnimating() || allowPrivateCheck_.isAnimating() ||
-               allowScriptsCheck_.isAnimating() || fetchInbox_->inFlight.load() > 0;
+        if (gateEnabledCheck_.isAnimating() || allowPrivateCheck_.isAnimating() ||
+            allowScriptsCheck_.isAnimating() || fetchInbox_->inFlight.load() > 0)
+            return true;
+        if (revokeAllBtn_.needsAnimation() || disconnectAllBtn_.needsAnimation() ||
+            copyInstructionsBtn_.needsAnimation())
+            return true;
+        for (const auto& form : forms_)
+            if (form.actionBtn.needsAnimation()) return true;
+        for (const auto& [_, btn] : revokeButtons_)
+            if (btn.needsAnimation()) return true;
+        return false;
     }
     float preferredContentHeight(const AIGate&) const;
     bool input(const lg::InputEvent&, const lg::ElementContext&, AIProviderStore&, AIGate&, BrowserSettingsStore&);

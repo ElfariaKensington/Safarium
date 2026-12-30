@@ -10476,7 +10476,7 @@ bool SafariumApp::hasActiveGlassOverlay() const {
         extensionManagementAlert_.isRendered() ||
         customizeSheet_.isOpen() || settingsSheetOpen_ || privacySheetOpen_ ||
         jsAlert_.isRendered() || formResubmitAlert_.isRendered() || appLinkAlert_.isRendered() || storageAlert_.isRendered() ||
-        httpWarningAlert_.isRendered() || isPermissionDialogOpen();
+        httpWarningAlert_.isRendered() || permissionAlert_.isRendered();
 }
 
 void SafariumApp::setFavoriteOption(bool held) {
@@ -12078,7 +12078,11 @@ void SafariumApp::onInput(const InputEvent& raw) {
             return;
         }
         syncSettingsToolbar(sh);
-        if (ev.type != InputEvent::MouseDown && ev.type != InputEvent::KeyDown && settingsToolbar_.input(ev)) return;
+        if (ev.type != InputEvent::MouseDown && ev.type != InputEvent::KeyDown && settingsToolbar_.input(ev)) {
+            if (ev.type == InputEvent::MouseUp && !prefersReducedMotion())
+                settingsToolbarReleaseUntil_ = time_ + 0.65f;
+            return;
+        }
 
         if (settingsTab_ == 10 && aiSettingsPane_.input(ev, pctx, profile_->aiProviders, *profile_->aiGate, settingsStore_)) return;
         if (settingsTab_ == 11 && profilesSettingsPane_.input(ev, pctx, sh, profile_->profiles, bookmarksStore_, extensionStore_)) return;
@@ -17179,7 +17183,7 @@ void SafariumApp::buildDrawList(DrawList& out, Renderer& renderer) {
         drawJsDialogSheet(ctx, out, tc);
         drawFileDialogSheet(ctx, out, tc);
         drawWebMenu();
-        if (isPermissionDialogOpen()) permissionAlert_.draw(ctx, out, renderer);
+        if (permissionAlert_.isRendered()) permissionAlert_.draw(ctx, out, renderer);
         finishMenus();
         return;
     }
@@ -17648,6 +17652,21 @@ bool SafariumApp::hasActiveCheckboxAnimations() const {
         for (int i = 0; i < 4; ++i) if (mid(importCheckAnim_[i], importSelection_[i])) return true;
     }
     if (settingsSheet_.isOpen() || auxiliaryWindow_ == AuxiliaryWindow::Settings) {
+        if (time_ < settingsToolbarReleaseUntil_) return true;
+        for (const auto* btn : {
+            &settingsUI_.setDefaultBtn, &settingsUI_.setHomepageBtn,
+            &settingsUI_.manageDataBtn, &settingsUI_.clearAllDataBtn,
+            &settingsUI_.privacyReportBtn, &settingsUI_.advancedJumpBtn,
+            &settingsUI_.websiteRemoveBtn, &settingsUI_.extUninstallBtn,
+            &settingsUI_.extClearStorageBtn, &settingsUI_.extEditBtn,
+            &settingsUI_.extProfilesBtn, &settingsUI_.extWebsitesBtn, &settingsUI_.extRestoreBtn,
+            &settingsUI_.describedDeleteBtn, &settingsUI_.describedCancelBtn,
+            &settingsUI_.describedSaveBtn, &settingsUI_.proxiesBtn,
+            &settingsUI_.passwordsBtn, &settingsUI_.devInspectBtn,
+            &settingsUI_.devRemoteDebugBtn, &settingsUI_.helpBtn, &settingsUI_.doneBtn
+        }) {
+            if (btn->needsAnimation()) return true;
+        }
         for (const auto* cb : {
             &settingsUI_.openSafeFilesCheck, &settingsUI_.samePrivateSearchCheck,
             &settingsUI_.searchSuggestionsCheck, &settingsUI_.showFavoritesInSearchCheck,
@@ -17674,8 +17693,19 @@ bool SafariumApp::hasActiveCheckboxAnimations() const {
         if (settingsTab_ == 11 && profilesSettingsPane_.isAnimating()) return true;
         if (settingsUI_.helpAlert.isAnimating()) return true;
     }
-    if (privacySheet_.isRendered() && (settingsUI_.reportSegSpring.moving() || settingsUI_.reportSegLift.moving()))
+    if (privacySheet_.isRendered() &&
+        (settingsUI_.reportSegSpring.moving() || settingsUI_.reportSegLift.moving() ||
+         settingsUI_.reportSettingsBtn.needsAnimation() || settingsUI_.reportClearBtn.needsAnimation()))
         return true;
+    if ((privacyPopoverOpen_ || privacyPopoverAnim_.value > 0.01f) &&
+        (privacyReportButton_.needsAnimation() || privacyWebsiteButton_.needsAnimation()))
+        return true;
+    if (describedEditorSheet_.isOpen() &&
+        (settingsUI_.describedDeleteBtn.needsAnimation() ||
+         settingsUI_.describedCancelBtn.needsAnimation() ||
+         settingsUI_.describedSaveBtn.needsAnimation()))
+        return true;
+    if (glassPress_.animating()) return true;
     if (permissionAlert_.isAnimating()) return true;
     if (jsAlert_.isAnimating() || aiGateAlert_.isAnimating() ||
         privatePreferenceAlert_.isAnimating() || httpWarningAlert_.isAnimating() || formResubmitAlert_.isAnimating() || appLinkAlert_.isAnimating() || storageAlert_.isAnimating() ||

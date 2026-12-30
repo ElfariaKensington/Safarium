@@ -17,9 +17,10 @@ public:
     void openEditing(const NotifyMeTask& task, NotifyMeStore& store, double now);
     bool isOpen() const { return sheet_.isOpen(); }
     bool isAnimating() const {
-        if (!sheet_.isRendered()) return false;
+        if (!sheet_.isRendered() && !methodAlert_.isRendered()) return false;
         return methodAlert_.isAnimating() || sheet_.animating() || expandSpring_.moving() || timeRowSpring_.moving() ||
-               modeSeg_.moving() || animMoving_ ||
+               modeSeg_.moving() || animMoving_ || glassPress_.animating() ||
+               deleteBtn_.needsAnimation() || cancelBtn_.needsAnimation() || doneBtn_.needsAnimation() ||
                (sheet_.isOpen() && (stage_ == Stage::Analyzing || stage_ == Stage::Saved));
     }
     bool input(const lg::InputEvent&, double now);
