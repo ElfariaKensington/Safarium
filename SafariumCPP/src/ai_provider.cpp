@@ -13,7 +13,7 @@
 #include <filesystem>
 #include <random>
 #if defined(__APPLE__)
-#include <Security/Security.h>
+#include <sys/stat.h>
 #elif defined(_WIN32)
 #include <windows.h>
 #include <wincred.h>
@@ -42,6 +42,7 @@ std::string trim(std::string value) {
     auto first=value.find_first_not_of(" \t\r\n");
     return first==std::string::npos?std::string{}:value.substr(first,value.find_last_not_of(" \t\r\n")-first+1);
 }
+#if defined(_WIN32) || defined(SAFARIUM_HAVE_LIBSECRET)
 std::string service(AIFeature feature) {
     std::string id=std::string("Safarium.")+featureName(feature);
     if (const auto* path=std::getenv("SAFARIUM_PROFILE_DIR");path&&*path) {
@@ -52,16 +53,11 @@ std::string service(AIFeature feature) {
     }
     return id;
 }
+#endif
 #if defined(__APPLE__)
-CFMutableDictionaryRef query(AIFeature feature,AIProvider provider) {
-    auto dict=CFDictionaryCreateMutable(kCFAllocatorDefault,0,&kCFTypeDictionaryKeyCallBacks,&kCFTypeDictionaryValueCallBacks);
-    auto svc=CFStringCreateWithCString(nullptr,service(feature).c_str(),kCFStringEncodingUTF8);
-    auto account=CFStringCreateWithCString(nullptr,providerInfo(provider).id,kCFStringEncodingUTF8);
-    CFDictionarySetValue(dict,kSecClass,kSecClassGenericPassword);
-    CFDictionarySetValue(dict,kSecAttrService,svc);
-    CFDictionarySetValue(dict,kSecAttrAccount,account);
-    CFRelease(svc);CFRelease(account);
-    return dict;
+std::filesystem::path credentialFilePath() {
+    const std::string p = BrowserSettingsStore::appSupportDir() + "/AICredentials.json";
+    return std::filesystem::path(std::u8string(p.begin(), p.end()));
 }
 #elif defined(_WIN32)
 std::wstring credentialTarget(AIFeature feature,AIProvider provider) {
@@ -74,17 +70,16 @@ const SecretSchema schema={"com.safarium.provider",SECRET_SCHEMA_NONE,
 #endif
 std::optional<std::string> readCredential(AIFeature feature,AIProvider provider) {
 #if defined(__APPLE__)
-    auto dict=query(feature,provider);
-    CFDictionarySetValue(dict,kSecReturnData,kCFBooleanTrue);
-    CFTypeRef raw=nullptr;
-    auto result=SecItemCopyMatching(dict,&raw);
-    CFRelease(dict);
-    if(result==errSecItemNotFound)return std::string{};
-    if(result!=errSecSuccess||!raw)return {};
-    const auto data=static_cast<CFDataRef>(raw);
-    std::string key(reinterpret_cast<const char*>(CFDataGetBytePtr(data)),CFDataGetLength(data));
-    CFRelease(raw);
-    return key;
+    namespace fs=std::filesystem;
+    const auto path=credentialFilePath();
+    std::error_code ec;
+    if(!fs::exists(path,ec))return std::string{};
+    const auto bytes=path.u8string();
+    Json root;
+    if(!Json::loadFile(std::string(bytes.begin(),bytes.end()),root)||!root.isObject())return std::string{};
+    const auto& group=root.get(featureName(feature));
+    if(!group.isObject())return std::string{};
+    return group.get(providerInfo(provider).id).asString();
 #elif defined(_WIN32)
     PCREDENTIALW data=nullptr;
     if(!CredReadW(credentialTarget(feature,provider).c_str(),CRED_TYPE_GENERIC,0,&data))
@@ -103,19 +98,28 @@ std::optional<std::string> readCredential(AIFeature feature,AIProvider provider)
 }
 bool writeCredential(AIFeature feature,AIProvider provider,const std::string& key) {
 #if defined(__APPLE__)
-    auto dict=query(feature,provider);
-    OSStatus status;
-    if(key.empty())status=SecItemDelete(dict);
-    else {
-        auto bytes=CFDataCreate(nullptr,reinterpret_cast<const UInt8*>(key.data()),key.size());
-        auto attributes=CFDictionaryCreateMutable(nullptr,0,&kCFTypeDictionaryKeyCallBacks,&kCFTypeDictionaryValueCallBacks);
-        CFDictionarySetValue(attributes,kSecValueData,bytes);
-        status=SecItemUpdate(dict,attributes);
-        if(status==errSecItemNotFound){CFDictionarySetValue(dict,kSecValueData,bytes);status=SecItemAdd(dict,nullptr);}
-        CFRelease(attributes);CFRelease(bytes);
-    }
-    CFRelease(dict);
-    return status==errSecSuccess||(key.empty()&&status==errSecItemNotFound);
+    namespace fs=std::filesystem;
+    const auto path=credentialFilePath();
+    std::error_code ec;
+    fs::create_directories(path.parent_path(),ec);
+    if(ec)return false;
+    Json root;
+    const auto pathBytes=path.u8string();
+    const std::string pathStr(pathBytes.begin(),pathBytes.end());
+    if(!fs::exists(path,ec)||!Json::loadFile(pathStr,root)||!root.isObject())root=Json::object();
+    auto& group=root[featureName(feature)];
+    if(!group.isObject())group=Json::object();
+    if(key.empty())group.oval.erase(providerInfo(provider).id);
+    else group[providerInfo(provider).id]=key;
+    auto temp=path;temp+=".tmp-"+std::to_string(std::random_device{}());
+    const auto tempBytes=temp.u8string();
+    const std::string tempStr(tempBytes.begin(),tempBytes.end());
+    if(!Json::saveFile(tempStr,root))return false;
+    ::chmod(tempStr.c_str(),0600);
+    fs::rename(temp,path,ec);
+    if(ec){fs::remove(temp,ec);return false;}
+    ::chmod(pathStr.c_str(),0600);
+    return true;
 #elif defined(_WIN32)
     auto target=credentialTarget(feature,provider);
     if(key.empty())return CredDeleteW(target.c_str(),CRED_TYPE_GENERIC,0)||GetLastError()==ERROR_NOT_FOUND;
