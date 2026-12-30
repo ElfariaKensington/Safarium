@@ -14313,12 +14313,22 @@ static std::optional<Vec4> videoToolbarColor(const WebTabSlot& slot) {
     return color;
 }
 
-// Keep the document's controls stable as pixels move behind the toolbar.
+// A docked gradient can cover the document without supplying a solid color.
+// Scrolling past a flat edge also replaces the masthead with the canvas veil.
+static bool usesToolbarCanvas(const WebTabSlot& slot) {
+    return slot.pageBackground.w > 0.f &&
+        (slot.hasFullWidthOpaqueStickyHeader || (slot.viewport.y > .5f && slot.hasDomEdgeColor));
+}
+
 std::optional<bool> SafariumApp::fixedToolbarAppearance(const WebTabSlot& slot) const {
     if (slot.readerMode) return {};
-    if (slot.viewport.y > 1.f || slot.viewport.x > 1.f || slot.viewportScale > 1.005f ||
-        pinch_.active() || slot.pinchMetricsPending || slot.viewport.pinching ||
+    if (slot.viewportScale > 1.005f || pinch_.active() || slot.pinchMetricsPending || slot.viewport.pinching ||
         overshoot_.returning || slot.domFixedOverlay || slot.viewport.viewportOverlay || slot.reloadHold)
+        return slot.toolbarDark;
+    // Ignore moving pixels, but let controls follow a change of actual backing
+    // when a header docks, undocks or gives way to the page canvas.
+    if ((slot.viewport.y > 1.f || slot.viewport.x > 1.f) &&
+        !slot.hasDomFixedHeader && !usesToolbarCanvas(slot) && !videoToolbarColor(slot))
         return slot.toolbarDark;
     return {};
 }
@@ -14580,10 +14590,8 @@ void SafariumApp::drawWebView(const ElementContext& ctx, DrawList& out, std::opt
                 (slot.readerMode || slot.viewport.viewportOverlay || slot.domFixedOverlay);
             // A canvas color is also reported behind gradients and images.
             // Sample the visible document at the origin and whenever the DOM
-            // can't identify a flat scrolling edge. An opaque docked gradient
-            // still covers the document and keeps the stable canvas veil.
-            const bool canvasVeil = !overlayActive && slot.pageBackground.w > 0.f &&
-                (slot.hasFullWidthOpaqueStickyHeader || (slot.viewport.y > .5f && slot.hasDomEdgeColor));
+            // can't identify a flat scrolling edge.
+            const bool canvasVeil = !overlayActive && usesToolbarCanvas(slot);
             const bool showArrival = nativeChild && time_ < slot.nativeRevealUntil && !zooming &&
                 (!nativeOvershootActive || (pullRefresh_.isActive() && !pullRefresh_.isScrollingDuringRefresh())) &&
                 isMeaningfulThumbnailFrame(slot.frame);
@@ -15150,6 +15158,8 @@ void SafariumApp::drawWebView(const ElementContext& ctx, DrawList& out, std::opt
                         slot.domFixedHeaderColor.y * a + pageBg.y * (1.f - a),
                         slot.domFixedHeaderColor.z * a + pageBg.z * (1.f - a),
                         1.f);
+                } else if (!overlayActive && usesToolbarCanvas(slot)) {
+                    initChromeColor = pageBg;
                 } else if (slot.hasDomEdgeColor) {
                     initChromeColor = slot.domEdgeColor;
                 }

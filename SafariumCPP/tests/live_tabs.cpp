@@ -8167,6 +8167,29 @@ static int exerciseNativeGestures(SafariumApp& app, Renderer& renderer, const fs
                 return false;
             };
 
+            const auto article = dir / "toolbar_article.html";
+            std::ofstream(article) << R"HTML(<!doctype html><title>ToolbarArticle</title>
+<style>
+body{margin:0;height:3000px;background:white}
+.hero,nav{height:120px;background:#191919}
+nav{position:sticky;top:0;margin-top:600px}
+</style><div class="hero"></div><nav></nav>)HTML";
+            app.navigateActiveTab("file://" + article.string());
+            if (!until("ToolbarArticle") || !waitToolbarPolarity(true, "article-origin.png"))
+                return fail("Article did not start with a dark masthead");
+            app.executeActiveTabJs("scrollTo(0,360)");
+            if (!waitToolbarPolarity(false, "article-body.png"))
+                return fail("Toolbar kept light controls over a white article");
+            app.executeActiveTabJs("scrollTo(0,960)");
+            if (!waitToolbarPolarity(true, "article-nav.png"))
+                return fail("Toolbar kept dark controls over a pinned dark navigation bar");
+            app.executeActiveTabJs("scrollTo(0,360)");
+            if (!waitToolbarPolarity(false, "article-unpinned.png"))
+                return fail("Toolbar did not recover after the navigation bar unpinned");
+            app.executeActiveTabJs("scrollTo(0,0)");
+            if (!waitToolbarPolarity(true, "article-return.png"))
+                return fail("Toolbar did not restore the masthead colors at the top");
+
             const auto respPage = dir / "r4_native_responsive.html";
             std::ofstream(respPage) << R"HTML(<!doctype html><title>ZoomRespNative</title>
 <style>
