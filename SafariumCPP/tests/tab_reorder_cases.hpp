@@ -148,13 +148,43 @@ inline void checkTabReorderMotion(const std::function<void(bool, const char*)>& 
                 if (!lifted.glassOverlay.empty()) {
                     const auto& glass = lifted.glassOverlay.back();
                     const auto tint = glass.tintColor;
+                    auto expected = before;
+                    if (dark) {
+                        const float luma = 0.2126f * expected.x + 0.7152f * expected.y + 0.0722f * expected.z;
+                        if (luma > 0.45f && expected.w < 0.45f) {
+                            const auto base = Vec4::hex(0x17191a);
+                            const float a = clampf(expected.w, 0.f, 1.f);
+                            expected.x = lerpf(base.x, expected.x, a);
+                            expected.y = lerpf(base.y, expected.y, a);
+                            expected.z = lerpf(base.z, expected.z, a);
+                        }
+                    }
                     check(glass.fillColor.w < .05f && std::abs(tint.w - .85f) < .05f && glass.blurMix < .5f,
                           "The lifted tab must crossfade fill and apply the calibrated 0.85 tint");
-                    check(tint.w > 0 && tint.x == before.x && tint.y == before.y && tint.z == before.z,
-                          "The lifted tab must reuse the resting glass color");
+                    check(tint.w > 0 && std::abs(tint.x - expected.x) < 1e-4f &&
+                          std::abs(tint.y - expected.y) < 1e-4f && std::abs(tint.z - expected.z) < 1e-4f,
+                          "The lifted tab must match the resting glass appearance");
                 }
                 send(E::KeyDown, origin);
                 frame(.4f);
+            }
+            // Dark webpage pills (#d1d1cb @ 0.16) and empty fallbacks (#ffffff @ 0.095)
+            // must stay dark charcoal at 0.85 tint alpha instead of whitening.
+            {
+                ElementContext darkCtx{};
+                darkCtx.vpW = 900;
+                darkCtx.vpH = 600;
+                darkCtx.darkMode = true;
+                darkCtx.windowActive = true;
+                for (Vec4 src : {Vec4::hex(0xd1d1cb, .16f), Vec4::hex(0x868686, .16f), Vec4{}}) {
+                    DrawList dl;
+                    drawReorderingTabGlass(darkCtx, dl, {20, 10, 180, 30}, 1.f, src);
+                    check(!dl.glassOverlay.empty(), "Missing dark dragged tab glass");
+                    const auto t = dl.glassOverlay.back().tintColor;
+                    const float luma = 0.2126f * t.x + 0.7152f * t.y + 0.0722f * t.z;
+                    check(std::abs(t.w - .85f) < .01f && luma < .30f,
+                          "Dark dragged tab must not whiten when resting fill is a low-alpha light lift");
+                }
             }
         }
         send(E::MouseDown, origin);
