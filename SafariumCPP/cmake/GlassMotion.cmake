@@ -2,7 +2,8 @@
 # together in the original source tree, separate from Safarium's motion policy.
 set(LG_BUILD_DEMO OFF)
 if(LG_BUILD_TESTS)
-    add_subdirectory("${LG_SOURCE_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/LiquidGlassCPP" EXCLUDE_FROM_ALL)
+    # Visual Studio needs the test projects in the top-level solution.
+    add_subdirectory("${LG_SOURCE_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/LiquidGlassCPP")
 endif()
 
 # Build the app, its platform library and Safarium tests with identical inline
