@@ -7708,6 +7708,24 @@ static int exerciseNativeGestures(SafariumApp& app, Renderer& renderer, const fs
         if (!view || !bar.addressPreviewVisible() || box.w != 280 || box.h != 56 ||
             std::abs(box.center().x - anchor.center().x) > 1 || box.y != std::max(anchor.bottom() + 6.f, page.y))
             return fail("Missing or displaced native address preview");
+        // Switching to a light page and back to a dark page must toggle the dedicated material cleanly.
+        const auto lightFile = dir / "preview_light.html";
+        std::ofstream(lightFile) << "<title>Light preview</title><body style='margin:0;background:#fff;height:300vh'>";
+        app.navigateActiveTab("file://" + lightFile.string());
+        if (!until("Light preview")) return fail("Light preview page did not load");
+        hover({10, 400});
+        hover(bar.tabRect(bar.selected).center());
+        lg::Rect lightBox{};
+        bool lightIsDark = true;
+        if (visibleMacPreviewForTesting(window, lightBox, &lightIsDark) != view || lightIsDark)
+            return fail("Native address preview stayed dark on a light page");
+        app.navigateActiveTab("file://" + file.string());
+        if (!until("Live preview")) return fail("Dark preview page did not reload");
+        hover({10, 400});
+        hover(bar.tabRect(bar.selected).center());
+        bool darkAgain = false;
+        if (visibleMacPreviewForTesting(window, box, &darkAgain) != view || !darkAgain)
+            return fail("Native address preview failed to switch back to dark glass");
         hover(bar.tabRect(0).center());
         if (visibleMacPreviewForTesting(window, box) != view || bar.previewTab() != 0 ||
             box.w != 276 || box.h != 224) return fail("Native preview was not reused for the inactive tab");

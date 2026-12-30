@@ -196,25 +196,57 @@ static void sxApplyNativeTopInsetRecursive(NSView* root, CGFloat inset) {
 // Persistent, non-interactive sibling of the web underlay. The compositor
 // resamples the page even when Safarium has no toolbar frames to submit.
 @interface SXTabPreviewGlassView : SXNativePassthroughView
+@property (nonatomic, retain) NSView* lightMaterial;
+@property (nonatomic, retain) NSView* darkMaterial;
+@property (nonatomic, retain) NSVisualEffectView* fallbackMaterial;
+@property (nonatomic, assign) BOOL darkStyle;
+- (void)applyDarkStyle:(BOOL)dark;
 @end
 @implementation SXTabPreviewGlassView
+- (void)dealloc {
+    [_lightMaterial release];
+    [_darkMaterial release];
+    [_fallbackMaterial release];
+    [super dealloc];
+}
 - (instancetype)initWithFrame:(NSRect)frame {
     if (!(self = [super initWithFrame:frame])) return nil;
     self.wantsLayer = YES;
-    self.layer.shadowOpacity = .22f;
-    self.layer.shadowRadius = 8;
-    self.layer.shadowOffset = CGSizeMake(0, -3);
-    NSView* material = nil;
 #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
     if (@available(macOS 26.0, *)) {
-        NSGlassEffectView* glass = [[[NSGlassEffectView alloc] initWithFrame:self.bounds] autorelease];
-        glass.style = NSGlassEffectViewStyleRegular;
-        glass.cornerRadius = 18;
-        glass.contentView = [[[NSView alloc] initWithFrame:self.bounds] autorelease];
-        material = glass;
+        NSGlassEffectView* lightGlass = [[[NSGlassEffectView alloc] initWithFrame:self.bounds] autorelease];
+        lightGlass.style = NSGlassEffectViewStyleRegular;
+        lightGlass.cornerRadius = 18;
+        lightGlass.appearance = [NSAppearance appearanceNamed:NSAppearanceNameAqua];
+        NSView* lightContent = [[[NSView alloc] initWithFrame:self.bounds] autorelease];
+        lightContent.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+        lightGlass.contentView = lightContent;
+        lightGlass.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+        [self addSubview:lightGlass];
+        self.lightMaterial = lightGlass;
+
+        // Use Clear glass with an explicit dark charcoal tint layer so dark
+        // previews never wash out under bright video or global Aqua defaults.
+        NSGlassEffectView* darkGlass = [[[NSGlassEffectView alloc] initWithFrame:self.bounds] autorelease];
+        darkGlass.style = NSGlassEffectViewStyleClear;
+        darkGlass.cornerRadius = 18;
+        darkGlass.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
+        NSView* darkContent = [[[NSView alloc] initWithFrame:self.bounds] autorelease];
+        darkContent.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+        darkContent.wantsLayer = YES;
+        darkContent.layer.backgroundColor = [NSColor colorWithSRGBRed:0.09 green:0.09 blue:0.10 alpha:0.74].CGColor;
+        darkContent.layer.cornerRadius = 18;
+        darkContent.layer.masksToBounds = YES;
+        darkContent.layer.borderWidth = 0.5;
+        darkContent.layer.borderColor = [NSColor colorWithWhite:1.0 alpha:0.14].CGColor;
+        darkGlass.contentView = darkContent;
+        darkGlass.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+        darkGlass.hidden = YES;
+        [self addSubview:darkGlass];
+        self.darkMaterial = darkGlass;
     }
 #endif
-    if (!material) {
+    if (!self.lightMaterial) {
         NSVisualEffectView* frost = [[[NSVisualEffectView alloc] initWithFrame:self.bounds] autorelease];
         frost.material = NSVisualEffectMaterialPopover;
         frost.blendingMode = NSVisualEffectBlendingModeWithinWindow;
@@ -222,11 +254,89 @@ static void sxApplyNativeTopInsetRecursive(NSView* root, CGFloat inset) {
         frost.wantsLayer = YES;
         frost.layer.cornerRadius = 18;
         frost.layer.masksToBounds = YES;
-        material = frost;
+        frost.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+        [self addSubview:frost];
+        self.fallbackMaterial = frost;
     }
-    material.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
-    [self addSubview:material];
     return self;
+}
+- (void)applyDarkStyle:(BOOL)dark {
+    self.darkStyle = dark;
+    NSAppearanceName name = dark ? NSAppearanceNameDarkAqua : NSAppearanceNameAqua;
+    if (![self.appearance.name isEqualToString:name]) self.appearance = [NSAppearance appearanceNamed:name];
+    if (self.lightMaterial && self.darkMaterial) {
+        if (self.lightMaterial.hidden != dark) self.lightMaterial.hidden = dark;
+        if (self.darkMaterial.hidden != !dark) self.darkMaterial.hidden = !dark;
+    } else if (self.fallbackMaterial) {
+        if (![self.fallbackMaterial.appearance.name isEqualToString:name]) {
+            self.fallbackMaterial.appearance = [NSAppearance appearanceNamed:name];
+        }
+    }
+}
+@end
+
+// Exterior-only shadow overlay positioned above the Metal surface so the
+// preview's top drop shadow is never clipped along the toolbar punchout seam.
+static constexpr CGFloat kSXPreviewShadowPad = 36.0;
+
+@interface SXTabPreviewShadowView : SXNativePassthroughView
+@property (nonatomic, retain) CALayer* shadowCasterLayer;
+@property (nonatomic, retain) CAShapeLayer* cutoutMaskLayer;
+@property (nonatomic, assign) NSSize lastBoxSize;
+@property (nonatomic, assign) BOOL lastDark;
+@property (nonatomic, assign) BOOL configured;
+- (void)syncBoxSize:(NSSize)boxSize dark:(BOOL)dark;
+@end
+@implementation SXTabPreviewShadowView
+- (void)dealloc {
+    [_shadowCasterLayer release];
+    [_cutoutMaskLayer release];
+    [super dealloc];
+}
+- (BOOL)isFlipped { return YES; }
+- (instancetype)initWithFrame:(NSRect)frame {
+    if (!(self = [super initWithFrame:frame])) return nil;
+    self.wantsLayer = YES;
+    self.layer.masksToBounds = NO;
+    CALayer* caster = [CALayer layer];
+    caster.shadowColor = NSColor.blackColor.CGColor;
+    caster.shadowRadius = 10.0;
+    caster.shadowOffset = CGSizeMake(0.0, 4.0);
+    [self.layer addSublayer:caster];
+    self.shadowCasterLayer = caster;
+
+    CAShapeLayer* mask = [CAShapeLayer layer];
+    mask.fillRule = kCAFillRuleEvenOdd;
+    self.layer.mask = mask;
+    self.cutoutMaskLayer = mask;
+    return self;
+}
+- (void)syncBoxSize:(NSSize)boxSize dark:(BOOL)dark {
+    if (self.configured && NSEqualSizes(self.lastBoxSize, boxSize) && self.lastDark == dark) return;
+    self.configured = YES;
+    self.lastBoxSize = boxSize;
+    self.lastDark = dark;
+
+    const NSRect bounds = NSMakeRect(0.0, 0.0, boxSize.width + 2.0 * kSXPreviewShadowPad,
+                                     boxSize.height + 2.0 * kSXPreviewShadowPad);
+    const CGRect pillRect = CGRectMake(kSXPreviewShadowPad, kSXPreviewShadowPad, boxSize.width, boxSize.height);
+    const CGFloat r = std::min<CGFloat>(18.0, 0.5 * std::min(boxSize.width, boxSize.height));
+    CGPathRef pillPath = CGPathCreateWithRoundedRect(pillRect, r, r, nullptr);
+    CGMutablePathRef maskPath = CGPathCreateMutable();
+    CGPathAddRect(maskPath, nullptr, bounds);
+    CGPathAddPath(maskPath, nullptr, pillPath);
+
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    self.shadowCasterLayer.frame = bounds;
+    self.shadowCasterLayer.shadowOpacity = dark ? 0.42f : 0.22f;
+    self.shadowCasterLayer.shadowPath = pillPath;
+    self.cutoutMaskLayer.frame = bounds;
+    self.cutoutMaskLayer.path = maskPath;
+    [CATransaction commit];
+
+    CGPathRelease(maskPath);
+    CGPathRelease(pillPath);
 }
 @end
 
@@ -2746,26 +2856,41 @@ bool syncMacNativePreviewGlass(uintptr_t hostWindowNumber, lg::Rect box, bool da
     NSView* root = [NSApp windowWithWindowNumber:static_cast<NSInteger>(hostWindowNumber)].contentView;
     NSView* page = nil;
     NSView* toolbar = nil;
-    NSView* preview = nil;
+    NSView* metalSurface = nil;
+    SXTabPreviewGlassView* preview = nil;
+    SXTabPreviewShadowView* shadowView = nil;
     for (NSView* child in root.subviews) {
         if ([child isKindOfClass:[SXNativeWebUnderlayView class]]) page = child;
         if ([child isKindOfClass:[SXNativeToolbarBackdropView class]]) toolbar = child;
-        if ([child isKindOfClass:[SXTabPreviewGlassView class]]) preview = child;
+        if ([NSStringFromClass([child class]) containsString:@"MetalSurface"]) metalSurface = child;
+        if ([child isKindOfClass:[SXTabPreviewGlassView class]]) preview = static_cast<SXTabPreviewGlassView*>(child);
+        if ([child isKindOfClass:[SXTabPreviewShadowView class]]) shadowView = static_cast<SXTabPreviewShadowView*>(child);
     }
     if (!page || page.hidden || box.w <= 0 || box.h <= 0) {
-        preview.hidden = YES;
+        if (preview && !preview.hidden) preview.hidden = YES;
+        if (shadowView && !shadowView.hidden) shadowView.hidden = YES;
         return false;
     }
     const NSRect frame = NSMakeRect(box.x, root.isFlipped ? box.y : NSHeight(root.bounds) - box.bottom(),
                                     box.w, box.h);
+    const NSRect shadowFrame = NSInsetRect(frame, -kSXPreviewShadowPad, -kSXPreviewShadowPad);
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
     if (!preview) {
         preview = [[[SXTabPreviewGlassView alloc] initWithFrame:frame] autorelease];
         [root addSubview:preview positioned:NSWindowAbove relativeTo:toolbar ?: page];
     }
-    NSAppearanceName name = dark ? NSAppearanceNameDarkAqua : NSAppearanceNameAqua;
-    if (![preview.appearance.name isEqualToString:name]) preview.appearance = [NSAppearance appearanceNamed:name];
+    if (!shadowView) {
+        shadowView = [[[SXTabPreviewShadowView alloc] initWithFrame:shadowFrame] autorelease];
+        [root addSubview:shadowView positioned:NSWindowAbove relativeTo:metalSurface ?: preview];
+    }
+    [preview applyDarkStyle:dark ? YES : NO];
     if (!NSEqualRects(preview.frame, frame)) preview.frame = frame;
     if (preview.hidden) preview.hidden = NO;
+    [shadowView syncBoxSize:frame.size dark:dark ? YES : NO];
+    if (!NSEqualRects(shadowView.frame, shadowFrame)) shadowView.frame = shadowFrame;
+    if (shadowView.hidden) shadowView.hidden = NO;
+    [CATransaction commit];
     return true;
 }
 
@@ -2926,7 +3051,9 @@ void hideMacNativeWebUnderlay(uintptr_t hostWindowNumber) {
     NSWindow* win = [NSApp windowWithWindowNumber:static_cast<NSInteger>(hostWindowNumber)];
     if (!win || !win.contentView) return;
     for (NSView* sub in win.contentView.subviews) {
-        if ([sub isKindOfClass:[SXNativeWebUnderlayView class]] || [sub isKindOfClass:[SXTabPreviewGlassView class]]) {
+        if ([sub isKindOfClass:[SXNativeWebUnderlayView class]] ||
+            [sub isKindOfClass:[SXTabPreviewGlassView class]] ||
+            [sub isKindOfClass:[SXTabPreviewShadowView class]]) {
             if (!sub.isHidden) sub.hidden = YES;
         } else if ([sub isKindOfClass:[SXNativeToolbarBackdropView class]]) {
             if (!sub.isHidden) sub.hidden = YES;
@@ -3140,16 +3267,33 @@ bool macUnderlayMatchesPageForTesting(uintptr_t windowNumber) {
 
 uintptr_t visibleMacPreviewForTesting(uintptr_t windowNumber, lg::Rect& box, bool* dark) {
     NSView* root = [NSApp windowWithWindowNumber:static_cast<NSInteger>(windowNumber)].contentView;
+    SXTabPreviewGlassView* preview = nil;
+    SXTabPreviewShadowView* shadowView = nil;
     for (NSView* child in root.subviews) {
-        if (![child isKindOfClass:[SXTabPreviewGlassView class]] || child.hidden) continue;
-        if ([child hitTest:NSMakePoint(NSMidX(child.frame), NSMidY(child.frame))]) return 0;
-        if (dark) *dark = [child.appearance.name isEqualToString:NSAppearanceNameDarkAqua];
-        NSRect r = child.frame;
-        box = {float(NSMinX(r)), float(root.isFlipped ? NSMinY(r) : NSHeight(root.bounds) - NSMaxY(r)),
-               float(NSWidth(r)), float(NSHeight(r))};
-        return reinterpret_cast<uintptr_t>(child);
+        if ([child isKindOfClass:[SXTabPreviewGlassView class]] && !child.hidden)
+            preview = static_cast<SXTabPreviewGlassView*>(child);
+        if ([child isKindOfClass:[SXTabPreviewShadowView class]] && !child.hidden)
+            shadowView = static_cast<SXTabPreviewShadowView*>(child);
     }
-    return 0;
+    if (!preview) {
+        // The exterior shadow must always hide whenever the preview hides.
+        if (shadowView) return reinterpret_cast<uintptr_t>(shadowView);
+        return 0;
+    }
+    if (!shadowView) return 0;
+    if ([preview hitTest:NSMakePoint(NSMidX(preview.frame), NSMidY(preview.frame))]) return 0;
+    if ([shadowView hitTest:NSMakePoint(NSMidX(shadowView.frame), NSMidY(shadowView.frame))]) return 0;
+    if (!NSContainsRect(shadowView.frame, NSInsetRect(preview.frame, -1.0, -1.0))) return 0;
+    const bool isDark = [preview.appearance.name isEqualToString:NSAppearanceNameDarkAqua];
+    if (preview.lightMaterial && preview.darkMaterial) {
+        if (preview.lightMaterial.hidden != (isDark ? YES : NO)) return 0;
+        if (preview.darkMaterial.hidden != (isDark ? NO : YES)) return 0;
+    }
+    if (dark) *dark = isDark;
+    NSRect r = preview.frame;
+    box = {float(NSMinX(r)), float(root.isFlipped ? NSMinY(r) : NSHeight(root.bounds) - NSMaxY(r)),
+           float(NSWidth(r)), float(NSHeight(r))};
+    return reinterpret_cast<uintptr_t>(preview);
 }
 
 // The headless harness has no NSApplication event loop to drain retained
