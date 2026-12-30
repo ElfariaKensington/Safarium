@@ -15,6 +15,7 @@
 #include "reader_cases.hpp"
 #include "favicon_cases.hpp"
 #include "native_motion_cases.hpp"
+#include "inline_menu_cases.hpp"
 #include "page_feedback_cases.hpp"
 #include "refresh_navigation_cases.hpp"
 #include "app_link_cases.hpp"
@@ -7640,6 +7641,10 @@ static int exerciseNativeGestures(SafariumApp& app, Renderer& renderer, const fs
         }
         return draw();
     };
+    if (const auto* mode = std::getenv("SAFARIUM_TEST_NATIVE_GESTURES"); mode && std::string_view(mode) == "inline")
+        return exerciseInlineMenu(app, dir, draw, until);
+    if (const auto* mode = std::getenv("SAFARIUM_TEST_NATIVE_GESTURES"); mode && std::string_view(mode) == "passkeys")
+        return exercisePasskeyScripts(app, dir, draw, until);
     if (const auto* mode = std::getenv("SAFARIUM_TEST_NATIVE_GESTURES"); mode && std::string_view(mode) == "refresh-navigation")
         return exerciseRefreshNavigation(app, dir, drawFrame);
     if (const auto* mode = std::getenv("SAFARIUM_TEST_NATIVE_GESTURES"); mode && std::string_view(mode) == "refresh-fade")
@@ -13084,8 +13089,10 @@ int main(int argc, char** argv) {
         auto run = [&] {
             const auto* gestures = std::getenv("SAFARIUM_TEST_NATIVE_GESTURES");
             const bool portrait = gestures && std::string_view(gestures) == "refresh-fade";
+            const bool inlineMenu = gestures && (std::string_view(gestures) == "inline" ||
+                                                 std::string_view(gestures) == "passkeys");
             const auto window = native ? createMacOffscreenTestWindow(portrait ? refreshTestWidth : 1200,
-                                                                      portrait ? refreshTestHeight : 800) : 0;
+                                                                      portrait ? refreshTestHeight : 800, inlineMenu) : 0;
             if (native && !window) return 1;
             if (window) app.setNativeWindowHandleForTesting(window);
             const int rc = runHeadlessSession(app, 2, runTests);

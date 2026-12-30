@@ -93,6 +93,8 @@ void destroyMacNativeTabContainer(uintptr_t containerHandle);
 void* macNativeTabContainerNSView(uintptr_t containerHandle);
 void attachMacNativeTabContainerForInit(uintptr_t containerHandle, uintptr_t hostWindowNumber, int widthPt, int heightPt);
 class WebTab;
+void setMacNativeTabWebFocus(uintptr_t handle, bool focused);
+void syncMacNativeTabWebFocus(uintptr_t handle);
 void focusMacNativeTabForFullscreen(WebTab& tab);
 void syncMacNativeTabChildView(uintptr_t containerHandle);
 void setMacNavigationCover(uintptr_t containerHandle, const std::shared_ptr<lg::NativeImageSurface>& surface);
@@ -196,7 +198,7 @@ struct MacTestWindowMetrics {
     float x = 0, y = 0, w = 0, h = 0;
     float alpha = 1.f;
 };
-uintptr_t createMacOffscreenTestWindow(int widthPt, int heightPt);
+uintptr_t createMacOffscreenTestWindow(int widthPt, int heightPt, bool simulateKey = false);
 void destroyMacOffscreenTestWindow(uintptr_t windowNumber);
 void setMacOffscreenTestWindowTitle(uintptr_t windowNumber, const std::string& title);
 std::string macOffscreenTestWindowTitle(uintptr_t windowNumber);

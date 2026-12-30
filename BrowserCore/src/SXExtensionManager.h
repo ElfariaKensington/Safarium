@@ -54,6 +54,7 @@ NS_ASSUME_NONNULL_BEGIN
 - (nullable SXExtensionItem *)extensionWithIDOrStoreID:(NSString *)identifier;
 - (BOOL)isStoreIDInstalled:(NSString *)storeID;
 - (BOOL)isStoreIDBusy:(NSString *)storeID;
+- (BOOL)hasActivePasskeyExtension;
 
 - (void)loadUnpackedExtensionAtPath:(NSString *)directoryPath
                          completion:(nullable void (^)(SXExtensionItem * _Nullable item,

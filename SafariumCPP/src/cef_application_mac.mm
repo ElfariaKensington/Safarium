@@ -37,6 +37,16 @@ static void sxApplyNativeTopInsetRecursive(NSView* root, CGFloat inset) {
     }
 }
 
+#if defined(SAFARIUM_HEADLESS_TESTS)
+// Let Chromium deliver real child-frame focus in an invisible test window
+// without activating the test app or taking focus from the user's window.
+@interface SXInlineTestWindow : NSWindow
+@end
+@implementation SXInlineTestWindow
+- (BOOL)isKeyWindow { return YES; }
+@end
+#endif
+
 @interface SXNativeTabContainerView : NSView
 @property (nonatomic, retain) CALayer* navigationCover;
 @property (nonatomic, assign) int cefWidthPt;
@@ -45,6 +55,10 @@ static void sxApplyNativeTopInsetRecursive(NSView* root, CGFloat inset) {
 @property (nonatomic, assign) int appliedTopContentInsetPt;
 @property (nonatomic, assign) BOOL hostedInFullscreen;
 @property (nonatomic, assign) BOOL requestingFullscreenFocus;
+@property (nonatomic, assign) BOOL wantsWebFocus;
+- (void)focusWebResponder:(NSResponder*)responder;
+- (void)focusCurrentWebResponderIfNeeded;
+- (void)releaseWebFocus;
 @property (nonatomic, assign) BOOL hiddenNotified;
 @property (nonatomic, assign) BOOL hasCachedBg;
 @property (nonatomic, assign) float cachedBgR;
@@ -53,8 +67,62 @@ static void sxApplyNativeTopInsetRecursive(NSView* root, CGFloat inset) {
 @property (nonatomic, assign) NSUInteger cachedBgSubviewCount;
 @end
 
-@implementation SXNativeTabContainerView
+@implementation SXNativeTabContainerView {
+    // Chromium can replace the render widget on navigation.
+    NSHashTable<NSResponder*>* _focusedWidget;
+}
+- (NSView*)currentRenderWidgetView {
+    Class rwhvClass = NSClassFromString(@"RenderWidgetHostViewCocoa");
+    if (!rwhvClass) return nil;
+    NSMutableArray<NSView*>* stack = [NSMutableArray arrayWithArray:self.subviews];
+    while (stack.count > 0) {
+        NSView* v = stack.lastObject;
+        [stack removeLastObject];
+        if (v.isHidden) continue;
+        if ([v isKindOfClass:rwhvClass]) return v;
+        if (v.subviews.count > 0) [stack addObjectsFromArray:v.subviews];
+    }
+    return nil;
+}
+- (void)focusCurrentWebResponderIfNeeded {
+    if (!_wantsWebFocus || _hostedInFullscreen || !self.window.isKeyWindow ||
+        self.isHiddenOrHasHiddenAncestor) return;
+    NSResponder* current = _focusedWidget.anyObject;
+    if ([current isKindOfClass:NSView.class]) {
+        NSView* currentView = static_cast<NSView*>(current);
+        if ([currentView isDescendantOf:self] && !currentView.isHidden) return;
+    }
+    if (NSView* rwhv = [self currentRenderWidgetView]) [self focusWebResponder:rwhv];
+}
+- (void)focusWebResponder:(NSResponder*)responder {
+    if (!_wantsWebFocus || _hostedInFullscreen || !self.window.isKeyWindow ||
+        self.isHiddenOrHasHiddenAncestor || self.window.firstResponder == responder ||
+        _focusedWidget.anyObject == responder) return;
+    if (!_focusedWidget) _focusedWidget = [[NSHashTable weakObjectsHashTable] retain];
+    [self resignWebResponder];
+    [_focusedWidget addObject:responder];
+    if (![responder becomeFirstResponder]) [_focusedWidget removeObject:responder];
+}
+- (void)resignWebResponder {
+    NSResponder* current = _focusedWidget.anyObject;
+    if (!current) return;
+    [_focusedWidget removeAllObjects];
+    [current resignFirstResponder];
+}
+- (void)releaseWebFocus {
+    _wantsWebFocus = NO;
+    [self resignWebResponder];
+}
+- (void)viewDidHide {
+    [self resignWebResponder];
+    [super viewDidHide];
+}
+- (void)viewWillMoveToWindow:(NSWindow*)window {
+    if (window != self.window) [self releaseWebFocus];
+    [super viewWillMoveToWindow:window];
+}
 - (void)dealloc {
+    [_focusedWidget release];
     [_navigationCover release];
     [super dealloc];
 }
@@ -106,6 +174,7 @@ static void sxApplyNativeTopInsetRecursive(NSView* root, CGFloat inset) {
         sxApplyNativeTopInsetRecursive(self, (CGFloat)desiredInset);
         _appliedTopContentInsetPt = desiredInset;
     }
+    [self focusCurrentWebResponderIfNeeded];
 }
 - (void)didAddSubview:(NSView*)subview {
     [super didAddSubview:subview];
@@ -715,8 +784,11 @@ static SXNativeTabContainerView* nativeContainerForResponder(NSResponder* respon
 BOOL sxWindowMakeFirstResponder(id self, SEL selector, NSResponder* responder) {
     SXNativeTabContainerView* container = nativeContainerForResponder(responder);
     if (container && !container.requestingFullscreenFocus) {
-        // Keep GlassMetalView / SXFullscreenLiveWebView as AppKit's firstResponder
-        // so toolbar editing, custom shortcuts, and gesture routing stay unified.
+        // Metal keeps AppKit keyboard routing. Chromium still needs the widget
+        // focus callback for out-of-process frames, which do not inherit the
+        // main document's DevTools focus emulation.
+        if (container.window == self && [responder isKindOfClass:NSClassFromString(@"RenderWidgetHostViewCocoa")])
+            [container focusWebResponder:responder];
         return YES;
     }
     return reinterpret_cast<BOOL (*)(id, SEL, NSResponder*)>(originalWindowMakeFirstResponder)(
@@ -2548,6 +2620,23 @@ void setMacNavigationCover(uintptr_t handle, const std::shared_ptr<lg::NativeIma
     if (surface) [CATransaction flush];
 }
 
+void setMacNativeTabWebFocus(uintptr_t handle, bool focused) {
+    auto* container = reinterpret_cast<SXNativeTabContainerView*>(handle);
+    if (!container) return;
+    if (focused) {
+        container.wantsWebFocus = YES;
+        [container focusCurrentWebResponderIfNeeded];
+    } else {
+        [container releaseWebFocus];
+    }
+}
+
+void syncMacNativeTabWebFocus(uintptr_t handle) {
+    auto* container = reinterpret_cast<SXNativeTabContainerView*>(handle);
+    if (!container) return;
+    [container focusCurrentWebResponderIfNeeded];
+}
+
 void focusMacNativeTabForFullscreen(WebTab& tab) {
     auto* container = reinterpret_cast<SXNativeTabContainerView*>(tab.nativeChildViewHandle());
     if (!container.window.isKeyWindow || container.isHiddenOrHasHiddenAncestor) return;
@@ -2828,6 +2917,7 @@ bool syncMacNativeTabContainer(uintptr_t containerHandle, uintptr_t hostWindowNu
     if (container.isHidden) container.hidden = NO;
     if (underlay.isHidden) underlay.hidden = NO;
     [CATransaction commit];
+    [container focusCurrentWebResponderIfNeeded];
     return true;
 }
 
@@ -3076,7 +3166,7 @@ static NSMutableDictionary<NSNumber*, NSWindow*>* testWindowsByNumber() {
     return dict;
 }
 
-uintptr_t createMacOffscreenTestWindow(int widthPt, int heightPt) {
+uintptr_t createMacOffscreenTestWindow(int widthPt, int heightPt, bool simulateKey) {
     @autoreleasepool {
         [NSApplication sharedApplication];
         NSRect screenRect = NSScreen.mainScreen ? NSScreen.mainScreen.visibleFrame : NSMakeRect(0.0, 0.0, 1440.0, 900.0);
@@ -3084,7 +3174,11 @@ uintptr_t createMacOffscreenTestWindow(int widthPt, int heightPt) {
                                  std::max(200, widthPt), std::max(200, heightPt));
         NSWindowStyleMask style = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
                                   NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable;
-        NSWindow* win = [[NSWindow alloc] initWithContentRect:rect
+        Class windowClass = NSWindow.class;
+#if defined(SAFARIUM_HEADLESS_TESTS)
+        if (simulateKey) windowClass = SXInlineTestWindow.class;
+#endif
+        NSWindow* win = [[windowClass alloc] initWithContentRect:rect
                                                     styleMask:style
                                                       backing:NSBackingStoreBuffered
                                                         defer:NO];

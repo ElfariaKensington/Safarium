@@ -2573,6 +2573,8 @@ static NSArray<SXExtensionContextMenuItem *> *SXBuildContextMenuTree(
   std::unordered_map<std::string, std::string> _bridgeDirByKey;   // per-extension key -> canonical dir
   std::unordered_map<std::string, NSArray<NSString *> *> _bridgePagePatterns;
   std::unordered_set<std::string> _privateExtensionDirs;
+  std::unordered_set<std::string> _passkeyExtensionDirs;
+  std::atomic<bool> _hasActivePasskeyExtension;
   std::atomic<bool> _bridgeRunning;
   std::atomic<long long> _sessionIDBase;
   std::thread _bridgeAcceptThread;
@@ -3601,6 +3603,28 @@ static std::string SXQueryParam(const std::string &query, const std::string &key
   }
 }
 
+- (BOOL)hasActivePasskeyExtension {
+  return _hasActivePasskeyExtension.load(std::memory_order_acquire) ? YES : NO;
+}
+
+- (void)refreshPasskeyExtensionFlag {
+  bool active = false;
+  NSFileManager *fm = [NSFileManager defaultManager];
+  std::lock_guard<std::mutex> lock(_bridgeMutex);
+  for (NSDictionary *entry in self.registryEntries) {
+    if (entry[@"enabled"] && ![entry[@"enabled"] boolValue]) continue;
+    NSString *path = entry[@"path"];
+    if (![path isKindOfClass:NSString.class] || !path.length) continue;
+    NSString *canon = path.stringByStandardizingPath.stringByResolvingSymlinksInPath;
+    if (_passkeyExtensionDirs.count(canon.UTF8String) > 0 ||
+        [fm fileExistsAtPath:[canon stringByAppendingPathComponent:@"content/fido2-page-script.js"]]) {
+      active = true;
+      break;
+    }
+  }
+  _hasActivePasskeyExtension.store(active, std::memory_order_release);
+}
+
 - (void)refreshPrivateExtensionAccess {
   std::unordered_set<std::string> allowed;
   for (NSDictionary *entry in self.registryEntries) {
@@ -3609,6 +3633,7 @@ static std::string SXQueryParam(const std::string &query, const std::string &key
     if (![path isKindOfClass:NSString.class] || !path.length) continue;
     allowed.insert(path.stringByStandardizingPath.stringByResolvingSymlinksInPath.UTF8String);
   }
+  [self refreshPasskeyExtensionFlag];
   {
     std::lock_guard<std::mutex> lock(_bridgeMutex);
     if (allowed == _privateExtensionDirs) return;
@@ -3686,7 +3711,7 @@ static std::string SXQueryParam(const std::string &query, const std::string &key
 - (NSArray<NSString *> *)startupExtensionDirectories {
   NSMutableArray *changed = [NSMutableArray array];
   NSArray *dirs = [self prepareStartupDirectories:changed managedOnly:NO];
-  NSString *currentSig = [NSString stringWithFormat:@"V20:%u:%s", (unsigned)_bridgePort, _bridgeToken.c_str()];
+  NSString *currentSig = [NSString stringWithFormat:@"V24:%u:%s", (unsigned)_bridgePort, _bridgeToken.c_str()];
   NSString *sigPath = self.extensionsRootDir.length
                           ? [self.extensionsRootDir stringByAppendingPathComponent:@".bridge_sig"]
                           : nil;
@@ -4557,7 +4582,7 @@ static BOOL SXRepairConvertedExtensionDirectory(NSString *dir, NSMutableDictiona
 /// persistent script into the documents that passed its run point before the registration existed — exactly the set
 /// Chromium skipped, so nothing runs twice. Manifest content scripts and DNR rulesets are not affected.
 static NSString *SXDynamicScriptCatchUpJS(void) {
-  return @(R"SXJS((function(BASE,TOK,KEY){try{
+  return @(R"SXJS((function(BASE,TOK,KEY,guardPasskeys){try{
 if(globalThis.__sxDynCatchup)return;globalThis.__sxDynCatchup=true;
 if(typeof chrome==='undefined'||!chrome||!chrome.scripting||!chrome.tabs)return;
 const SCAN=400;
@@ -4566,6 +4591,126 @@ const tabsQuery=chrome.tabs.query.bind(chrome.tabs),tabsGet=chrome.tabs.get.bind
 const getReg=sc.getRegisteredContentScripts.bind(sc);
 const log=globalThis.__sxDynCatchupLog=[];const note=(o)=>{if(log.length<200)log.push(o);};
 const caught=new Set();
+const scriptKey=(id,doc)=>id+'|'+doc;
+// Bitwarden installs both halves of its WebAuthn bridge in existing tabs itself.
+// The isolated half also connects when Chromium ran the pair at document_start.
+// A second MAIN wrapper races the first one and can resolve a conditional get
+// with null. Only use the extension's connection metadata, never its messages.
+let passkeyPairById=null;
+let ensurePasskeyDoc=null;
+if(guardPasskeys){
+const pair=[
+  {id:'fido2-page-script-registration',world:'MAIN',file:'content/fido2-page-script.js'},
+  {id:'fido2-content-script-registration',world:'ISOLATED',file:'content/fido2-content-script.js'}
+];
+passkeyPairById=new Map(pair.map(s=>[s.id,s]));
+const docPort=new Map();
+const mainTeardownUntil=new Map();
+const passkeyLocks=new Map();
+const withPasskeyLock=(key,fn)=>{
+  const prev=passkeyLocks.get(key)||Promise.resolve();
+  const next=prev.catch(()=>{}).then(fn);
+  const tail=next.catch(()=>{});
+  passkeyLocks.set(key,tail);
+  tail.finally(()=>{if(passkeyLocks.get(key)===tail)passkeyLocks.delete(key);});
+  return next;
+};
+const mainInstalledProbe=()=>typeof navigator!=='undefined'&&!!(navigator.credentials&&navigator.credentials.get&&navigator.credentials.get.name==='getWebAuthnCredential');
+const probeMainInstalled=async(tabId,documentIds)=>{
+  const active=new Set();
+  if(!documentIds.length)return active;
+  try{
+    const res=await exec({target:{tabId,documentIds},world:'MAIN',func:mainInstalledProbe,injectImmediately:true});
+    if(Array.isArray(res))for(const r of res)if(r&&r.documentId&&r.result===true)active.add(r.documentId);
+  }catch(_){}
+  return active;
+};
+chrome.runtime.onConnect.addListener(port=>{
+  const doc=port.sender?.documentId;
+  if(port.name!=='fido2-injected-content-script-port'||!doc)return;
+  const keys=pair.map(s=>scriptKey(s.id,doc));
+  // An unclaimed connection came from Chromium's native registration. If we
+  // started a pair ourselves (or MAIN is awaiting teardown after port.disconnect),
+  // leave MAIN free to finish in either order.
+  if(!keys.some(k=>caught.has(k))&&!(mainTeardownUntil.get(doc)>Date.now())){
+    for(const k of keys)caught.add(k);
+  }else{
+    caught.add(scriptKey(pair[1].id,doc));
+  }
+  docPort.set(doc,port);
+  const release=()=>{if(docPort.get(doc)!==port)return;docPort.delete(doc);for(const k of keys)caught.delete(k);};
+  port.onDisconnect.addListener(release);
+  // Chromium does not fire port.onDisconnect on the side that calls disconnect().
+  // Bitwarden tears down existing fido2 scripts via port.disconnect() right before
+  // re-injecting MAIN and ISOLATED concurrently on startup/unlock; release keys and
+  // keep a teardown deadline so MAIN waits for async destroy() even if ISOLATED
+  // reconnects first.
+  if(typeof port.disconnect==='function'){
+    const origDisconnect=port.disconnect.bind(port);
+    const wrappedDisconnect=function(){mainTeardownUntil.set(doc,Date.now()+600);release();return origDisconnect();};
+    try{Object.defineProperty(port,'disconnect',{value:wrappedDisconnect,configurable:true,writable:true});}
+    catch(_){try{port.disconnect=wrappedDisconnect;}catch(__){}}
+  }
+});
+// Serialize MAIN/ISOLATED checks and injections per (scriptId, documentId) across
+// both executeScript and registerContentScripts catch-up so concurrent callers
+// never double-inject or skip re-injection during teardown.
+ensurePasskeyDoc=(tabId,doc,id,inj)=>withPasskeyLock(scriptKey(id,doc),async()=>{
+  const key=scriptKey(id,doc);
+  if(caught.has(key))return [];
+  if(id==='fido2-content-script-registration'){
+    if(docPort.has(doc)){caught.add(key);return [];}
+  }else if(id==='fido2-page-script-registration'){
+    let live=await probeMainInstalled(tabId,[doc]);
+    const until=mainTeardownUntil.get(doc)||0;
+    if(live.has(doc)&&Date.now()<until){
+      const deadline=Math.min(until,Date.now()+350);
+      while(Date.now()<deadline){
+        await new Promise(r=>setTimeout(r,15));
+        live=await probeMainInstalled(tabId,[doc]);
+        if(!live.has(doc))break;
+      }
+    }
+    if(!live.has(doc)||Date.now()>=until)mainTeardownUntil.delete(doc);
+    if(live.has(doc)){caught.add(key);return [];}
+  }
+  caught.add(key);
+  let results=[];
+  try{
+    results=await exec({...inj,target:{tabId,documentIds:[doc]}});
+    return Array.isArray(results)?results:[];
+  }finally{
+    const installed=new Set((Array.isArray(results)?results:[]).map(r=>r&&r.documentId));
+    if(!installed.has(doc))caught.delete(key);
+  }
+});
+// The extension can finish enumerating existing tabs after catch-up. Resolve its
+// request to the exact documents still missing that script.
+// Chromium checks host access on both calls. Never reuse a tab ID across navigation.
+const runPasskeyScript=async(inj,id)=>{
+  const t=inj.target||{};
+  let documentIds=[];
+  if(Array.isArray(t.documentIds)&&t.documentIds.length){
+    documentIds=t.documentIds.slice();
+  }else{
+    const frames=await exec({target:t,func:()=>{},injectImmediately:true});
+    if(!Array.isArray(frames)||frames.some(f=>!f||!f.documentId))return exec(inj);
+    documentIds=frames.map(f=>f.documentId);
+  }
+  const perDoc=await Promise.all(documentIds.map(doc=>ensurePasskeyDoc(t.tabId,doc,id,inj)));
+  const out=[];
+  for(const arr of perDoc)if(Array.isArray(arr))out.push(...arr);
+  return out;
+};
+const executeScript=function(inj,cb){
+  if(inj&&inj.target&&typeof inj.target.tabId==='number'&&inj.files&&inj.files.length===1&&cb===undefined){
+    const script=pair.find(s=>s.file===inj.files[0]&&s.world===(inj.world||'ISOLATED'));
+    if(script)return runPasskeyScript(inj,script.id);
+  }
+  return typeof cb==='function'?exec(inj,cb):exec(inj);
+};
+try{Object.defineProperty(sc,'executeScript',{value:executeScript,configurable:true,writable:true});}catch(_){}
+}
 let readySent=false;
 const signalReady=()=>{if(readySent)return;readySent=true;try{fetch(BASE+'/dyn-scripts-ready?token='+TOK+'&key='+KEY,{method:'POST',headers:{'Content-Type':'text/plain;charset=UTF-8'},body:'{}'}).catch(()=>{});}catch(_){}};
 // If persisted registrations already survived (e.g. SW idle wake-up without reinstall), signal ready immediately.
@@ -4615,11 +4760,20 @@ let frames=[];try{frames=await exec({target:{tabId:tab.id,allFrames:true},func:p
 let sawUncommitted=false;
 for(const d of defs){for(const f of frames){const p=f&&f.result;if(!p||(!d.allFrames&&f.frameId!==0)||!matches(d,p.u))continue;
 if(p.start===0||p.rs==='loading')sawUncommitted=true;
-const docKey=d.id+'|'+(f.documentId||(tab.id+':'+f.frameId+':'+p.u+':'+Math.round(p.start)));
+const docKey=scriptKey(d.id,f.documentId||(tab.id+':'+f.frameId+':'+p.u+':'+Math.round(p.start)));
 if(caught.has(docKey))continue;
 const ok=needsInject(d,p,callAt,regAt);note({id:d.id,tab:tab.id,frame:f.frameId,run:d.runAt,start:p.start,end:p.end,idle:p.idle,regAt,inject:ok});if(!ok)continue;
 const target=f.documentId?{tabId:tab.id,documentIds:[f.documentId]}:{tabId:tab.id,frameIds:[f.frameId]};
-try{if(d.css&&d.css.length)await css({target,files:d.css});if(d.js&&d.js.length)await exec({target,files:d.js,world:d.world||'ISOLATED',injectImmediately:true});caught.add(docKey);injected++;}catch(_){if(allowRetry)sawUncommitted=true;}}}
+if(guardPasskeys&&ensurePasskeyDoc&&passkeyPairById&&passkeyPairById.has(d.id)&&f.documentId){
+try{
+const res=await ensurePasskeyDoc(tab.id,f.documentId,d.id,{files:d.js,world:d.world||'ISOLATED',injectImmediately:true});
+if(res.length)injected++;
+}catch(_){if(allowRetry)sawUncommitted=true;}
+continue;
+}
+caught.add(docKey);
+try{
+if(d.css&&d.css.length)await css({target,files:d.css});if(d.js&&d.js.length)await exec({target,files:d.js,world:d.world||'ISOLATED',injectImmediately:true});injected++;}catch(_){caught.delete(docKey);if(allowRetry)sawUncommitted=true;}}}
 if(allowRetry&&sawUncommitted)retryLater.push(tab.id);}
 if(injected)console.info('[sx-dyn-catchup] injected '+injected+' script(s) skipped by Chromium at launch');
 if(allowRetry&&retryLater.length){setTimeout(()=>{catchUpPass(defs,callAt,regAt,false).catch(()=>{});},450);}
@@ -4769,7 +4923,11 @@ static NSDictionary *SXChromiumExtensionSettings(NSString *profileRoot);
          @[ @"/*SX_SW_BRIDGE_START_V17*/", @"/*SX_SW_BRIDGE_END_V17*/" ],
          @[ @"/*SX_SW_BRIDGE_START_V18*/", @"/*SX_SW_BRIDGE_END_V18*/" ],
          @[ @"/*SX_SW_BRIDGE_START_V19*/", @"/*SX_SW_BRIDGE_END_V19*/" ],
-         @[ @"/*SX_SW_BRIDGE_START_V20*/", @"/*SX_SW_BRIDGE_END_V20*/" ]
+         @[ @"/*SX_SW_BRIDGE_START_V20*/", @"/*SX_SW_BRIDGE_END_V20*/" ],
+         @[ @"/*SX_SW_BRIDGE_START_V21*/", @"/*SX_SW_BRIDGE_END_V21*/" ],
+         @[ @"/*SX_SW_BRIDGE_START_V22*/", @"/*SX_SW_BRIDGE_END_V22*/" ],
+         @[ @"/*SX_SW_BRIDGE_START_V23*/", @"/*SX_SW_BRIDGE_END_V23*/" ],
+         @[ @"/*SX_SW_BRIDGE_START_V24*/", @"/*SX_SW_BRIDGE_END_V24*/" ]
        ]) {
     NSRange sRange = [cleanBody rangeOfString:pair[0]];
     NSRange eRange = [cleanBody rangeOfString:pair[1]];
@@ -4788,8 +4946,8 @@ static NSDictionary *SXChromiumExtensionSettings(NSString *profileRoot);
     cleanBody = [cleanBody substringFromIndex:modImportLine.length];
   }
 
-  NSString *startMarker = @"/*SX_SW_BRIDGE_START_V20*/";
-  NSString *endMarker = @"/*SX_SW_BRIDGE_END_V20*/";
+  NSString *startMarker = @"/*SX_SW_BRIDGE_START_V24*/";
+  NSString *endMarker = @"/*SX_SW_BRIDGE_END_V24*/";
   NSString *loopbackHost = [NSString stringWithFormat:@"%d.%d.%d.%d", 127, 0, 0, 1];
   NSString *baseURL = [NSString stringWithFormat:@"http://%@:%u", loopbackHost, (unsigned)_bridgePort];
   NSString *canonDir = [[dir stringByStandardizingPath] stringByResolvingSymlinksInPath];
@@ -4826,7 +4984,20 @@ static NSDictionary *SXChromiumExtensionSettings(NSString *profileRoot);
   NSString *tokStr = [NSString stringWithUTF8String:SXBridgeTokenForKey(_bridgeToken, extKey).c_str()];
   NSString *keyStr = [NSString stringWithUTF8String:extKey.c_str()];
 
-  NSString *bridgeBlock = [NSString stringWithFormat:@"%@\n%@('%@','%@','%@');\n"
+  // Managed and unpacked copies have different extension IDs. Match the two
+  // registrations in the original worker before adding our own bridge.
+  BOOL guardPasskeys = [cleanBody containsString:@"fido2-page-script-registration"] &&
+                       [cleanBody containsString:@"fido2-content-script-registration"];
+  {
+    std::lock_guard<std::mutex> lock(_bridgeMutex);
+    if (guardPasskeys) {
+      _passkeyExtensionDirs.insert(canonDir.UTF8String);
+    } else {
+      _passkeyExtensionDirs.erase(canonDir.UTF8String);
+    }
+  }
+  [self refreshPasskeyExtensionFlag];
+  NSString *bridgeBlock = [NSString stringWithFormat:@"%@\n%@('%@','%@','%@',%@);\n"
       "(function(){try{\n"
       "if(globalThis.__sxSwBridgeInstalled)return;globalThis.__sxSwBridgeInstalled=true;\n"
       "if(typeof chrome==='undefined'||!chrome)return;\n"
@@ -5497,7 +5668,7 @@ static NSDictionary *SXChromiumExtensionSettings(NSString *profileRoot);
       "  const viaCb=(fn,args)=>new Promise((resolve,reject)=>{try{fn.call(t,...args,(res)=>{const err=chrome.runtime&&chrome.runtime.lastError;if(err)reject(new Error(err.message));else resolve(res);});}catch(e){reject(e);}});\n"
       "  const query=function(info,cb){const qi=info&&typeof info==='object'?info:{};\n"
       "    const p=viaCb(oq,[qi]).catch(()=>[]).then((tabs)=>{tabs=Array.isArray(tabs)?tabs:[];\n"
-      "      const wantsOwnPages=qi.url&&[].concat(qi.url).some((u)=>String(u).startsWith('chrome-extension://'+EXT_ID+'/'));\n"
+      "      const wantsOwnPages=(qi.windowType==='popup')||(qi.url&&[].concat(qi.url).some((u)=>String(u).startsWith('chrome-extension://'+EXT_ID+'/')));\n"
       "      if(!wantsOwnPages)return tabs;\n"
       "      return fetchPopouts().then((ps)=>tabs.concat(ps.filter((x)=>urlMatches(qi.url,x.url)).map(popTab)));});\n"
       "    return settle(p,cb);};\n"
@@ -5521,7 +5692,8 @@ static NSDictionary *SXChromiumExtensionSettings(NSString *profileRoot);
       "setTimeout(syncAllBadges,800);\n"
       "setInterval(syncAllBadges,3000);\n"
       "}catch(_){}})();\n"
-      "%@\n", startMarker, SXDynamicScriptCatchUpJS(), baseURL, tokStr, keyStr, baseURL, tokStr, keyStr, endMarker];
+      "%@\n", startMarker, SXDynamicScriptCatchUpJS(), baseURL, tokStr, keyStr,
+      guardPasskeys ? @"true" : @"false", baseURL, tokStr, keyStr, endMarker];
 
   BOOL isModuleSW = [bg[@"type"] isKindOfClass:[NSString class]] &&
                     [(NSString *)bg[@"type"] caseInsensitiveCompare:@"module"] == NSOrderedSame;

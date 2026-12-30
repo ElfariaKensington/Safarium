@@ -2359,15 +2359,16 @@ void SafariumApp::setupToolbar() {
             reloadTabs();
             break;
         case A::ReloadWithoutContentBlockers: {
-            const int tabIdx = (idx >= 0 && idx < int(bar_.tabs.size())) ? idx : bar_.selected;
-            if (tabIdx >= 0 && tabIdx < int(bar_.tabs.size())) {
-                const std::string host = BrowserSettingsStore::normalizeHost(bar_.tabs[tabIdx].address);
-                if (!host.empty()) {
-                    SiteSettings site = settingsStore_.siteSettingsForHost(host);
-                    site.contentBlockers = false;
-                    settingsStore_.setSiteSettingsForHost(host, site);
-                }
-            }
+            if (bar_.selected < 0 || bar_.selected >= int(bar_.tabs.size()) ||
+                (idx >= 0 && idx != bar_.selected)) break;
+            const auto& tab = bar_.tabs[bar_.selected];
+            const auto host = BrowserSettingsStore::normalizeHost(tab.address);
+            if (!tab.isWebPage() || host.empty()) break;
+            auto site = settingsStore_.siteSettingsForHost(host);
+            site.contentBlockers = false;
+            settingsStore_.setSiteSettingsForHost(host, site);
+            // The renderer reads the site policy at document start.
+            WebEngine::shared().applySettings(settingsStore_.data());
             reloadTabs(true);
             break;
         }

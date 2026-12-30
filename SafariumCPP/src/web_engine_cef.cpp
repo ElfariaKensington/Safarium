@@ -3116,8 +3116,10 @@ public:
                 snapshotObserverReg_ = browser->GetHost()->AddDevToolsMessageObserver(this);
                 watchNativePaints(browser, active);
                 auto fp = CefDictionaryValue::Create();
+                setMacNativeTabWebFocus(nativeContainer_, active);
                 fp->SetBool("enabled", active);
                 browser->GetHost()->ExecuteDevToolsMethod(0, "Emulation.setFocusEmulationEnabled", fp);
+                if (active) browser->GetHost()->SetFocus(true);
                 browser->GetHost()->NotifyScreenInfoChanged();
             }
 #endif
@@ -4597,6 +4599,7 @@ public:
                 isActive = tabActive_;
             }
             if (!isActive) notifyMacNativeTabHidden(nativeContainer_);
+            else syncMacNativeTabWebFocus(nativeContainer_);
         }
         // A navigation can switch renderer processes and restart layer IDs.
         if (watchNativePaints_) {
@@ -4754,6 +4757,16 @@ public:
             frame->ExecuteJavaScript("void 0;", frame->GetURL(), 0);
         }
         releaseDeferredBlankFrameIfNeeded();
+#ifdef __APPLE__
+        if (nativeContainer_) {
+            bool isActive = false;
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                isActive = tabActive_;
+            }
+            if (isActive) syncMacNativeTabWebFocus(nativeContainer_);
+        }
+#endif
         if (!detached_.load(std::memory_order_acquire) && callbacks_.onLoadEnd) {
             callbacks_.onLoadEnd(httpStatusCode);
         }
@@ -4842,7 +4855,19 @@ public:
                               bool canGoBack,
                               bool canGoForward) override {
         (void)browser;
-        if (!isLoading) releaseDeferredBlankFrameIfNeeded();
+        if (!isLoading) {
+            releaseDeferredBlankFrameIfNeeded();
+#ifdef __APPLE__
+            if (nativeContainer_) {
+                bool isActive = false;
+                {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    isActive = tabActive_;
+                }
+                if (isActive) syncMacNativeTabWebFocus(nativeContainer_);
+            }
+#endif
+        }
         bool effectiveLoading = false;
         bool shouldEmit = true;
         {
@@ -7136,6 +7161,7 @@ public:
 #if defined(__APPLE__)
                 if (hasNativeChildView()) {
                     auto fp = CefDictionaryValue::Create();
+                    setMacNativeTabWebFocus(client_->nativeContainer(), focused);
                     fp->SetBool("enabled", focused);
                     h->ExecuteDevToolsMethod(0, "Emulation.setFocusEmulationEnabled", fp);
                 }

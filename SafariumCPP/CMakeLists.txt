@@ -762,6 +762,18 @@ if(BUILD_TESTING)
                 FAIL_REGULAR_EXPRESSION "Skipping CefShutdown")
             find_package(Python3 COMPONENTS Interpreter QUIET)
             if(Python3_Interpreter_FOUND)
+                add_test(NAME SafariumInlineMenuTests COMMAND "${Python3_EXECUTABLE}"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/notify_loopback.py"
+                    "$<TARGET_FILE:SafariumLiveTabTests>" --test-type)
+                set_tests_properties(SafariumInlineMenuTests PROPERTIES TIMEOUT 40
+                    ENVIRONMENT "SAFARIUM_TEST_NATIVE_GESTURES=inline"
+                    FAIL_REGULAR_EXPRESSION "Skipping CefShutdown")
+                add_test(NAME SafariumPasskeyScriptTests COMMAND "${Python3_EXECUTABLE}"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/notify_loopback.py"
+                    "$<TARGET_FILE:SafariumLiveTabTests>" --test-type)
+                set_tests_properties(SafariumPasskeyScriptTests PROPERTIES TIMEOUT 40
+                    ENVIRONMENT "SAFARIUM_TEST_NATIVE_GESTURES=passkeys"
+                    FAIL_REGULAR_EXPRESSION "Skipping CefShutdown")
                 add_test(NAME SafariumExtensionTests COMMAND "${Python3_EXECUTABLE}"
                     "${CMAKE_CURRENT_SOURCE_DIR}/tests/notify_loopback.py"
                     "$<TARGET_FILE:SafariumLiveTabTests>" --test-type)

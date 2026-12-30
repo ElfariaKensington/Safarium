@@ -3,6 +3,8 @@
 #import <QuartzCore/QuartzCore.h>
 #import <objc/runtime.h>
 #include <atomic>
+#include "include/cef_id_mappers.h"
+#include "include/cef_resource_bundle.h"
 
 static const void *kSXStealthHiddenWindowKey = &kSXStealthHiddenWindowKey;
 static const void *kSXNativeDevToolsWindowKey = &kSXNativeDevToolsWindowKey;
@@ -1091,6 +1093,138 @@ static BOOL SXIsCandidateChromiumModalDialog(NSWindow * _Nullable w) {
   return attached || dialogSized;
 }
 
+static void SXCollectPopupAXStrings(id _Nullable el,
+                                    int depth,
+                                    NSHashTable *visited,
+                                    NSMutableArray<NSString *> *texts,
+                                    BOOL *sawStructuredPopupRole,
+                                    BOOL *sawHelpTagRole) {
+  if (!el || depth > 12 || [visited containsObject:el]) return;
+  [visited addObject:el];
+
+  NSString *role = SXAXStringAttribute(el, @selector(accessibilityRole));
+  if ([role isEqualToString:@"AXHelpTag"]) {
+    if (sawHelpTagRole) *sawHelpTagRole = YES;
+  } else if ([role isEqualToString:@"AXMenu"] ||
+             [role isEqualToString:@"AXMenuItem"] ||
+             [role isEqualToString:@"AXList"] ||
+             [role isEqualToString:@"AXTable"] ||
+             [role isEqualToString:@"AXRow"] ||
+             [role isEqualToString:@"AXCell"] ||
+             [role isEqualToString:@"AXButton"]) {
+    if (sawStructuredPopupRole) *sawStructuredPopupRole = YES;
+  }
+
+  for (NSValue *selVal in @[
+         [NSValue valueWithPointer:@selector(accessibilityTitle)],
+         [NSValue valueWithPointer:@selector(accessibilityLabel)],
+         [NSValue valueWithPointer:@selector(accessibilityValue)],
+         [NSValue valueWithPointer:@selector(accessibilityHelp)],
+         [NSValue valueWithPointer:@selector(accessibilityDescription)]
+       ]) {
+    NSString *s = SXAXStringAttribute(el, (SEL)[selVal pointerValue]);
+    if (s.length > 0) [texts addObject:s];
+  }
+
+  if ([el respondsToSelector:@selector(accessibilityChildren)]) {
+    NSArray *children = [el accessibilityChildren];
+    if ([children isKindOfClass:[NSArray class]]) {
+      for (id child in children) {
+        SXCollectPopupAXStrings(child, depth + 1, visited, texts, sawStructuredPopupRole, sawHelpTagRole);
+      }
+    }
+  }
+}
+
+static BOOL SXIsCandidateChromiumAutofillPopup(NSWindow * _Nullable w) {
+  if (!w) return NO;
+  if (![[SXExtensionManager sharedManager] hasActivePasskeyExtension]) return NO;
+  if (!SXIsChromiumNativeWindow(w) || SXIsDevToolsChromeWindow(w)) return NO;
+  if (SXIsWindowStealthLocked(w) ||
+      SXIsWindowNativeDialogReplaced(w) ||
+      SXIsWindowNativeDialogProbing(w) ||
+      SXIsWindowAllowedRichModal(w) ||
+      SXIsWindowPasskeyMirrored(w)) {
+    return NO;
+  }
+  if ((w.styleMask & NSWindowStyleMaskTitled) != 0) return NO;
+  if (w.level < NSFloatingWindowLevel) return NO;
+  NSSize sz = w.frame.size;
+  return (sz.width >= 100 && sz.width <= 600 && sz.height >= 24 && sz.height <= 160);
+}
+
+// Returns 1 if this floating Chromium popup is a conditional passkey autofill popup
+// (e.g. "Use Passkey from Another Device"), -1 if AX is populated and NOT a passkey
+// autofill popup, or 0 if AX has no strings yet and should be re-checked on next tick.
+static int SXProbeChromiumPasskeyAutofillPopup(NSWindow *w) {
+  NSMutableArray<NSString *> *texts = [NSMutableArray array];
+  NSHashTable *visited = [NSHashTable hashTableWithOptions:NSPointerFunctionsObjectPointerPersonality];
+  BOOL sawStructuredRole = NO;
+  BOOL sawHelpTag = NO;
+  SXCollectPopupAXStrings(w, 0, visited, texts, &sawStructuredRole, &sawHelpTag);
+  if (getenv("SAFARIUM_CEF_DEBUG")) {
+    fprintf(stderr, "[AutofillPopup] probe win=%p level=%ld size=%.0fx%.0f structured=%d help=%d texts=%lu\n",
+            (__bridge void *)w, (long)w.level, w.frame.size.width, w.frame.size.height,
+            sawStructuredRole ? 1 : 0, sawHelpTag ? 1 : 0, (unsigned long)texts.count);
+    fflush(stderr);
+  }
+  if (sawHelpTag && !sawStructuredRole) return -1;
+  if (texts.count == 0) return 0;
+  NSString *joined = [[texts componentsJoinedByString:@" "] lowercaseString];
+  // Match Chromium's own labels in the active browser locale.
+  auto bundle = CefResourceBundle::GetGlobal();
+  auto matchesLabel = [&](const char *name) {
+    const int labelID = cef_id_for_pack_string_name(name);
+    if (!bundle || labelID < 0) return false;
+    const auto label = bundle->GetLocalizedString(labelID).ToString();
+    if (label.empty()) return false;
+    NSString *text = [NSString stringWithUTF8String:label.c_str()];
+    return [joined rangeOfString:text options:NSCaseInsensitiveSearch | NSDiacriticInsensitiveSearch].location != NSNotFound;
+  };
+  BOOL isPasskeyItem = matchesLabel("IDS_PASSWORD_MANAGER_USE_PASSKEY_OTHER_DEVICE") ||
+                       matchesLabel("IDS_PASSWORD_MANAGER_USE_PASSKEY") ||
+                       (sawStructuredRole && matchesLabel("IDS_PASSWORD_MANAGER_PASSKEY")) ||
+                       ([joined containsString:@"passkey"] &&
+                        (sawStructuredRole || [joined containsString:@"another device"] ||
+                         [joined containsString:@"use passkey"]));
+  return isPasskeyItem ? 1 : -1;
+}
+
+static void SXSuppressChromiumAutofillPopup(NSWindow *w) {
+  if (getenv("SAFARIUM_CEF_DEBUG")) {
+    fprintf(stderr, "[AutofillPopup] SUPPRESSED win=%p level=%ld size=%.0fx%.0f\n",
+            (__bridge void *)w, (long)w.level, w.frame.size.width, w.frame.size.height);
+    fflush(stderr);
+  }
+  objc_setAssociatedObject(w, kSXNativeDialogProbingKey, nil, OBJC_ASSOCIATION_ASSIGN);
+  objc_setAssociatedObject(w, kSXNativeDialogReplacedKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+  [w sx_setAlphaValue:0.0];
+  [w setIgnoresMouseEvents:YES];
+  [w setExcludedFromWindowsMenu:YES];
+  [w sx_orderWindow:NSWindowOut relativeTo:0];
+}
+
+static void SXTrySuppressChromiumAutofillPopup(NSWindow *w, int attempt) {
+  if (!w || SXIsWindowNativeDialogReplaced(w) || SXIsWindowStealthLocked(w)) {
+    objc_setAssociatedObject(w, kSXNativeDialogProbingKey, nil, OBJC_ASSOCIATION_ASSIGN);
+    return;
+  }
+  int verdict = SXProbeChromiumPasskeyAutofillPopup(w);
+  if (verdict > 0) {
+    SXSuppressChromiumAutofillPopup(w);
+    return;
+  }
+  if (verdict == 0 && attempt < 4) {
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(25 * NSEC_PER_MSEC)),
+                   dispatch_get_main_queue(), ^{
+      SXTrySuppressChromiumAutofillPopup(w, attempt + 1);
+    });
+    return;
+  }
+  objc_setAssociatedObject(w, kSXNativeDialogProbingKey, nil, OBJC_ASSOCIATION_ASSIGN);
+  [w sx_setAlphaValue:1.0];
+}
+
 static void SXTryReplaceChromiumDialogWithNativeAlert(NSWindow *chromeWin, int attempt) {
   if (!chromeWin || !chromeWin.isVisible ||
       SXIsDevToolsChromeWindow(chromeWin) ||
@@ -1293,6 +1427,22 @@ static void SXTryReplaceChromiumDialogWithNativeAlert(NSWindow *chromeWin, int a
     }
     [self sx_orderWindow:place relativeTo:otherWin];
     return;
+  }
+  if (place != NSWindowOut && SXIsCandidateChromiumAutofillPopup(self)) {
+    int verdict = SXProbeChromiumPasskeyAutofillPopup(self);
+    if (verdict > 0) {
+      SXSuppressChromiumAutofillPopup(self);
+      return;
+    }
+    if (verdict == 0) {
+      objc_setAssociatedObject(self, kSXNativeDialogProbingKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+      [self sx_setAlphaValue:0.0];
+      [self sx_orderWindow:place relativeTo:otherWin];
+      dispatch_async(dispatch_get_main_queue(), ^{
+        SXTrySuppressChromiumAutofillPopup(self, 0);
+      });
+      return;
+    }
   }
   if (place != NSWindowOut && SXIsCandidateChromiumModalDialog(self)) {
     objc_setAssociatedObject(self, kSXNativeDialogProbingKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
