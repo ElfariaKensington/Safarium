@@ -103,8 +103,7 @@ void SafariumApp::setupCustomization() {
         persist();
     };
     customizeSheet_.dragNative = [this](std::optional<ToolbarItem> item, std::optional<Vec2> destination) {
-        bar_.draggedItem = item;
-        bar_.dragDestination = destination;
+        bar_.previewCustomItem(item, destination);
     };
     // Logical slots may interleave several visual groups. Only compare centers
     // in the destination group, keeping the other groups in their own order.

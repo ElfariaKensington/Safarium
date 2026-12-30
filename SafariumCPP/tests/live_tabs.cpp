@@ -11655,6 +11655,13 @@ static bool exerciseDescribedEditorVisual(const fs::path& shotDir) {
         settle();
         const auto slot = bar.extensions.cell(0).center();
         if (slot.x < 1 || bar.extensions.buttons[0].placeholder) return fail("Extension did not land");
+        point(InputEvent::MouseDown, source);
+        point(InputEvent::MouseMove, freeSpace);
+        settle();
+        if (!idlePaletteIsFlat() || bar.extensions.buttons.size() != 1 || bar.extensions.buttons[0].placeholder)
+            return fail("An inactive extension palette tile started a drag");
+        point(InputEvent::MouseUp, freeSpace);
+        settle();
         point(InputEvent::MouseDown, slot);
         point(InputEvent::MouseMove, freeSpace);
         redraw();
@@ -11737,6 +11744,59 @@ static bool exerciseDescribedEditorVisual(const fs::path& shotDir) {
         if (!bar.extensions.buttons.empty() || std::abs(capsuleWidth() - restingWidth) > 1 ||
             std::abs(drawnShareX() - share.x) > 4 || !capture("toolbar_gap_closed.png"))
             return fail("Removing an extension left a gap in the toolbar");
+
+        // The shield is both a standalone control and a movable action. Only the
+        // active palette copy may lift, and its preview must match the final slot.
+        auto paletteItem = [&](std::string_view text) {
+            for (const auto& t : frame.texts)
+                if (t.tier == 2 && t.text == text) return Vec2{t.x, t.y - 26};
+            return Vec2{-1,-1};
+        };
+        const auto privacy = paletteItem("Privacy Report");
+        const auto initialShield = bar.actionButtonFrame(Item::privacyReport).center();
+        const auto shieldTarget = share - Vec2{6, 0};
+        if (privacy.x < 0 || initialShield.x <= 0) return fail("Missing privacy shield fixture");
+        point(InputEvent::MouseDown, privacy);
+        point(InputEvent::MouseMove, shieldTarget);
+        settle();
+        if (bar.draggedItem || darkDragAt(shieldTarget) || std::abs(capsuleWidth() - restingWidth) > 1)
+            return fail("An inactive native palette tile started a drag");
+        point(InputEvent::MouseUp, shieldTarget);
+        point(InputEvent::MouseDown, initialShield);
+        point(InputEvent::MouseMove, freeSpace);
+        point(InputEvent::MouseUp, freeSpace);
+        settle();
+        if (bar.customization->isVisibleInToolbar(Item::privacyReport))
+            return fail("The actual standalone shield could not be removed");
+        point(InputEvent::MouseDown, privacy);
+        point(InputEvent::MouseMove, shieldTarget);
+        redraw(.06f);
+        if (capsuleWidth() <= restingWidth || capsuleWidth() >= restingWidth + 36)
+            return fail("Privacy Report did not animate its insertion gap");
+        settle();
+        if (std::abs(capsuleWidth() - restingWidth - 36) > 1 ||
+            bar.customization->isVisibleInToolbar(Item::privacyReport) || !capture("privacy_gap.png"))
+            return fail("Privacy Report did not preview exactly one uncommitted slot");
+        point(InputEvent::MouseMove, freeSpace);
+        settle();
+        if (std::abs(capsuleWidth() - restingWidth) > 1 || bar.actionButtonFrame(Item::privacyReport).w > 0)
+            return fail("Shield preview survived leaving the toolbar");
+        point(InputEvent::MouseMove, shieldTarget);
+        settle();
+        const auto preview = bar.actionButtonFrame(Item::privacyReport);
+        point(InputEvent::MouseUp, shieldTarget);
+        settle();
+        if (preview.w < 30 || bar.customization->showsStandalonePrivacyShield() ||
+            bar.actionButtonFrame(Item::privacyReport).x != preview.x)
+            return fail("Privacy Report landed outside the previewed slot");
+        point(InputEvent::MouseDown, preview.center());
+        point(InputEvent::MouseMove, initialShield);
+        settle();
+        if (bar.actionButtonFrame(Item::privacyReport).x > 600 || std::abs(capsuleWidth() - restingWidth) > 1)
+            return fail("Shield did not preview its independent toolbar group");
+        point(InputEvent::MouseUp, initialShield);
+        settle();
+        if (!bar.customization->showsStandalonePrivacyShield()) return fail("Shield did not return to its group");
 
         const auto downloads = bar.actionButtonFrame(Item::downloads).center();
         const auto originalWidth = capsuleWidth();
@@ -11857,7 +11917,9 @@ static bool exerciseDescribedEditorVisual(const fs::path& shotDir) {
         })) return fail("Customize Toolbar did not return to light glass");
         if (!idlePaletteIsFlat() || !capture("toolbar_light.png")) return fail("Light palette acquired glass");
         const Vec2 lightTarget{420, 208};
-        point(InputEvent::MouseDown, shieldCenter());
+        // Reset restored the extension. Its palette copy is now inactive.
+        if (bar.extensions.buttons.size() != 1) return fail("Reset did not restore the extension");
+        point(InputEvent::MouseDown, bar.extensions.cell(0).center());
         point(InputEvent::MouseMove, lightTarget);
         settle();
         if (!roundControl(lightTarget, "Example Shield") || darkDragAt(lightTarget) || !capture("extension_light.png") ||

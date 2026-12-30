@@ -580,13 +580,14 @@ void BrowserToolbar::drawExtensionClusters(const ElementContext& c, const Elemen
 }
 
 void BrowserToolbar::layoutCustomizedGroups(float w, float slide, float& left, float& right) {
+    const auto& model = *displayedToolbar();
     constexpr float spacing = 7.5f;
-    const bool sideOnLeft = std::find(customization->leftClusters.begin(), customization->leftClusters.end(),
-                                     CustomToolbarItem::sidebar) != customization->leftClusters.end();
+    const bool sideOnLeft = std::find(model.leftClusters.begin(), model.leftClusters.end(),
+                                     CustomToolbarItem::sidebar) != model.leftClusters.end();
     const bool sidebarHeader = sidebarVisible && sideOnLeft;
-    const float sideW = customization->isVisibleInToolbar(CustomToolbarItem::sidebar) ? side_.frame.w : 0;
+    const float sideW = model.isVisibleInToolbar(CustomToolbarItem::sidebar) ? side_.frame.w : 0;
     const float navW = nav_.frame.w;
-    const float privacyW = customization->showsStandalonePrivacyShield() ? 36 : 0;
+    const float privacyW = model.showsStandalonePrivacyShield() ? 36 : 0;
     side_.frame.w = 0;
     nav_.frame.w = 0;
     privacy_.buttons = {symbol("shield.lefthalf.filled", 15)};
@@ -621,11 +622,11 @@ void BrowserToolbar::layoutCustomizedGroups(float w, float slide, float& left, f
     // In a narrow window reserve the minimum active slot before allocating action capsules.
     const float profileW = profile_.frame.w > 1.f ? profile_.frame.w : 0.f;
     float fixed = profileW > 0.f ? (profileW + spacing) : 0.f;
-    for (auto item : customization->leftClusters) {
+    for (auto item : model.leftClusters) {
         if (item == CustomToolbarItem::sidebar && sidebarHeader) continue;
         if (const float width = widthFor(item); width > 0) fixed += width + gapFor(item);
     }
-    for (auto item : customization->rightClusters)
+    for (auto item : model.rightClusters)
         if (const float width = widthFor(item); width > 0) fixed += width + gapFor(item);
     const float actionSpace = std::max(0.f, right - left - fixed - 46 -
         (leftW > 0 ? spacing : 0) - (rightW > 0 ? spacing : 0));
@@ -643,7 +644,7 @@ void BrowserToolbar::layoutCustomizedGroups(float w, float slide, float& left, f
         }
     };
     bool placedProfile = (profileW <= 0.f);
-    for (auto item : customization->leftClusters) {
+    for (auto item : model.leftClusters) {
         float width = widthFor(item);
         if (width <= 0) continue;
         if (item == CustomToolbarItem::sidebar && sidebarHeader) {
@@ -671,7 +672,7 @@ void BrowserToolbar::layoutCustomizedGroups(float w, float slide, float& left, f
         leftTools_.frame = {left, 8, leftW, 36};
         left += leftW + spacing;
     }
-    for (auto iter = customization->rightClusters.rbegin(); iter != customization->rightClusters.rend(); ++iter) {
+    for (auto iter = model.rightClusters.rbegin(); iter != model.rightClusters.rend(); ++iter) {
         float width = widthFor(*iter);
         if (width <= 0) continue;
         right -= width;
@@ -692,7 +693,8 @@ void BrowserToolbar::setOverviewActive(bool active, bool snapNavigation) {
 
 int BrowserToolbar::navigationButtonCount() const {
     if (overviewActive && !customizing) return 0;
-    const bool navigationVisible = !customization || customization->isVisibleInToolbar(CustomToolbarItem::backForward);
+    const auto* model = displayedToolbar();
+    const bool navigationVisible = !model || model->isVisibleInToolbar(CustomToolbarItem::backForward);
     const bool forceArrows = customizing || standaloneAddress();
     return !navigationVisible ? 0 : (canGoForward || forceArrows) ? 2 : canGoBack ? 1 : 0;
 }
@@ -736,8 +738,9 @@ void BrowserToolbar::layout(float w, float h) {
     selected = std::clamp(selected, 0, int(tabs.size()) - 1);
     const float slide = clampf(inset / safarium::Metrics::kSidebarWidth, 0, 1);
     const float cross = clampf((slide - .45f) / .45f, 0, 1);
-    const bool sidebarOnLeft = !customization || std::find(customization->leftClusters.begin(), customization->leftClusters.end(),
-                                                            CustomToolbarItem::sidebar) != customization->leftClusters.end();
+    const auto* model = displayedToolbar();
+    const bool sidebarOnLeft = !model || std::find(model->leftClusters.begin(), model->leftClusters.end(),
+                                                            CustomToolbarItem::sidebar) != model->leftClusters.end();
     const bool header = sidebarOnLeft && cross >= .5f;
     const bool wantProfilePill = profileBadge.visible && !profileBadge.name.empty() && !privateMode && !overviewActive;
     const bool wantPrivateLabel = privateMode && !header;
@@ -885,42 +888,23 @@ void BrowserToolbar::layout(float w, float h) {
         }
     };
     visitActions([&](auto item, Vec2 center, auto motion) { previousActions.push_back({item, center, motion}); });
-    // A drag changes the presentation order only. The store is written on release.
-    const bool previewAction = draggedItem && safarium::isMovableAction(*draggedItem) &&
-                               *draggedItem != CustomToolbarItem::privacyReport;
-    const bool previewLeft = dragDestination &&
-        dragDestination->x < (addressVisible() ? track_.center().x : w * .5f);
-    int previewIndex = 0;
-    if (previewAction && dragDestination) {
-        const auto& group = previewLeft ? leftTools_ : tools_;
-        const auto& items = previewLeft ? leftActionItems_ : rightActionItems_;
-        for (int i = 0; i < int(items.size()); ++i)
-            if (items[i] != *draggedItem && group.cell(i).center().x < dragDestination->x) ++previewIndex;
-    }
     leftActionItems_.clear();
     rightActionItems_.clear();
     leftTools_.frame = {};
     privacy_.frame = {};
     spacerFrames_.clear();
-    if (customization) {
-        leftActionItems_ = customization->leftActionOrder;
-        rightActionItems_ = customization->rightActionOrder;
+    if (model) {
+        leftActionItems_ = model->leftActionOrder;
+        rightActionItems_ = model->rightActionOrder;
         const bool activeDownload = std::any_of(downloads.entries.begin(), downloads.entries.end(), [](const auto& entry) {
             return entry.progress < 1;
         });
-        if (!customization->isVisibleInToolbar(CustomToolbarItem::downloads) && (activeDownload || downloads.isOpen()))
+        if (draggedItem != CustomToolbarItem::downloads && !model->isVisibleInToolbar(CustomToolbarItem::downloads) &&
+            (activeDownload || downloads.isOpen()))
             rightActionItems_.insert(rightActionItems_.begin(), CustomToolbarItem::downloads);
     } else {
         if (showDownloads) rightActionItems_.push_back(CustomToolbarItem::downloads);
         rightActionItems_.insert(rightActionItems_.end(), {CustomToolbarItem::share, CustomToolbarItem::newTab, CustomToolbarItem::tabOverview});
-    }
-    if (previewAction) {
-        std::erase(leftActionItems_, *draggedItem);
-        std::erase(rightActionItems_, *draggedItem);
-        if (dragDestination) {
-            auto& items = previewLeft ? leftActionItems_ : rightActionItems_;
-            items.insert(items.begin() + std::min(previewIndex, int(items.size())), *draggedItem);
-        }
     }
     float right = 0;
     if (customization) {
@@ -1517,26 +1501,36 @@ void BrowserToolbar::moveSpacer(Vec2 source, std::optional<Vec2> destination) {
     }
 }
 
-void BrowserToolbar::placeCustomItem(CustomToolbarItem item, Vec2 point) {
-    if (!customization) return;
+void BrowserToolbar::previewCustomItem(std::optional<ToolbarItem> item, std::optional<Vec2> destination) {
+    draggedItem = item;
+    preview_.reset();
+    if (!customization || !item || *item == ToolbarItem::addressBar || isSpacer(*item)) return;
+    // A shield can occupy its own group or a cell in either action capsule.
+    // Use the drop rules on a detached layout, leaving the saved toolbar untouched.
+    preview_ = customization->previewCopy();
+    if (destination) applyCustomItem(*preview_, *item, *destination);
+    else preview_->setVisible(false, *item);
+}
+
+void BrowserToolbar::applyCustomItem(ToolbarCustomizationStore& model, ToolbarItem item, Vec2 point) const {
     const float mid = addressVisible() ? track_.center().x : width_ * .5f;
     const ToolbarSide side = point.x < mid ? ToolbarSide::left : ToolbarSide::right;
     if (item == CustomToolbarItem::addressBar) {
-        std::set<CustomToolbarItem> toRight(customization->rightClusters.begin(), customization->rightClusters.end());
+        std::set<CustomToolbarItem> toRight(model.rightClusters.begin(), model.rightClusters.end());
         for (auto cluster : {CustomToolbarItem::sidebar, CustomToolbarItem::backForward, CustomToolbarItem::privacyReport}) {
             const auto frame = clusterFrame(cluster);
             if (frame.w <= 0) continue;
             if (frame.center().x > point.x) toRight.insert(cluster);
             else toRight.erase(cluster);
         }
-        customization->setVisible(true, item);
-        customization->splitClusters(toRight);
+        model.setVisible(true, item);
+        model.splitClusters(toRight);
     } else {
         const bool overActions = (leftTools_.frame.w > 0 && leftTools_.frame.inset(-6, -12).contains(point)) ||
                                  (tools_.frame.w > 0 && tools_.frame.inset(-6, -12).contains(point));
         if (item == CustomToolbarItem::sidebar || item == CustomToolbarItem::backForward ||
             (item == CustomToolbarItem::privacyReport && !overActions)) {
-            const auto& clusters = side == ToolbarSide::left ? customization->leftClusters : customization->rightClusters;
+            const auto& clusters = side == ToolbarSide::left ? model.leftClusters : model.rightClusters;
             int index = 0, count = 0;
             for (auto other : clusters) {
                 if (other == item) continue;
@@ -1544,10 +1538,10 @@ void BrowserToolbar::placeCustomItem(CustomToolbarItem item, Vec2 point) {
                 if (frame.w > 0 && frame.center().x < point.x) index = count + 1;
                 ++count;
             }
-            customization->setVisible(true, item);
-            customization->placeCluster(item, side, index);
+            model.setVisible(true, item);
+            model.placeCluster(item, side, index);
         } else if (safarium::isMovableAction(item)) {
-            const auto& items = side == ToolbarSide::left ? customization->leftActionOrder : customization->rightActionOrder;
+            const auto& items = side == ToolbarSide::left ? model.leftActionOrder : model.rightActionOrder;
             int index = 0, count = 0;
             for (auto other : items) {
                 if (other == item) continue;
@@ -1556,11 +1550,17 @@ void BrowserToolbar::placeCustomItem(CustomToolbarItem item, Vec2 point) {
                 if (group && group->cell(hit.i).center().x < point.x) index = count + 1;
                 ++count;
             }
-            customization->placeAction(item, side, index);
+            model.placeAction(item, side, index);
         } else if (safarium::isSpacer(item)) {
-            customization->addSpacer(item, side);
+            model.addSpacer(item, side);
         }
     }
+}
+
+void BrowserToolbar::placeCustomItem(CustomToolbarItem item, Vec2 point) {
+    if (!customization) return;
+    applyCustomItem(*customization, item, point);
+    preview_.reset();
     cancel();
     menu_.close();
     layout(width_, height_);

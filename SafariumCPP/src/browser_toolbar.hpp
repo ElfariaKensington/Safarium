@@ -102,7 +102,7 @@ class BrowserToolbar {
     ToolbarCustomizationStore* customization = nullptr;
     bool customizing = false;
     std::optional<ToolbarItem> draggedItem;
-    std::optional<lg::Vec2> dragDestination;
+    void previewCustomItem(std::optional<ToolbarItem>, std::optional<lg::Vec2>);
     void moveSpacer(lg::Vec2 source, std::optional<lg::Vec2> destination);
     std::function<void(ToolbarItem)> onCustomAction;
     std::optional<ToolbarItem> customizableItemAt(lg::Vec2 point) const;
@@ -321,6 +321,11 @@ class BrowserToolbar {
     std::string previousTabLayout_ = "compact";
     bool snapOverviewNavigation_ = false;
     bool standaloneAddress() const { return tabLayout == "separate" || tabLayout == "vertical"; }
+    std::optional<ToolbarCustomizationStore> preview_;
+    const ToolbarCustomizationStore* displayedToolbar() const {
+        return preview_ ? &*preview_ : customization;
+    }
+    void applyCustomItem(ToolbarCustomizationStore&, ToolbarItem, lg::Vec2) const;
     const ToolbarCustomizationStore* lastCustomization_ = nullptr;
     uint64_t customizationRevision_ = 0;
     float contentLeft_ = 0;

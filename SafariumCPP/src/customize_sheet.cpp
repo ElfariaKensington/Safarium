@@ -260,6 +260,12 @@ void CustomizeSheet::applyReset(BrowserToolbar& toolbar) {
     if (onChanged) onChanged();
 }
 
+bool CustomizeSheet::Tile::inactive(const BrowserToolbar& toolbar) const {
+    if (native) return !isSpacer(*native) && toolbar.customization &&
+                       toolbar.customization->isVisibleInToolbar(*native);
+    return extension && extension->visible;
+}
+
 bool CustomizeSheet::pressExtension(BrowserToolbar& toolbar) {
     if (!extensionAt) return false;
     auto id = extensionAt(pointer_);
@@ -326,11 +332,11 @@ bool CustomizeSheet::input(const InputEvent& event, BrowserToolbar& toolbar) {
         } else if (palette_.contains(pointer_)) {
             for (const auto& tile : tiles_) {
                 if (tile.frame.contains(pointer_)) {
+                    // Consume the press so the sheet cannot start a background drag either.
+                    if (tile.inactive(toolbar)) return true;
                     press_.target = Target::tile;
                     press_.tile = tile;
                     press_.offset = pointer_ - Vec2{tile.frame.center().x, tile.frame.y + 18.f};
-                    press_.dimmed = tile.native ? !isSpacer(*tile.native) && toolbar.customization &&
-                        toolbar.customization->isVisibleInToolbar(*tile.native) : tile.extension->visible;
                     break;
                 }
             }
@@ -626,9 +632,7 @@ void CustomizeSheet::draw(const ElementContext& c, DrawList& out, Renderer& rend
         const DrawList::ScopedOverlayGroup controls(out, DrawList::OverlayLayer::Panel);
         for (const auto& tile : tiles_) {
             if (tile.frame.bottom() <= palette_.y || tile.frame.y >= palette_.bottom()) continue;
-            bool visible = tile.native
-                ? toolbar.customization && toolbar.customization->isVisibleInToolbar(*tile.native)
-                : tile.extension->visible;
+            bool visible = tile.inactive(toolbar);
             // Lifting a toolbar item makes its palette copy available immediately.
             // Carry that brightness into either removal or a return to the toolbar.
             float opacity = 1;
@@ -692,7 +696,7 @@ void CustomizeSheet::drawLifted(const ElementContext& c, DrawList& out, Renderer
         Tile tile = drag.tile;
         const float w = tile.frame.w > 0 ? tile.frame.w : tile.native ? itemWidth(*tile.native) : 92;
         tile.frame = {pos.x - w / 2, pos.y - 18, w, rowPitch - 4};
-        drawTile(c, out, renderer, tile, drag.dimmed, {}, TileStyle::palette, &drag, visual.lift, visual.caption);
+        drawTile(c, out, renderer, tile, false, {}, TileStyle::palette, &drag, visual.lift, visual.caption);
         if (visual.cue > 0 && out.glassOverlay.size() > firstGlass) {
             const auto& face = out.glassOverlay.back().shapes[0];
             const Vec2 badge{face.cx + face.hx - 5, face.cy - face.hy + 5};

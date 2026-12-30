@@ -33,6 +33,11 @@ public:
     float rightSpacerExtraWidth() const;
     bool isVisibleInToolbar(ToolbarItem item) const;
     bool showsStandalonePrivacyShield() const;
+    ToolbarCustomizationStore previewCopy() const {
+        auto copy = *this;
+        copy.filePath_.clear();
+        return copy;
+    }
     void toggle(ToolbarItem item);
     void setVisible(bool visible, ToolbarItem item);
     void placeAction(ToolbarItem item, ToolbarSide side, int index = -1);

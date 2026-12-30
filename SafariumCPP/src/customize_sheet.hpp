@@ -47,6 +47,7 @@ private:
         std::optional<ToolbarItem> native;
         std::optional<Extension> extension;
         lg::Rect frame;
+        bool inactive(const BrowserToolbar& toolbar) const;
     };
     enum class Target { none, tile, defaultSet, done, backdrop };
     struct Visual {
@@ -63,7 +64,6 @@ private:
         lg::Vec2 offset{};
         std::optional<double> outsideSince;
         Visual pickup;
-        bool dimmed = false;
         bool matches(const Tile&) const;
     };
 
