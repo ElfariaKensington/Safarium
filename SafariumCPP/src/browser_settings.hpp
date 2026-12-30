@@ -165,6 +165,7 @@ struct BrowserSettingsData {
     bool showReadingListInStartPage = true;
     bool showSuggestionsInStartPage = true;
     bool showFrequentlyVisited = false;
+    bool dismissedDefaultBrowserBanner = false;
     start_page::Order startPageOrder = start_page::defaultOrder;
     int startPageWallpaperIndex = 0;
 

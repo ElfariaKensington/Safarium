@@ -928,6 +928,7 @@ SafariumApp::SafariumApp(bool privateMode, std::shared_ptr<BrowserProfile> profi
     const auto& sd = settingsStore_.data();
     showBackgroundImg_ = sd.showBackgroundImage;
     selectedWallpaperIdx_ = std::clamp(sd.startPageWallpaperIndex, 0, std::max(0, (int)wallpapers_.size() - 1));
+    refreshDefaultBrowserStatus();
     syncWindowTitle();
 
     configureHistoryPage();
@@ -1902,7 +1903,7 @@ void SafariumApp::setupToolbar() {
                         }
                         return true;
                     }
-                    return ev.type == InputEvent::MouseUp || ev.type == InputEvent::MouseMove;
+                    return ev.type == InputEvent::MouseUp;
                 };
                 continue;
             }
@@ -3379,11 +3380,68 @@ void SafariumApp::confirmFormResubmission(std::function<void()> onSend) {
 #ifdef __APPLE__
 namespace {
 constexpr const char* kLookUpMeasureFn =
+    "const sxParseCssLuma = (() => {"
+    " let ctx = null;"
+    " return (css) => {"
+    "   if (!css || css === 'none' || css === 'transparent' || css === 'rgba(0, 0, 0, 0)') return null;"
+    "   if (!ctx) { const c = document.createElement('canvas'); c.width = 1; c.height = 1; ctx = c.getContext('2d', { willReadFrequently: true }); }"
+    "   if (!ctx) return null;"
+    "   ctx.clearRect(0, 0, 1, 1); ctx.fillStyle = 'rgba(0,0,0,0)'; ctx.fillStyle = css; ctx.fillRect(0, 0, 1, 1);"
+    "   const d = ctx.getImageData(0, 0, 1, 1).data;"
+    "   const a = d[3] / 255; if (!(a > 0.01)) return null;"
+    "   return { l: (0.2126 * d[0] + 0.7152 * d[1] + 0.0722 * d[2]) / 255, a }; };"
+    "})();"
+    "const sxGradLuma = (img) => {"
+    " if (!img || img === 'none') return null;"
+    " const stops = img.match(/(?:#[0-9a-fA-F]{3,8}|(?:rgba?|hsla?|oklch|oklab|lab|lch|color)\\([^)]*\\))/g) || [];"
+    " let sum = 0, aSum = 0, cnt = 0;"
+    " for (const st of stops) { const p = sxParseCssLuma(st); if (p) { sum += p.l; aSum += p.a; cnt++; } }"
+    " return cnt > 0 ? { l: sum / cnt, a: aSum / cnt } : null; };"
+    "const sxColors = (el) => {"
+    " if (!el || el.nodeType !== 1) return { textLuma: -1, bgLuma: -1 };"
+    " const tag = el.localName;"
+    " if (tag === 'img' || tag === 'picture' || tag === 'svg' || tag === 'canvas' || tag === 'video') return { textLuma: -1, bgLuma: -1 };"
+    " const win = el.ownerDocument && el.ownerDocument.defaultView || window;"
+    " const cs = win.getComputedStyle(el);"
+    " const clipText = !!cs && ((cs.backgroundClip || '').includes('text') || (cs.webkitBackgroundClip || '').includes('text'));"
+    " let tc = clipText ? null : (sxParseCssLuma(cs && cs.webkitTextFillColor) || sxParseCssLuma(cs && cs.color));"
+    " if (!tc && clipText) tc = sxGradLuma(cs && cs.backgroundImage);"
+    " const layers = [];"
+    " let cur = clipText ? (el.parentElement || (el.getRootNode && el.getRootNode() instanceof ShadowRoot ? el.getRootNode().host : null)) : el;"
+    " let opaque = false;"
+    " for (let i = 0; cur && i < 32; i++) {"
+    "   const s = win.getComputedStyle(cur);"
+    "   const cClip = !!s && ((s.backgroundClip || '').includes('text') || (s.webkitBackgroundClip || '').includes('text'));"
+    "   if (!cClip) {"
+    "     const gi = sxGradLuma(s && s.backgroundImage);"
+    "     if (gi) { layers.push(gi); if (gi.a >= 0.99) { opaque = true; break; } }"
+    "     const bc = sxParseCssLuma(s && s.backgroundColor);"
+    "     if (bc) { layers.push(bc); if (bc.a >= 0.99) { opaque = true; break; } }"
+    "   }"
+    "   const parent = cur.parentElement;"
+    "   if (parent) { cur = parent; continue; }"
+    "   const root = cur.getRootNode && cur.getRootNode();"
+    "   cur = (root && root instanceof ShadowRoot) ? root.host : null;"
+    " }"
+    " let bg = 1.0;"
+    " if (!opaque) {"
+    "   const rootStyle = win.getComputedStyle(el.ownerDocument.documentElement);"
+    "   const scheme = (rootStyle && rootStyle.colorScheme) || '';"
+    "   const prefersDark = win.matchMedia && win.matchMedia('(prefers-color-scheme: dark)').matches;"
+    "   if (scheme.includes('dark') && (scheme === 'dark' || !scheme.includes('light') || prefersDark)) bg = 0.12;"
+    "   else if (tc && tc.l > 0.72) bg = 0.14;"
+    " }"
+    " for (let i = layers.length - 1; i >= 0; i--) bg = layers[i].a * layers[i].l + (1 - layers[i].a) * bg;"
+    " const textL = tc ? tc.l : (bg < 0.5 ? 0.85 : 0.10);"
+    " return { textLuma: textL, bgLuma: bg }; };"
     "const sxMeasure = (r, text) => {"
     " const b = Array.from(r.getClientRects()).find(x => x.width > 0 && x.height > 0);"
     " if (!b) return null;"
     " const v = window.visualViewport;"
+    " const el = r.startContainer && (r.startContainer.nodeType === 1 ? r.startContainer : r.startContainer.parentElement);"
+    " const col = sxColors(el);"
     " return { text, left: b.left, top: b.top, width: b.width, height: b.height,"
+    " textLuma: col.textLuma, bgLuma: col.bgLuma,"
     " dpr: devicePixelRatio, scale: v ? v.scale : 1,"
     " offsetLeft: v ? v.offsetLeft : 0, offsetTop: v ? v.offsetTop : 0 }; };";
 } // namespace
@@ -3417,8 +3475,10 @@ void SafariumApp::performMacLookUpSelection(const std::string& text, float fallb
                 const float ry = web.y + (float(val.get("top").asDouble()) - float(val.get("offsetTop").asDouble())) * toPt;
                 const float rw = float(val.get("width").asDouble()) * toPt;
                 const float rh = float(val.get("height").asDouble()) * toPt;
+                const float textLuma = float(val.get("textLuma").asDouble(-1.0));
+                const float bgLuma = float(val.get("bgLuma").asDouble(-1.0));
                 if (webTabs_[idx].tab) webTabs_[idx].tab->executeJavaScript("window.getSelection()?.removeAllRanges();");
-                safarium::macShowLookUp(winNum, text, rx, ry, rw, rh, fallbackX, fallbackY);
+                safarium::macShowLookUp(winNum, text, rx, ry, rw, rh, fallbackX, fallbackY, textLuma, bgLuma);
                 return;
             }
             safarium::macShowLookUp(winNum, text, 0.f, 0.f, 0.f, 0.f, fallbackX, fallbackY);
@@ -3477,7 +3537,9 @@ void SafariumApp::prepareMacForceLookUpAtPoint(float winX, float winY,
         "     const cb = cRects.find(r => x >= r.left && x <= r.right && y >= r.top && y <= r.bottom) || el.getBoundingClientRect();"
         "     if (cb.width > 4 && cb.height > 4 && cb.width * cb.height < b.width * b.height * 0.85) b = cb;"
         "   }"
+        "   const col = sxColors(el || n);"
         "   return { link: resolved, left: b.left + ox, top: b.top + oy, width: b.width, height: b.height,"
+        "     textLuma: col.textLuma, bgLuma: col.bgLuma,"
         "     dpr: devicePixelRatio, scale: v ? v.scale : 1, offsetLeft: v ? v.offsetLeft : 0, offsetTop: v ? v.offsetTop : 0 };"
         " }"
         " let node = null, off = 0;"
@@ -3533,6 +3595,8 @@ void SafariumApp::prepareMacForceLookUpAtPoint(float winX, float winY,
             hit.rectY = ry;
             hit.rectW = rw;
             hit.rectH = rh;
+            hit.textLuma = float(val.get("textLuma").asDouble(-1.0));
+            hit.bgLuma = float(val.get("bgLuma").asDouble(-1.0));
             cb(std::move(hit));
         });
 }
@@ -3544,7 +3608,8 @@ void SafariumApp::performMacLookUpAtPoint(float winX, float winY) {
     prepareMacForceLookUpAtPoint(winX, winY, [this, sid, winNum, winX, winY](safarium::MacLookUpHit hit) {
         if (!hit.linkUrl.empty()) {
             safarium::macShowLookUpLink(winNum, hit.linkUrl, hit.documentUrl,
-                                        hit.rectX, hit.rectY, hit.rectW, hit.rectH, winX, winY);
+                                        hit.rectX, hit.rectY, hit.rectW, hit.rectH, winX, winY,
+                                        hit.textLuma, hit.bgLuma);
             return;
         }
         if (!hit.term.empty()) {
@@ -3553,7 +3618,8 @@ void SafariumApp::performMacLookUpAtPoint(float winX, float winY) {
                 webTabs_[idx].tab->executeJavaScript(
                     "(() => { const s = window.getSelection(); if (s && !s.isCollapsed) s.removeAllRanges(); })()");
             }
-            safarium::macShowLookUp(winNum, hit.term, hit.rectX, hit.rectY, hit.rectW, hit.rectH, winX, winY);
+            safarium::macShowLookUp(winNum, hit.term, hit.rectX, hit.rectY, hit.rectW, hit.rectH, winX, winY,
+                                    hit.textLuma, hit.bgLuma);
             return;
         }
         safarium::macClearLookUpMouseSuppression(winNum);
@@ -11707,7 +11773,7 @@ void SafariumApp::onInput(const InputEvent& raw) {
         profile_->activeKeyWindow = this;
         if (!privateMode_ && notifyBanner_.currentTask()) profile_->notifications.refreshNotificationPermission(false);
 #ifdef __APPLE__
-        if (settingsSheetOpen_) settingsUI_.defaultBrowser = isDefaultBrowser();
+        refreshDefaultBrowserStatus();
 #endif
         refreshMenuAppearance();
         if (auxiliaryWindow_ == AuxiliaryWindow::None) profile_->activeBrowserWindow = this;
@@ -14384,6 +14450,60 @@ void SafariumApp::drawStartPage(const ElementContext& ctx, DrawList& out, Render
         }
     }
 
+    if (homeAlpha > 0.002f && layout.defaultBrowserBanner.w > 0 &&
+        layout.defaultBrowserBanner.bottom() > pageTop()) {
+        const auto banner = layout.defaultBrowserBanner;
+        const Vec4 bannerClip{cb.x, pageTop(), cb.w, std::max(0.f, vpH_ - pageTop())};
+        const float radius = std::min(28.f, banner.h * 0.5f);
+        auto bannerGlass = makeGlassCmd(startCtx, banner, radius, GlassVariant::Regular, {}, bannerClip);
+        bannerGlass.transparency = 1.f - homeAlpha;
+        out.glassMain.push_back(bannerGlass);
+
+        const auto closeR = layout.defaultBrowserClose;
+        const auto closeState = glassPress_.button(startCtx, closeR, startPress_.source == -5);
+        if (closeState.hovered || closeState.pressed) {
+            drawGlassButtonFace(startCtx, out, closeR, closeState, false, bannerClip, {}, homeAlpha);
+        }
+        auto closeInk = startDark ? Vec4::rgba(1.f, 1.f, 1.f, .52f * homeAlpha) : Vec4::rgba(0.f, 0.f, 0.f, .42f * homeAlpha);
+        if (closeState.hovered) closeInk.w = std::min(homeAlpha, closeInk.w * 1.4f);
+        putTextCmd(startCtx, out, "sf:xmark", closeR.center().x + closeState.offset.x,
+                   closeR.center().y + closeState.offset.y, 10.5f, FontWeight::Medium, closeInk, 1, 1, bannerClip);
+
+        if (auto appIcon = currentAppIcon()) {
+            const Rect iconR{banner.x + 44.f, banner.center().y - 17.f, 34.f, 34.f};
+            ImageStyle st;
+            st.layer = ImageLayer::Main;
+            st.radius = 8.f;
+            st.opacity = homeAlpha;
+            st.clipRect = bannerClip;
+            out.drawImage(appIcon, iconR, st);
+        }
+
+        const float textX = banner.x + 88.f;
+        const float firstLineY = banner.center().y - (std::max<size_t>(1, defaultBannerLines_.size()) - 1) * 8.5f;
+        const std::string boldPrefix = settingsStore_.data().effectiveAppName() + ".";
+        const float boldW = renderer.measureTextWidth(boldPrefix, 13.f, FontWeight::Bold);
+        auto ink = primaryInk;
+        ink.w *= homeAlpha;
+        putTextCmd(startCtx, out, boldPrefix, textX, firstLineY, 13.f, FontWeight::Bold, ink, 0, 1, bannerClip);
+        if (!defaultBannerLines_.empty())
+            putTextCmd(startCtx, out, defaultBannerLines_[0], textX + boldW, firstLineY, 13.f, FontWeight::Regular, ink, 0, 1, bannerClip);
+        for (size_t line = 1; line < defaultBannerLines_.size(); ++line)
+            putTextCmd(startCtx, out, defaultBannerLines_[line], textX, firstLineY + line * 17.f,
+                       13.f, FontWeight::Regular, ink, 0, 1, bannerClip);
+
+        const auto ctaR = layout.defaultBrowserBtn;
+        const auto ctaState = glassPress_.button(startCtx, ctaR, startPress_.source == -6, !defaultBrowserPending_);
+        const size_t glassBefore = out.glassMain.size();
+        const size_t textBefore = out.texts.size();
+        drawGlassCapsuleButton(startCtx, out, ctaR, "Set as Default Browser", ctaState, true, false, bannerClip);
+        if (homeAlpha < .999f) {
+            for (size_t gi = glassBefore; gi < out.glassMain.size(); ++gi)
+                out.glassMain[gi].transparency = 1.f - (1.f - out.glassMain[gi].transparency) * homeAlpha;
+            for (size_t ti = textBefore; ti < out.texts.size(); ++ti)
+                out.texts[ti].color.w *= homeAlpha;
+        }
+    }
     if (homeAlpha > 0.002f) {
         Rect editR = startPageEditButtonRect();
         const Vec4 editTranslucent = editR.contains(mouse_)

@@ -3719,24 +3719,41 @@ void macUnregisterOptionFlagsCallback(void* token) {
 } // namespace safarium
 
 @interface SXCppLookUpHighlightView : NSView
+- (instancetype)initWithWordRect:(NSRect)word textLuma:(float)textLuma bgLuma:(float)bgLuma;
 - (instancetype)initWithWordRect:(NSRect)word;
 - (void)setPressProgress:(CGFloat)progress;
 - (void)commit;
 - (void)fadeOutAndRemove;
 @end
 
+// QuartzCore's CAFilter("colorMatrix") validates the exact ObjC struct type encoding name "CAColorMatrix".
+struct CAColorMatrix {
+    float m11, m12, m13, m14, m15;
+    float m21, m22, m23, m24, m25;
+    float m31, m32, m33, m34, m35;
+    float m41, m42, m43, m44, m45;
+};
+
 @implementation SXCppLookUpHighlightView {
     CALayer* _fill;
     CALayer* _rim;
+    CGFloat _pressTint;
+    CGFloat _commitTint;
     BOOL _committed;
     BOOL _removing;
 }
 
 static const CGFloat kSXCppLookUpPressTint = 0.52;
 static const CGFloat kSXCppLookUpCommitTint = 0.75;
+static const CGFloat kSXCppLookUpDarkPressTint = 0.72;
+static const CGFloat kSXCppLookUpDarkCommitTint = 0.98;
 static const CGFloat kSXCppLookUpRimOpacity = 0.30;
 
 - (instancetype)initWithWordRect:(NSRect)word {
+    return [self initWithWordRect:word textLuma:-1.f bgLuma:-1.f];
+}
+
+- (instancetype)initWithWordRect:(NSRect)word textLuma:(float)textLuma bgLuma:(float)bgLuma {
     // Safari's force-click highlight: 3pt horizontal, 1.5pt vertical margins + 4pt rim room.
     NSRect box = NSInsetRect(word, -3.0, -1.5);
     NSRect frame = NSInsetRect(box, -4.0, -4.0);
@@ -3765,12 +3782,67 @@ static const CGFloat kSXCppLookUpRimOpacity = 0.30;
     CGPathRelease(cut);
     CGPathRelease(boxPath);
 
-    _fill = [CALayer layer];
-    _fill.frame = NSRectToCGRect(local);
-    _fill.cornerRadius = radius;
-    _fill.backgroundColor = [NSColor colorWithSRGBRed:1.0 green:1.0 blue:0.0 alpha:1.0].CGColor;
-    _fill.compositingFilter = @"multiplyBlendMode";
-    _fill.opacity = 0.0;
+    _pressTint = kSXCppLookUpPressTint;
+    _commitTint = kSXCppLookUpCommitTint;
+
+    // On dark or mid-tone backgrounds (especially light text on dark pages), multiplyBlendMode
+    // leaves the background dark and tints the text yellow instead of highlighting behind it.
+    // Remap the live backdrop through CABackdropLayer + CAFilter(colorMatrix) so the background
+    // becomes bright Safari yellow and the text renders in crisp dark ink in its exact webfont.
+    const bool useBackdropRemap = (bgLuma >= 0.f && textLuma >= 0.f) &&
+                                  (textLuma > bgLuma + 0.05f || bgLuma < 0.55f);
+    Class backdropCls = useBackdropRemap ? NSClassFromString(@"CABackdropLayer") : Nil;
+    Class caFilterCls = useBackdropRemap ? NSClassFromString(@"CAFilter") : Nil;
+    SEL filterWithType = NSSelectorFromString(@"filterWithType:");
+    if (backdropCls && caFilterCls && [caFilterCls respondsToSelector:filterWithType]) {
+        const float bg = std::clamp(bgLuma, 0.f, 1.f);
+        const float tx = std::clamp(textLuma, 0.f, 1.f);
+        float slope = 0.f, bias = 0.f;
+        if (tx > bg + 0.05f) {
+            const float span = std::max(0.28f, tx - bg);
+            slope = -1.f / span;
+            bias = 1.f - slope * bg;
+        } else {
+            const float span = std::max(0.25f, bg - tx);
+            slope = 1.f / span;
+            bias = -slope * tx;
+        }
+        // Map bg -> Safari Look Up yellow (1.00, 0.94, 0.22), text -> crisp dark ink (0.06, 0.06, 0.04).
+        const float rS = 0.94f * slope, gS = 0.88f * slope, bS = 0.18f * slope;
+        CAColorMatrix m = {
+            0.2126f * rS, 0.7152f * rS, 0.0722f * rS, 0.f, 0.06f + 0.94f * bias,
+            0.2126f * gS, 0.7152f * gS, 0.0722f * gS, 0.f, 0.06f + 0.88f * bias,
+            0.2126f * bS, 0.7152f * bS, 0.0722f * bS, 0.f, 0.04f + 0.18f * bias,
+            0.f,          0.f,          0.f,          1.f, 0.f
+        };
+        id filter = ((id (*)(id, SEL, id))objc_msgSend)(caFilterCls, filterWithType, @"colorMatrix");
+        if (filter) {
+            [filter setValue:[NSValue valueWithBytes:&m objCType:@encode(CAColorMatrix)] forKey:@"inputColorMatrix"];
+            CALayer* bd = [[[backdropCls alloc] init] autorelease];
+            if ([bd respondsToSelector:NSSelectorFromString(@"setWindowServerAware:")]) {
+                [bd setValue:@YES forKey:@"windowServerAware"];
+            }
+            if ([bd respondsToSelector:NSSelectorFromString(@"setScale:")]) {
+                [bd setValue:@1.0 forKey:@"scale"];
+            }
+            bd.frame = NSRectToCGRect(local);
+            bd.cornerRadius = radius;
+            bd.masksToBounds = YES;
+            bd.filters = @[filter];
+            bd.opacity = 0.0;
+            _fill = bd;
+            _pressTint = kSXCppLookUpDarkPressTint;
+            _commitTint = kSXCppLookUpDarkCommitTint;
+        }
+    }
+    if (!_fill) {
+        _fill = [CALayer layer];
+        _fill.frame = NSRectToCGRect(local);
+        _fill.cornerRadius = radius;
+        _fill.backgroundColor = [NSColor colorWithSRGBRed:1.0 green:1.0 blue:0.0 alpha:1.0].CGColor;
+        _fill.compositingFilter = @"multiplyBlendMode";
+        _fill.opacity = 0.0;
+    }
 
     [self.layer addSublayer:_rim];
     [self.layer addSublayer:_fill];
@@ -3789,19 +3861,19 @@ static const CGFloat kSXCppLookUpRimOpacity = 0.30;
         [CATransaction setAnimationTimingFunction:[CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut]];
     }
     _fill.opacity = (float)tint;
-    _rim.shadowOpacity = (float)(kSXCppLookUpRimOpacity * tint / kSXCppLookUpCommitTint);
+    _rim.shadowOpacity = (float)(kSXCppLookUpRimOpacity * tint / _commitTint);
     [CATransaction commit];
 }
 
 - (void)setPressProgress:(CGFloat)progress {
     if (_committed || _removing) return;
-    [self applyTint:kSXCppLookUpPressTint * MAX(0.0, MIN(1.0, progress)) duration:0];
+    [self applyTint:_pressTint * MAX(0.0, MIN(1.0, progress)) duration:0];
 }
 
 - (void)commit {
     if (_committed || _removing) return;
     _committed = YES;
-    [self applyTint:kSXCppLookUpCommitTint duration:0.12];
+    [self applyTint:_commitTint duration:0.12];
 }
 
 - (void)fadeOutAndRemove {
@@ -4244,6 +4316,8 @@ SXCppRevealLinkHighlight* makeRevealLink(NSURL* url, NSRect rect, NSPoint pointe
     BOOL _hitTestPending;
     BOOL _hasRect;
     NSRect _pendingRectInContent;
+    float _pendingTextLuma;
+    float _pendingBgLuma;
     BOOL _committed;
     SXCppLookUpHighlightView* _pressHighlight;
     SXCppRevealLinkHighlight* _pendingReveal;
@@ -4338,6 +4412,8 @@ SXCppRevealLinkHighlight* makeRevealLink(NSURL* url, NSRect rect, NSPoint pointe
                     [del->_pendingReveal release];
                     del->_pendingReveal = [reveal retain];
                     del->_pendingRectInContent = rectInContent;
+                    del->_pendingTextLuma = hit.textLuma;
+                    del->_pendingBgLuma = hit.bgLuma;
                     del->_hasRect = YES;
                     rec.animationController = controller;
                     return;
@@ -4357,6 +4433,8 @@ SXCppRevealLinkHighlight* makeRevealLink(NSURL* url, NSRect rect, NSPoint pointe
                 [del->_pendingReveal release];
                 del->_pendingReveal = nil;
                 del->_pendingRectInContent = rectInContent;
+                del->_pendingTextLuma = hit.textLuma;
+                del->_pendingBgLuma = hit.bgLuma;
                 del->_hasRect = YES;
                 rec.animationController = controller;
             });
@@ -4396,7 +4474,9 @@ SXCppRevealLinkHighlight* makeRevealLink(NSURL* url, NSRect rect, NSPoint pointe
     state.swallowNextMouseUp = false;
     safarium::suppressPageClickForWindow(win, true);
 
-    SXCppLookUpHighlightView* hl = [[SXCppLookUpHighlightView alloc] initWithWordRect:highlightRect];
+    SXCppLookUpHighlightView* hl = [[SXCppLookUpHighlightView alloc] initWithWordRect:highlightRect
+                                                                             textLuma:_pendingTextLuma
+                                                                               bgLuma:_pendingBgLuma];
     [content addSubview:hl positioned:NSWindowAbove relativeTo:nil];
     [_pressHighlight release];
     _pressHighlight = [hl retain];
@@ -4506,7 +4586,8 @@ void macClearLookUpMouseSuppression(uintptr_t hostWindowNumber) {
 
 void macShowLookUp(uintptr_t hostWindowNumber, const std::string& text,
                    float rectX, float rectY, float rectW, float rectH,
-                   float fallbackX, float fallbackY) {
+                   float fallbackX, float fallbackY,
+                   float textLuma, float bgLuma) {
     if (text.empty()) {
         macClearLookUpMouseSuppression(hostWindowNumber);
         return;
@@ -4539,7 +4620,9 @@ void macShowLookUp(uintptr_t hostWindowNumber, const std::string& text,
             NSRect rectInContent = NSMakeRect(rectX,
                                               content.isFlipped ? rectY : (NSHeight(content.bounds) - (rectY + rectH)),
                                               rectW, rectH);
-            SXCppLookUpHighlightView* highlight = [[[SXCppLookUpHighlightView alloc] initWithWordRect:rectInContent] autorelease];
+            SXCppLookUpHighlightView* highlight = [[[SXCppLookUpHighlightView alloc] initWithWordRect:rectInContent
+                                                                                             textLuma:textLuma
+                                                                                               bgLuma:bgLuma] autorelease];
             [content addSubview:highlight positioned:NSWindowAbove relativeTo:nil];
             setActiveLookUpHighlight(highlight);
             [highlight commit];
@@ -4556,7 +4639,8 @@ void macShowLookUp(uintptr_t hostWindowNumber, const std::string& text,
 void macShowLookUpLink(uintptr_t hostWindowNumber, const std::string& linkUrl,
                        const std::string& documentUrl,
                        float rectX, float rectY, float rectW, float rectH,
-                       float pointerX, float pointerY) {
+                       float pointerX, float pointerY,
+                       float textLuma, float bgLuma) {
     if (linkUrl.empty() || rectW <= 1.f || rectH <= 1.f) {
         macClearLookUpMouseSuppression(hostWindowNumber);
         return;
@@ -4593,7 +4677,9 @@ void macShowLookUpLink(uintptr_t hostWindowNumber, const std::string& linkUrl,
         }
 
         gActiveRevealHighlight = [reveal retain];
-        SXCppLookUpHighlightView* hl = [[[SXCppLookUpHighlightView alloc] initWithWordRect:rectInContent] autorelease];
+        SXCppLookUpHighlightView* hl = [[[SXCppLookUpHighlightView alloc] initWithWordRect:rectInContent
+                                                                                  textLuma:textLuma
+                                                                                    bgLuma:bgLuma] autorelease];
         [content addSubview:hl positioned:NSWindowAbove relativeTo:nil];
         setActiveLookUpHighlight(hl);
         [hl commit];

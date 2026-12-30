@@ -47,7 +47,13 @@ private:
         std::optional<ToolbarItem> native;
         std::optional<Extension> extension;
         lg::Rect frame;
-        bool inactive(const BrowserToolbar& toolbar) const;
+        bool matches(const Tile&) const;
+        bool inToolbar(const BrowserToolbar& toolbar) const;
+    };
+    struct TileSlot {
+        Tile tile;
+        lg::Vec2 localCenter{};
+        ToolbarButton::Movement motion;
     };
     enum class Target { none, tile, defaultSet, done, backdrop };
     struct Visual {
@@ -72,7 +78,11 @@ private:
     lg::Rect card_, palette_, defaultStrip_, done_, toolbar_;
     lg::Vec2 pointer_;
     std::vector<Tile> tiles_;
+    std::vector<TileSlot> tileSlots_;
     std::vector<Extension> extensions_;
+    float lastLayoutWidth_ = 0, targetPaletteHeight_ = 0;
+    lg::Animated<float> paletteHeight_{0.f};
+    bool hasPaletteHeight_ = false;
     Press press_;
     lg::TabDrag resistance_;
     GlassDragLift lift_;
@@ -95,9 +105,12 @@ private:
     lg::Vec2 dragCenter() const;
     float paletteOffset_ = 0, paletteContentHeight_ = 0;
 
-    void layout(const lg::ElementContext&, lg::Rect);
+    void layout(const lg::ElementContext&, const BrowserToolbar&, lg::Rect);
+    bool inPalette(const Tile&, const BrowserToolbar&) const;
     bool overToolbar(lg::Vec2) const;
     bool removing() const;
+    bool removalCue() const;
+    lg::Vec2 tileOffset(const Tile&) const;
     void drawLifted(const lg::ElementContext&, lg::DrawList&, lg::Renderer&, const Press&, Visual) const;
     bool pressExtension(BrowserToolbar&);
     void clearPress();

@@ -11571,6 +11571,14 @@ static bool exerciseDescribedEditorVisual(const fs::path& shotDir) {
         })) return fail("Customize Toolbar ignored a dark page in a light window");
         if (!capture("toolbar_dark.png") || label("Home").x < 0 || !bar.customizing)
             return fail("Missing toolbar palette");
+        for (const auto item : {safarium::ToolbarItem::startPage, safarium::ToolbarItem::history,
+                                safarium::ToolbarItem::bookmarks, safarium::ToolbarItem::zoom,
+                                safarium::ToolbarItem::webInspector}) {
+            const std::string sym = "sf:" + safarium::toolbarItemSymbol(item);
+            if (std::none_of(frame.texts.begin(), frame.texts.end(), [&](const auto& t) {
+                return t.tier == 2 && t.text == sym;
+            })) return fail(("Palette symbol diverged from toolbar symbol: " + sym).c_str());
+        }
         auto panel = [&] {
             for (auto& g : frame.glassOverlay)
                 if (g.menuSurface && g.shadowBlur > 20 && g.shapeCount) return g.shapes[0];
@@ -11733,13 +11741,7 @@ static bool exerciseDescribedEditorVisual(const fs::path& shotDir) {
         settle();
         const auto slot = bar.extensions.cell(0).center();
         if (slot.x < 1 || bar.extensions.buttons[0].placeholder) return fail("Extension did not land");
-        point(InputEvent::MouseDown, source);
-        point(InputEvent::MouseMove, freeSpace);
-        settle();
-        if (!idlePaletteIsFlat() || bar.extensions.buttons.size() != 1 || bar.extensions.buttons[0].placeholder)
-            return fail("An inactive extension palette tile started a drag");
-        point(InputEvent::MouseUp, freeSpace);
-        settle();
+        if (label("Example Shield").x >= 0) return fail("Toolbar extension stayed in the palette as inactive");
         point(InputEvent::MouseDown, slot);
         point(InputEvent::MouseMove, freeSpace);
         redraw();
@@ -11747,15 +11749,17 @@ static bool exerciseDescribedEditorVisual(const fs::path& shotDir) {
             captionAlpha("Lite") > 0) return fail("Toolbar pickup lost the bitmap on its first frame");
         settle();
         if (!roundControl(freeSpace, "Example Shield") || !darkDragAt(freeSpace) ||
-            !capture("extension_from_toolbar.png") || !hasShield("extension_from_toolbar.png", freeSpace) ||
-            !hasShield("extension_from_toolbar.png", source))
+            !capture("extension_from_toolbar.png") || !hasShield("extension_from_toolbar.png", freeSpace))
             return fail("Toolbar extension lost its name or artwork");
+        if (hasShield("extension_from_toolbar.png", source))
+            return fail("Toolbar extension kept a duplicate copy in the palette");
         app.onInput(InputEvent::signal(InputEvent::FocusLost));
         redraw();
         if ((shieldCenter() - freeSpace).len() > .1f) return fail("Blur interrupted the return");
         app.onInput(InputEvent::signal(InputEvent::FocusGained));
         settle();
-        if (bar.extensions.buttons.size() != 1 || !idlePaletteIsFlat()) return fail("Blur removed extension");
+        if (bar.extensions.buttons.size() != 1 || !idlePaletteIsFlat() || label("Example Shield").x >= 0)
+            return fail("Blur removed extension or left a palette duplicate");
 
         // Downloads shares a capsule with the neighboring actions in the recording.
         auto capsuleWidth = [&] {
@@ -11818,34 +11822,44 @@ static bool exerciseDescribedEditorVisual(const fs::path& shotDir) {
             !capture("toolbar_gap_closing.png")) return fail("Native group did not slide back as a unit");
         settle();
         point(InputEvent::MouseUp, freeSpace);
+        redraw(.045f);
+        const auto extLanding = shieldCenter();
+        if ((extLanding - freeSpace).len() <= 2 || !capture("extension_to_palette.png") ||
+            !hasShield("extension_to_palette.png", extLanding))
+            return fail("Toolbar extension did not animate landing into the palette");
         settle();
         if (!bar.extensions.buttons.empty() || std::abs(capsuleWidth() - restingWidth) > 1 ||
-            std::abs(drawnShareX() - share.x) > 4 || !capture("toolbar_gap_closed.png"))
-            return fail("Removing an extension left a gap in the toolbar");
+            std::abs(drawnShareX() - share.x) > 4 || label("Example Shield").x < 0 ||
+            !capture("toolbar_gap_closed.png"))
+            return fail("Removing an extension left a gap or missed returning to the palette");
 
-        // The shield is both a standalone control and a movable action. Only the
-        // active palette copy may lift, and its preview must match the final slot.
-        auto paletteItem = [&](std::string_view text) {
+        // The shield is both a standalone control and a movable action. While it
+        // lives in the toolbar it must not appear in the palette until dragged back.
+        auto paletteLimitY = [&] {
+            const float y = label("… or drag the default set into the toolbar.").y;
+            return y > 0 ? y : 1e6f;
+        };
+        auto paletteLabel = [&](std::string_view text) {
+            const float maxY = paletteLimitY();
             for (const auto& t : frame.texts)
-                if (t.tier == 2 && t.text == text) return Vec2{t.x, t.y - 26};
+                if (t.tier == 2 && t.text == text && t.y < maxY) return Vec2{t.x, t.y};
             return Vec2{-1,-1};
         };
-        const auto privacy = paletteItem("Privacy Report");
+        auto paletteItem = [&](std::string_view text) {
+            const auto pt = paletteLabel(text);
+            return pt.x >= 0 ? Vec2{pt.x, pt.y - 26} : Vec2{-1,-1};
+        };
         const auto initialShield = bar.actionButtonFrame(Item::privacyReport).center();
         const auto shieldTarget = share - Vec2{6, 0};
-        if (privacy.x < 0 || initialShield.x <= 0) return fail("Missing privacy shield fixture");
-        point(InputEvent::MouseDown, privacy);
-        point(InputEvent::MouseMove, shieldTarget);
-        settle();
-        if (bar.draggedItem || darkDragAt(shieldTarget) || std::abs(capsuleWidth() - restingWidth) > 1)
-            return fail("An inactive native palette tile started a drag");
-        point(InputEvent::MouseUp, shieldTarget);
+        if (paletteItem("Privacy Report").x >= 0 || initialShield.x <= 0)
+            return fail("Visible Privacy Report should not be shown in the palette");
         point(InputEvent::MouseDown, initialShield);
         point(InputEvent::MouseMove, freeSpace);
         point(InputEvent::MouseUp, freeSpace);
         settle();
-        if (bar.customization->isVisibleInToolbar(Item::privacyReport))
-            return fail("The actual standalone shield could not be removed");
+        const auto privacy = paletteItem("Privacy Report");
+        if (bar.customization->isVisibleInToolbar(Item::privacyReport) || privacy.x < 0)
+            return fail("The actual standalone shield did not return to the palette");
         point(InputEvent::MouseDown, privacy);
         point(InputEvent::MouseMove, shieldTarget);
         redraw(.06f);
@@ -11865,8 +11879,8 @@ static bool exerciseDescribedEditorVisual(const fs::path& shotDir) {
         point(InputEvent::MouseUp, shieldTarget);
         settle();
         if (preview.w < 30 || bar.customization->showsStandalonePrivacyShield() ||
-            bar.actionButtonFrame(Item::privacyReport).x != preview.x)
-            return fail("Privacy Report landed outside the previewed slot");
+            bar.actionButtonFrame(Item::privacyReport).x != preview.x || paletteItem("Privacy Report").x >= 0)
+            return fail("Privacy Report landed outside the previewed slot or remained in the palette");
         point(InputEvent::MouseDown, preview.center());
         point(InputEvent::MouseMove, initialShield);
         settle();
@@ -11879,6 +11893,7 @@ static bool exerciseDescribedEditorVisual(const fs::path& shotDir) {
         const auto downloads = bar.actionButtonFrame(Item::downloads).center();
         const auto originalWidth = capsuleWidth();
         const Vec2 outside{downloads.x - 55, 190};
+        if (paletteLabel("Downloads").x >= 0) return fail("Toolbar Downloads should not appear in the palette");
         point(InputEvent::MouseDown, downloads);
         point(InputEvent::MouseMove, outside);
         redraw();
@@ -11892,43 +11907,45 @@ static bool exerciseDescribedEditorVisual(const fs::path& shotDir) {
         const float between = capsuleWidth();
         settle();
         if (between >= originalWidth || between <= capsuleWidth() || !darkDragAt(outside) ||
-            !roundControl(outside, "Downloads") || label("×").x < 0 ||
-            !capture("downloads_drag.png")) return fail("Missing Downloads label, removal cue or reflow");
-        point(InputEvent::MouseMove, downloads);
-        redraw(.04f);
-        if (label("×").x < 0) return fail("Removal cue blinked off");
-        point(InputEvent::MouseMove, outside);
-        redraw(.025f);
+            !roundControl(outside, "Downloads") || label("×").x >= 0 ||
+            !capture("downloads_drag.png")) return fail("Missing Downloads label or reflow, or unexpected removal badge");
+        const auto downloadsBeforeDrop = paletteLabel("Downloads");
         point(InputEvent::MouseUp, outside);
         redraw(.045f);
-        if (!darkDragAt(outside) || !capture("downloads_remove.png")) return fail("Downloads vanished on release");
+        const auto downloadsMidFlight = paletteLabel("Downloads");
+        if (downloadsMidFlight.x < 0 || (downloadsMidFlight - downloadsBeforeDrop).len() <= 2 ||
+            !capture("downloads_return_to_palette.png"))
+            return fail("Downloads did not animate into its palette slot on drop");
         settle();
-        if (bar.customization->isVisibleInToolbar(Item::downloads) || !idlePaletteIsFlat())
-            return fail("Downloads removal did not finish");
-        if (!glassAt(done, 80)) return fail("Done did not use the shared glass capsule");
-        point(InputEvent::MouseMove, done);
-        point(InputEvent::MouseDown, done);
+        if (bar.customization->isVisibleInToolbar(Item::downloads) || !idlePaletteIsFlat() ||
+            paletteLabel("Downloads").x < 0)
+            return fail("Downloads did not land cleanly in the palette");
+        const auto currentDone = label("Done");
+        if (!glassAt(currentDone, 80)) return fail("Done did not use the shared glass capsule");
+        point(InputEvent::MouseMove, currentDone);
+        point(InputEvent::MouseDown, currentDone);
         app.tick(1.f / 60);
         app.buildDrawList(frame, renderer);
         if (std::none_of(frame.glassOverlay.begin(), frame.glassOverlay.end(), [&](const auto& g) {
-            return g.shapeCount && std::abs(g.shapes[0].cx - done.x) < 1 && g.pressAmount > 0;
+            return g.shapeCount && std::abs(g.shapes[0].cx - currentDone.x) < 1 && g.pressAmount > 0;
         })) return fail("Done did not light up on press");
-        point(InputEvent::MouseMove, {done.x - 95, done.y});
-        point(InputEvent::MouseUp, {done.x - 95, done.y});
+        point(InputEvent::MouseMove, {currentDone.x - 95, currentDone.y});
+        point(InputEvent::MouseUp, {currentDone.x - 95, currentDone.y});
         settle();
         if (!bar.customizing) return fail("Dragging off Done dismissed the panel");
-        point(InputEvent::MouseDown, home);
+        const auto currentHome = label("Home");
+        point(InputEvent::MouseDown, currentHome);
         point(InputEvent::MouseMove, {1100, 26});
         app.onInput(InputEvent::signal(InputEvent::Cancel));
         point(InputEvent::MouseUp, {1100, 26});
         settle();
         if (bar.draggedItem || bar.customization->isVisibleInToolbar(Item::home))
             return fail("A cancelled palette drag committed its preview");
-        click(home);
+        click(label("Home"));
         if (bar.customization->isVisibleInToolbar(Item::home)) return fail("Home changed on click");
         const Vec2 target{1200, 26};
         const auto withoutHome = capsuleWidth();
-        point(InputEvent::MouseDown, home);
+        point(InputEvent::MouseDown, label("Home"));
         point(InputEvent::MouseMove, target);
         redraw(.06f);
         if (capsuleWidth() <= withoutHome || capsuleWidth() >= withoutHome + 36)
@@ -11949,7 +11966,8 @@ static bool exerciseDescribedEditorVisual(const fs::path& shotDir) {
             }))
             return fail("Missing intermediate toolbar landing");
         settle();
-        if (!bar.customization->isVisibleInToolbar(Item::home)) return fail("Home was not added");
+        if (!bar.customization->isVisibleInToolbar(Item::home) || label("Home").x >= 0)
+            return fail("Home was not added or stayed in the palette");
         const auto nav = bar.navigationGroup().frame;
         const Vec2 grab{nav.right() - 8, nav.center().y};
         const Vec2 drop{grab.x + 58, 220};
@@ -11975,7 +11993,8 @@ static bool exerciseDescribedEditorVisual(const fs::path& shotDir) {
         point(InputEvent::MouseMove, drop);
         point(InputEvent::MouseUp, drop);
         settle();
-        if (bar.customization->isVisibleInToolbar(Item::backForward)) return fail("Dropped group was not removed");
+        if (bar.customization->isVisibleInToolbar(Item::backForward) || paletteLabel("Back/Forward").x < 0)
+            return fail("Dropped group was not removed into the palette");
         auto reset = label("… or drag the default set into the toolbar.");
         const Vec2 strip{reset.x + 70, reset.y + 55};
         click(strip);
@@ -11985,7 +12004,9 @@ static bool exerciseDescribedEditorVisual(const fs::path& shotDir) {
         point(InputEvent::MouseUp, target);
         settle();
         if (bar.customization->isVisibleInToolbar(Item::home) ||
-            !bar.customization->isVisibleInToolbar(Item::backForward)) return fail("Toolbar reset failed");
+            !bar.customization->isVisibleInToolbar(Item::backForward) ||
+            paletteLabel("Home").x < 0 || paletteLabel("Back/Forward").x >= 0)
+            return fail("Toolbar reset failed to sync palette items");
         app.setViewport(834, 460);
         app.navigateActiveTab("");
         app.setDarkMode(false, true);
@@ -12047,6 +12068,32 @@ static bool exerciseDescribedEditorVisual(const fs::path& shotDir) {
             return Vec2{-1,-1};
         };
         if (mainText("Reading List").x >= 0) return fail("Empty Start Page showed Reading List samples");
+        auto bannerText = [&](std::string_view text) {
+            for (auto& t : frame.texts) if (t.tier == 1 && t.text == text && t.y > 50) return Vec2{t.x, t.y};
+            return Vec2{-1,-1};
+        };
+        if (bannerText("Set as Default Browser").x >= 0)
+            return fail("Default browser banner showed while already default");
+        app.setDefaultBrowserForTesting(false);
+        settle();
+        const auto defaultBtn = bannerText("Set as Default Browser");
+        const auto defaultClose = bannerText("sf:xmark");
+        const bool hasBannerGlass = std::any_of(frame.glassMain.begin(), frame.glassMain.end(), [](const auto& g) {
+            return g.shapeCount && g.shapes[0].cy > 60 && g.shapes[0].hx > 300;
+        });
+        const bool hasCtaGlass = std::any_of(frame.glassMain.begin(), frame.glassMain.end(), [](const auto& g) {
+            return g.shapeCount && g.shapes[0].cy > 60 && g.tintColor.z > .8f && g.tintColor.w > .5f;
+        });
+        if (defaultBtn.x < 0 || bannerText("Safarium.").x < 0 || defaultClose.x < 0 ||
+            !hasBannerGlass || !hasCtaGlass || !capture("default_browser_banner_light.png"))
+            return fail("Default browser LiquidGlass banner did not render on Start Page");
+        click(defaultClose);
+        settle();
+        if (bannerText("Set as Default Browser").x >= 0 || !app.settingsStore().data().dismissedDefaultBrowserBanner)
+            return fail("Default browser banner close button did not dismiss");
+        app.settingsStore().data().dismissedDefaultBrowserBanner = false;
+        app.setDefaultBrowserForTesting(true);
+        settle();
         {
             auto& prefs = app.settingsStore().data();
             auto& history = app.historyStore();
@@ -12991,6 +13038,44 @@ static int exerciseMacForceLookUpCaret(SafariumApp& app, const fs::path& dir, Re
     if (afterRange.get("ranges").asInt(0) != 1 || afterRange.get("text").asString() != "forget") {
         std::cerr << "[LOOKUP CARET] afterRange=" << afterRange.dump() << '\n';
         return fail("prepareMacForceLookUpAtPoint cleared non-collapsed text selection");
+    }
+
+    // Verify light-on-dark pages report higher textLuma than bgLuma so Look Up highlights behind text.
+    evalJson("(() => { document.body.style.background = '#181818'; document.getElementById('t').style.color = '#d8d8d8'; return true; })()");
+    pump(60);
+    prepDone = false;
+    MacLookUpHit darkHit;
+    app.prepareMacForceLookUpAtPointForTesting(winX, winY, [&](MacLookUpHit hit) {
+        darkHit = std::move(hit);
+        prepDone = true;
+    });
+    const auto prep3Deadline = std::chrono::steady_clock::now() + std::chrono::seconds(4);
+    while (!prepDone && std::chrono::steady_clock::now() < prep3Deadline) pump(10);
+    if (!prepDone || darkHit.term != "unforgettable" || !(darkHit.textLuma > 0.7f && darkHit.bgLuma >= 0.f && darkHit.bgLuma < 0.2f)) {
+        std::cerr << "[LOOKUP CARET] darkHit textLuma=" << darkHit.textLuma << " bgLuma=" << darkHit.bgLuma << '\n';
+        return fail("prepareMacForceLookUpAtPoint did not measure dark-page text and background luminance");
+    }
+
+    // Verify gradient-clipped transparent text (background-clip:text; -webkit-text-fill-color:transparent)
+    // and oklch backgrounds still report light-on-dark luminance instead of falling back to multiply.
+    evalJson(
+        "(() => { document.body.style.background = 'oklch(0.18 0 0)';"
+        " const t = document.getElementById('t');"
+        " t.style.backgroundImage = 'linear-gradient(90deg, #a3a3a3, #ffffff, #a3a3a3)';"
+        " t.style.backgroundClip = 'text'; t.style.webkitBackgroundClip = 'text';"
+        " t.style.color = 'transparent'; t.style.webkitTextFillColor = 'transparent'; return true; })()");
+    pump(60);
+    prepDone = false;
+    MacLookUpHit gradHit;
+    app.prepareMacForceLookUpAtPointForTesting(winX, winY, [&](MacLookUpHit hit) {
+        gradHit = std::move(hit);
+        prepDone = true;
+    });
+    const auto prep4Deadline = std::chrono::steady_clock::now() + std::chrono::seconds(4);
+    while (!prepDone && std::chrono::steady_clock::now() < prep4Deadline) pump(10);
+    if (!prepDone || gradHit.term != "unforgettable" || !(gradHit.textLuma > 0.65f && gradHit.bgLuma >= 0.f && gradHit.bgLuma < 0.25f)) {
+        std::cerr << "[LOOKUP CARET] gradHit textLuma=" << gradHit.textLuma << " bgLuma=" << gradHit.bgLuma << '\n';
+        return fail("prepareMacForceLookUpAtPoint did not measure background-clip:text / oklch dark luminance");
     }
     return 0;
 }

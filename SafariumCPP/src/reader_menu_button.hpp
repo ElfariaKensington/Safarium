@@ -58,7 +58,7 @@ inline void configureReaderMenuItem(
             return true;
         case lg::InputEvent::MouseMove:
             state->pointer = {ev.x, ev.y};
-            return true;
+            return state->pressed;
         case lg::InputEvent::Cancel:
         case lg::InputEvent::FocusLost:
             state->reset();

@@ -3918,6 +3918,42 @@ int main(int argc, char** argv) {
                                       "ContextMenu FocusLost clears Reader button pressed state without activating");
                             }
 
+                            // 7) Hovering onto Show Reader clears any highlight on neighboring rows.
+                            for (bool readerAvail : {true, false}) {
+                                int activations = 0;
+                                auto state = std::make_shared<safarium::ReaderMenuButtonState>();
+                                ContextMenu::Item readerItem;
+                                readerItem.id = 14;
+                                safarium::configureReaderMenuItem(readerItem, false, readerAvail, true, state, [&]() { ++activations; });
+                                ContextMenu::Item hideItem;
+                                hideItem.id = 20;
+                                hideItem.label = "Hide Distracting Items...";
+                                hideItem.height = 30.f;
+
+                                ContextMenu menu;
+                                menu.style.animates = false;
+                                menu.openPopover({400.f, 41.f}, {readerItem, hideItem}, 1000.f, 700.f, 264.f);
+
+                                DrawList initDL = drawReaderMenu(menu, true);
+                                const Rect btnRect = cmdRect(initDL.uiOverlayRects[0]);
+                                const Vec2 hidePt{btnRect.center().x, btnRect.bottom() + 18.f};
+                                menu.input(makePtr(InputEvent::MouseMove, hidePt));
+                                DrawList hoveredHideDL = drawReaderMenu(menu, true);
+                                auto hasRowHighlight = [&](const DrawList& dl) {
+                                    for (const auto& r : dl.uiOverlayRects) {
+                                        if (r.y > btnRect.bottom() && r.w > 100.f && r.h >= 20.f && r.fillColor.w > 0.5f)
+                                            return true;
+                                    }
+                                    return false;
+                                };
+                                check(hasRowHighlight(hoveredHideDL),
+                                      "Hovering Hide Distracting Items highlights that row");
+                                menu.input(makePtr(InputEvent::MouseMove, btnRect.center()));
+                                DrawList hoveredReaderDL = drawReaderMenu(menu, true);
+                                check(!hasRowHighlight(hoveredReaderDL),
+                                      "Moving pointer onto Show Reader clears the previous row highlight");
+                            }
+
                             // 7) KeyDown returns false so keyboard navigation + Return activation still works.
                             {
                                 int activations = 0;

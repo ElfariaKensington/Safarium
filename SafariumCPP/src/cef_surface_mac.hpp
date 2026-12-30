@@ -150,14 +150,17 @@ struct MacLookUpHit {
     std::string linkUrl;
     std::string documentUrl;
     float rectX = 0, rectY = 0, rectW = 0, rectH = 0;
+    float textLuma = -1.f, bgLuma = -1.f;
 };
 void macShowLookUp(uintptr_t hostWindowNumber, const std::string& text,
                    float rectX, float rectY, float rectW, float rectH,
-                   float fallbackX, float fallbackY);
+                   float fallbackX, float fallbackY,
+                   float textLuma = -1.f, float bgLuma = -1.f);
 void macShowLookUpLink(uintptr_t hostWindowNumber, const std::string& linkUrl,
                        const std::string& documentUrl,
                        float rectX, float rectY, float rectW, float rectH,
-                       float pointerX, float pointerY);
+                       float pointerX, float pointerY,
+                       float textLuma = -1.f, float bgLuma = -1.f);
 void macDismissLookUp();
 void macClearLookUpMouseSuppression(uintptr_t hostWindowNumber);
 void macRegisterQuickLookCallback(

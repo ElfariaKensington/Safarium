@@ -1,5 +1,8 @@
 #include "safarium_app.hpp"
 #include "welcome.hpp"
+#ifdef __APPLE__
+#include "external_open_mac.hpp"
+#endif
 #include <algorithm>
 #include <cmath>
 
@@ -716,6 +719,59 @@ bool SafariumApp::handleRecentDetailInput(const InputEvent& ev, RecentDetailStat
     return false;
 }
 
+bool SafariumApp::showsDefaultBrowserBanner() const {
+    return !privateMode_ && !defaultBrowser_ && !settingsStore_.data().dismissedDefaultBrowserBanner;
+}
+
+void SafariumApp::refreshDefaultBrowserStatus() {
+#if defined(__APPLE__) && !defined(SAFARIUM_HEADLESS_TESTS)
+    const bool current = isDefaultBrowser();
+    defaultBrowser_ = current;
+    if (settingsSheetOpen_) settingsUI_.defaultBrowser = current;
+    if (current && settingsStore_.data().dismissedDefaultBrowserBanner) {
+        settingsStore_.data().dismissedDefaultBrowserBanner = false;
+        settingsStore_.save();
+    }
+#endif
+}
+
+void SafariumApp::dismissDefaultBrowserBanner() {
+    settingsStore_.data().dismissedDefaultBrowserBanner = true;
+    settingsStore_.save();
+    if (profile_) {
+        for (auto* w : profile_->browserWindows) {
+            if (w) w->wakeDisplay();
+        }
+    } else {
+        wakeDisplay();
+    }
+}
+
+void SafariumApp::requestSetDefaultBrowserFromStartPage() {
+#ifdef __APPLE__
+    if (defaultBrowserPending_ || defaultBrowser_) return;
+    defaultBrowserPending_ = true;
+    std::weak_ptr<BrowserProfile> weakProfile = profile_;
+    requestDefaultBrowser([weakProfile](std::string) {
+        auto prof = weakProfile.lock();
+        if (!prof) return;
+        const bool nowDefault = isDefaultBrowser();
+        for (auto* w : prof->browserWindows) {
+            if (!w) continue;
+            w->defaultBrowserPending_ = false;
+            w->defaultBrowser_ = nowDefault;
+            w->settingsUI_.defaultBrowser = nowDefault;
+            w->wakeDisplay();
+        }
+        if (auto sw = prof->settingsWindow.lock()) {
+            sw->settingsUI_.defaultBrowserPending = false;
+            sw->settingsUI_.defaultBrowser = nowDefault;
+            sw->wakeDisplay();
+        }
+    });
+#endif
+}
+
 SafariumApp::StartLayout SafariumApp::startLayout(float offsetY) const {
     StartLayout l{};
     const auto pane = contentBounds();
@@ -749,6 +805,49 @@ SafariumApp::StartLayout SafariumApp::startLayout(float offsetY) const {
         }
         const float height = 82.f + 16.f * std::max<size_t>(3, privateMessageLines_.size());
         l.privateBanner = {l.x + (l.width - width) * .5f, y, width, height};
+        y += height + 24.f;
+    } else if (showsDefaultBrowserBanner()) {
+        const float width = std::max(1.f, std::min(824.f, pane.w - 48.f));
+        const float ctaW = rendererRef_
+            ? std::max(162.f, rendererRef_->measureTextWidth("Set as Default Browser", 13.f, FontWeight::Regular) + 28.f)
+            : 164.f;
+        const float textWidth = std::max(120.f, width - 88.f - ctaW - 30.f);
+        const std::string appName = prefs.effectiveAppName();
+        if (defaultBannerLines_.empty() || defaultBannerTextWidth_ != textWidth || defaultBannerAppName_ != appName) {
+            defaultBannerTextWidth_ = textWidth;
+            defaultBannerAppName_ = appName;
+            defaultBannerLines_.clear();
+            const std::string boldPrefix = appName + ".";
+            const std::string body = "Faster performance, increased privacy protection, and optimized battery life. You can change this later in Settings.";
+            if (!rendererRef_) {
+                defaultBannerLines_ = {" Faster performance, increased privacy protection, and optimized battery life. You can",
+                                       "change this later in Settings."};
+            } else {
+                const float boldW = rendererRef_->measureTextWidth(boldPrefix, 13.f, FontWeight::Bold);
+                size_t start = 0;
+                bool firstLine = true;
+                while (start < body.size()) {
+                    const float avail = firstLine ? std::max(40.f, textWidth - boldW) : textWidth;
+                    const std::string lead = firstLine ? " " : "";
+                    auto end = body.find(' ', start);
+                    while (end != std::string::npos) {
+                        const auto next = body.find(' ', end + 1);
+                        const std::string candidate = lead + body.substr(start, next - start);
+                        if (rendererRef_->measureTextWidth(candidate, 13.f, FontWeight::Regular) > avail) break;
+                        end = next;
+                    }
+                    defaultBannerLines_.push_back(lead + body.substr(start, end - start));
+                    firstLine = false;
+                    if (end == std::string::npos) break;
+                    start = end + 1;
+                }
+            }
+        }
+        const float height = std::max(56.f, 22.f + 17.f * std::max<size_t>(2, defaultBannerLines_.size()));
+        const Rect b{pane.x + (pane.w - width) * .5f, y, width, height};
+        l.defaultBrowserBanner = b;
+        l.defaultBrowserClose = {b.x + 12.f, b.center().y - 12.f, 24.f, 24.f};
+        l.defaultBrowserBtn = {b.right() - 14.f - ctaW, b.center().y - 14.f, ctaW, 28.f};
         y += height + 24.f;
     }
     // Drawing, hit testing and scroll limits share the same section positions,
@@ -915,6 +1014,20 @@ bool SafariumApp::startInput(const InputEvent& ev) {
         }
         return true;
     }
+    if (p.source == -5) {
+        if (ev.type == E::MouseUp) {
+            p = {};
+            if (inside && l.defaultBrowserClose.contains(point)) dismissDefaultBrowserBanner();
+        }
+        return true;
+    }
+    if (p.source == -6) {
+        if (ev.type == E::MouseUp) {
+            p = {};
+            if (inside && l.defaultBrowserBtn.contains(point)) requestSetDefaultBrowserFromStartPage();
+        }
+        return true;
+    }
     auto cell = [&](int i) {
         const auto slot = l.tile(i);
         if (i >= int(tileMotion_.size())) return slot;
@@ -1001,6 +1114,12 @@ bool SafariumApp::startInput(const InputEvent& ev) {
     }
     if (!inside || (ev.type != E::MouseDown && ev.type != E::MiddleMouseDown && ev.type != E::ContextMenu))
         return false;
+    if (ev.type == E::MouseDown && l.defaultBrowserBanner.w > 0 && l.defaultBrowserBanner.contains(point)) {
+        p = {};
+        if (l.defaultBrowserClose.contains(point)) p.source = -5;
+        else if (!defaultBrowserPending_ && l.defaultBrowserBtn.contains(point)) p.source = -6;
+        return true;
+    }
     if (const int i = favoriteAtPoint(ev.type == E::MouseDown); i >= 0) {
         p = {};
         if (ev.type == E::ContextMenu) {

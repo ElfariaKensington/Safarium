@@ -3549,7 +3549,7 @@ void BrowserToolbar::drawTab(const ElementContext &c, DrawList &out, Renderer &r
             else if (tab.favicon && !empty)
                 drawToolbarArtwork(c, out, tab.favicon, icon, 1, privateCurrent ? 1.f : 0.f);
             else
-                putTextCmd(c, out, empty ? "sf:magnifyingglass" : "sf:globe", icon.center().x, cy - .5f, 13,
+                putTextCmd(c, out, empty ? "sf:magnifyingglass" : "sf:globe", icon.center().x, empty ? cy : cy - .5f, 13,
                            regular, toolbarInk(c, privateCurrent ? .76f : .51f), 1);
         }
         if (reveal > .001f) drawTabClose(c, out, {ui.close, cy}, down_ == Hit{Part::Close, i} && hover_ == down_,
@@ -3611,7 +3611,7 @@ void BrowserToolbar::drawTab(const ElementContext &c, DrawList &out, Renderer &r
                 drawToolbarArtwork(c, out, tab.favicon, icon, iconAlpha, dark && current ? 1.f : 0.f);
             else
                 putTextCmd(c, out, start ? (current ? "sf:magnifyingglass" : "sf:star") : "sf:globe",
-                           icon.center().x + (tab.address.empty() ? 1.f : 0.f), cy - (tab.address.empty() ? 1.5f : .5f),
+                           icon.center().x + (tab.address.empty() ? 1.f : 0.f), (start && current) ? cy : cy - .5f,
                            13, regular, toolbarInk(c, privateCurrent ? .76f * (1.f - hintAlpha) : (tab.address.empty() ? .5f : .51f * iconAlpha)), 1);
         }
     }
@@ -3786,7 +3786,7 @@ void BrowserToolbar::drawStandaloneAddress(const ElementContext &c, DrawList &ou
             putTextCmd(addressContext, out, addressCompletion.symbolOverride, icon.center().x, cy - .5f,
                        13.5f, FontWeight::Regular, toolbarInk(addressContext, (privateMode ? .76f : .51f) * contentAlpha), 1);
         else
-            putTextCmd(addressContext, out, "sf:magnifyingglass", icon.center().x, cy - .5f,
+            putTextCmd(addressContext, out, "sf:magnifyingglass", icon.center().x, cy,
                        13.5f, FontWeight::Regular, toolbarInk(addressContext, (privateMode ? .76f : .51f) * contentAlpha), 1);
     }
     if (editor) {

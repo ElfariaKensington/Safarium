@@ -61,6 +61,10 @@ void styleFloatingGlass(const ElementContext& c, DrawList& out, size_t first) {
 void CustomizeSheet::open(bool reduced) {
     surface_ = {};
     clearPress();
+    tileSlots_.clear();
+    lastLayoutWidth_ = 0;
+    targetPaletteHeight_ = 0;
+    hasPaletteHeight_ = false;
     paletteOffset_ = 0;
     open_ = true;
     reduced_ = reduced;
@@ -77,11 +81,17 @@ void CustomizeSheet::dismiss(bool immediate) {
 
 void CustomizeSheet::tick(float dt, bool reduced) {
     reduced_ = reduced;
-    if (reduced) reveal_.snap(open_ ? 1.f : 0.f);
-    else reveal_.tick(dt);
+    if (reduced) {
+        reveal_.snap(open_ ? 1.f : 0.f);
+        if (hasPaletteHeight_) paletteHeight_.snap(targetPaletteHeight_);
+    } else {
+        reveal_.tick(dt);
+        paletteHeight_.tick(dt);
+    }
+    for (auto& slot : tileSlots_) slot.motion.tick(dt, reduced);
     if (press_.dragging) {
         if (commandActive()) resistance_.tick(reduced ? 1.f : dt);
-        const bool marked = removing();
+        const bool marked = removalCue();
         if (marked != marked_) {
             marked_ = marked;
             cue_.animateTo(marked ? 1.f : 0.f, {.14f, Animation::timingCurve(0, 0, .58f, 1)}, reduced);
@@ -97,10 +107,13 @@ void CustomizeSheet::tick(float dt, bool reduced) {
     });
 }
 
+bool CustomizeSheet::Tile::matches(const Tile& other) const {
+    if (native) return native == other.native;
+    return extension && other.extension && extension->id == other.extension->id;
+}
+
 bool CustomizeSheet::Press::matches(const Tile& other) const {
-    if (target != Target::tile) return false;
-    if (tile.native) return tile.native == other.native;
-    return tile.extension && other.extension && tile.extension->id == other.extension->id;
+    return target == Target::tile && tile.matches(other);
 }
 
 Vec2 CustomizeSheet::dragCenter() const {
@@ -133,8 +146,9 @@ CustomizeSheet::Visual CustomizeSheet::Release::visual() const {
         return {start.center, lerpf(start.scale, .25f, t), start.lift, start.cue, start.alpha * (1 - t), start.caption};
     // Hand the icon back to its destination only after it reaches the cell.
     constexpr float arrival = .88f;
+    const float u = clampf(t, 0.f, 1.f);
     const float settle = landing == Landing::toolbar
-        ? clampf((t - arrival) / (1 - arrival), 0, 1) : t * t * t;
+        ? clampf((t - arrival) / (1 - arrival), 0.f, 1.f) : u * u * u;
     const float travel = landing == Landing::toolbar ? std::min(1.f, t / arrival) : t;
     if (drag.target == Target::defaultSet && landing == Landing::toolbar)
         return {start.center + (target - start.center) * t, 1, start.lift, 0, start.alpha * (1 - t)};
@@ -171,6 +185,13 @@ void CustomizeSheet::finishDrag(Landing landing) {
     if (!press_.dragging || reduced_) return;
     auto home = press_.origin - press_.offset;
     if (landing == Landing::toolbar) home = {dragCenter().x, toolbar_.center().y};
+    else if (landing == Landing::palette && press_.target == Target::tile) {
+        for (const auto& tile : tiles_) {
+            if (!press_.matches(tile)) continue;
+            home = {tile.frame.center().x, tile.frame.y + 18.f};
+            break;
+        }
+    }
     Release release{press_, draggingVisual(), landing, home};
     if (landing == Landing::remove)
         release.progress.animateTo(1.f, {.16f, Animation::timingCurve(.42f, 0, 1, 1)});
@@ -208,43 +229,101 @@ bool CustomizeSheet::removing() const {
     return card_.contains(pointer_);
 }
 
-void CustomizeSheet::layout(const ElementContext& c, Rect pane) {
+bool CustomizeSheet::removalCue() const {
+    return removing() && (commandActive() || (press_.tile.native && isSpacer(*press_.tile.native)));
+}
+
+bool CustomizeSheet::inPalette(const Tile& tile, const BrowserToolbar& toolbar) const {
+    if (tile.native && isSpacer(*tile.native)) return true;
+    if (press_.dragging && press_.matches(tile)) {
+        if (!press_.fromToolbar) return !overToolbar(pointer_);
+        return !commandActive() && card_.contains(pointer_) && !overToolbar(pointer_);
+    }
+    for (const auto& release : releases_) {
+        if (release.drag.matches(tile)) return release.landing == Landing::palette;
+    }
+    return !tile.inToolbar(toolbar);
+}
+
+Vec2 CustomizeSheet::tileOffset(const Tile& tile) const {
+    for (const auto& slot : tileSlots_) {
+        if (slot.tile.matches(tile)) return slot.motion.offset();
+    }
+    return {};
+}
+
+void CustomizeSheet::layout(const ElementContext& c, const BrowserToolbar& toolbar, Rect pane) {
     toolbar_ = {0, 0, c.vpW, Metrics::kToolbarHeight};
     const float top = std::max(pane.y, toolbar_.bottom());
     const float width = std::clamp(pane.w - 24.f, 0.f, 1432.f);
-    card_ = {pane.x + (pane.w - width) * .5f, top, width, 0};
+    Rect nextCard{pane.x + (pane.w - width) * .5f, top, width, 0};
     extensions_ = extensions ? extensions() : std::vector<Extension>{};
+    const auto previousSlots = std::move(tileSlots_);
+    tileSlots_.clear();
     tiles_.clear();
     const float inset = std::min(24.f, width * .08f);
     const float avail = std::max(1.f, width - 2 * inset);
     const int capacity = std::max(1, int(avail / 92.f));
-    int columns = std::min(capacity, int(std::size(firstItems)));
+    const int columns = std::min(capacity, int(std::size(firstItems)));
+    const bool animateReflow = !reduced_ && std::abs(width - lastLayoutWidth_) < 1.f && !previousSlots.empty();
     int row = 0, col = 0;
+    std::optional<float> revealLocalY;
     auto add = [&](Tile tile) {
+        if (!inPalette(tile, toolbar)) return;
         const int span = tile.native == Item::addressBar ? std::min(4, columns) : 1;
         if (col + span > columns) { ++row; col = 0; }
         const float pitch = avail / columns;
         tile.frame = {col * pitch, row * rowPitch, span * pitch, rowPitch - 4};
         col += span;
+        const Vec2 localCenter{tile.frame.center().x, tile.frame.y + 18.f};
+        TileSlot slot{tile, localCenter, {}};
+        if (animateReflow) {
+            for (const auto& prev : previousSlots) {
+                if (!prev.tile.matches(tile)) continue;
+                if ((localCenter - prev.localCenter).len() > .5f) {
+                    const Vec2 oldVisual = prev.localCenter + prev.motion.offset();
+                    if ((oldVisual - localCenter).len() > .5f)
+                        slot.motion.start(oldVisual - localCenter);
+                } else {
+                    slot.motion = prev.motion;
+                }
+                break;
+            }
+        }
+        const bool returningFromToolbar = (press_.dragging && press_.fromToolbar && press_.matches(tile)) ||
+            std::any_of(releases_.begin(), releases_.end(), [&](const Release& r) {
+                return r.landing == Landing::palette && r.drag.fromToolbar && r.drag.matches(tile);
+            });
+        if (returningFromToolbar) revealLocalY = tile.frame.y;
+        tileSlots_.push_back(std::move(slot));
         tiles_.push_back(std::move(tile));
     };
     for (auto item : firstItems) add({item, {}, {}});
-    // On wide windows keep related groups together. Narrow windows reflow.
-    if (col == columns) {
-        ++row;
-        col = 0;
-        columns = std::min(capacity, int(std::size(secondItems) + 3 + extensions_.size() + 2));
-    }
     for (auto item : secondItems) add({item, {}, {}});
     for (const auto& extension : extensions_) add({{}, extension, {}});
     for (auto item : {Item::flexibleSpace, Item::fixedSpace}) add({item, {}, {}});
 
     paletteContentHeight_ = (row + 1) * rowPitch;
+    if (!hasPaletteHeight_ || reduced_ || std::abs(width - lastLayoutWidth_) >= 1.f) {
+        targetPaletteHeight_ = paletteContentHeight_;
+        paletteHeight_.snap(paletteContentHeight_);
+        hasPaletteHeight_ = true;
+    } else if (std::abs(targetPaletteHeight_ - paletteContentHeight_) > .5f) {
+        targetPaletteHeight_ = paletteContentHeight_;
+        paletteHeight_.animateTo(paletteContentHeight_, {.18f, Animation::easeOut()}, reduced_);
+    }
+    lastLayoutWidth_ = width;
     const float availableHeight = std::max(0.f, pane.bottom() - top - 12);
-    card_.h = std::min(availableHeight, 236.f + paletteContentHeight_);
-    const float tighten = std::clamp(236.f + paletteContentHeight_ - card_.h, 0.f, 50.f);
+    nextCard.h = std::min(availableHeight, 236.f + paletteHeight_.value());
+    card_ = nextCard;
+    const float tighten = std::clamp(236.f + paletteHeight_.value() - card_.h, 0.f, 50.f);
     palette_ = {card_.x + inset, top + 45.f - tighten * .16f, avail,
                 std::max(0.f, card_.h - 236.f + tighten)};
+    if (revealLocalY && palette_.h > 1.f) {
+        if (*revealLocalY < paletteOffset_) paletteOffset_ = *revealLocalY;
+        else if (*revealLocalY + rowPitch - 4 > paletteOffset_ + palette_.h)
+            paletteOffset_ = *revealLocalY + rowPitch - 4 - palette_.h;
+    }
     paletteOffset_ = clampf(paletteOffset_, 0.f, std::max(0.f, paletteContentHeight_ - palette_.h));
     for (auto& tile : tiles_) {
         tile.frame.x += palette_.x;
@@ -260,7 +339,7 @@ void CustomizeSheet::applyReset(BrowserToolbar& toolbar) {
     if (onChanged) onChanged();
 }
 
-bool CustomizeSheet::Tile::inactive(const BrowserToolbar& toolbar) const {
+bool CustomizeSheet::Tile::inToolbar(const BrowserToolbar& toolbar) const {
     if (native) return !isSpacer(*native) && toolbar.customization &&
                        toolbar.customization->isVisibleInToolbar(*native);
     return extension && extension->visible;
@@ -331,12 +410,12 @@ bool CustomizeSheet::input(const InputEvent& event, BrowserToolbar& toolbar) {
             press_.offset = pointer_ - defaultStrip_.center();
         } else if (palette_.contains(pointer_)) {
             for (const auto& tile : tiles_) {
-                if (tile.frame.contains(pointer_)) {
-                    // Consume the press so the sheet cannot start a background drag either.
-                    if (tile.inactive(toolbar)) return true;
+                const auto off = tileOffset(tile);
+                const Rect visual{tile.frame.x + off.x, tile.frame.y + off.y, tile.frame.w, tile.frame.h};
+                if (visual.contains(pointer_)) {
                     press_.target = Target::tile;
                     press_.tile = tile;
-                    press_.offset = pointer_ - Vec2{tile.frame.center().x, tile.frame.y + 18.f};
+                    press_.offset = pointer_ - Vec2{visual.center().x, visual.y + 18.f};
                     break;
                 }
             }
@@ -408,8 +487,10 @@ bool CustomizeSheet::input(const InputEvent& event, BrowserToolbar& toolbar) {
         }
         const bool drop = pressed.dragging && overToolbar(pointer_);
         const bool remove = pressed.dragging && removing();
+        const bool returnToPalette = remove && !commandActive() &&
+            !(pressed.tile.native && isSpacer(*pressed.tile.native));
         const auto destinationKind = drop || pressed.fromToolbar ? Landing::toolbar : Landing::palette;
-        finishDrag(remove ? Landing::remove : destinationKind);
+        finishDrag(returnToPalette ? Landing::palette : remove ? Landing::remove : destinationKind);
         if (pressed.target == Target::done && done_.contains(pointer_)) dismiss();
         else if (pressed.target == Target::backdrop && !card_.contains(pointer_) && !toolbar_.contains(pointer_)) dismiss();
         else if (pressed.target == Target::defaultSet && drop) applyReset(toolbar);
@@ -481,13 +562,28 @@ void CustomizeSheet::drawTile(const ElementContext& c, DrawList& out, Renderer& 
         if (button.buttons.size() == 1) button.frame.w = button.frame.h;
         button.frame.x = cx - button.frame.w / 2;
         button.frame.y = cy - button.frame.h / 2;
-        for (auto& part : button.buttons) {
+        for (size_t i = 0; i < button.buttons.size(); ++i) {
+            auto& part = button.buttons[i];
             part.movement = {};
             part.placeholder = false;
-            part.landingOpacity = 1;
+            part.landingOpacity = tile.native == Item::sidebar && i > 0 ? lift : 1.f;
         }
         DrawList foreground;
         button.draw(c, foreground);
+        for (auto& glass : foreground.glassMain) {
+            glass.transparency = 1 - lift;
+            glass.shadowAlpha *= lift;
+        }
+        if (lift < 1) {
+            const float opacity = alpha * (1 - lift);
+            const float paletteW = tile.native == Item::backForward ? 66.f : 34.f;
+            const float pw = std::min(lerpf(paletteW, button.frame.w, lift), r.w - 2);
+            const float ph = lerpf(33.f, button.frame.h, lift);
+            const Rect flat{cx - pw / 2, cy - ph / 2, pw, ph};
+            const auto face = c.darkMode ? Vec4::hex(0x121213, .84f * opacity) : Vec4::hex(0xffffff, .90f * opacity);
+            out.uiOverlayRects.push_back(makeRectCmd(c, flat, ph / 2, face, ink(c.darkMode, .055f * opacity), .5f,
+                                                     {}, 0, 0, clip));
+        }
         out.glassOverlay.insert(out.glassOverlay.end(), foreground.glassMain.begin(), foreground.glassMain.end());
         const auto firstRect = out.uiOverlayRects.size();
         out.uiOverlayRects.insert(out.uiOverlayRects.end(), foreground.uiMainRects.begin(), foreground.uiMainRects.end());
@@ -500,12 +596,11 @@ void CustomizeSheet::drawTile(const ElementContext& c, DrawList& out, Renderer& 
             text.tier = 2;
             out.texts.push_back(std::move(text));
         }
-    } else if (tile.native == Item::backForward || tile.native == Item::zoom) {
+    } else if (tile.native == Item::backForward) {
         const auto b = pill(66);
         out.uiOverlayRects.push_back(makeRectCmd(c, {cx, cy-9, 1, 18}, 0, ink(c.darkMode, .32f*alpha), {}, 0, {}, 0, 0, clip));
-        const bool zoom = tile.native == Item::zoom;
-        glyph(zoom ? "A" : "sf:chevron.left", cx - b.w / 4, zoom ? 11 : 14);
-        glyph(zoom ? "A" : "sf:chevron.right", cx + b.w / 4, 14);
+        glyph("sf:chevron.left", cx - b.w / 4, 14);
+        glyph("sf:chevron.right", cx + b.w / 4, 14);
     } else if (tile.native == Item::addressBar) {
         const auto b = pill(addressWidth, compact ? 33 : 29);
         const bool split = b.w >= 260;
@@ -535,11 +630,7 @@ void CustomizeSheet::drawTile(const ElementContext& c, DrawList& out, Renderer& 
             style.clipRect = clip;
             out.drawImage(tile.extension->icon, {cx - 9, cy - 9, 18, 18}, style);
         } else {
-            std::string symbol = tile.native ? toolbarItemSymbol(*tile.native) : "puzzlepiece.extension.fill";
-            if (tile.native == Item::history) symbol = "clock";
-            if (tile.native == Item::bookmarks) symbol = "star";
-            if (tile.native == Item::webInspector) symbol = "info.circle";
-            if (tile.native == Item::startPage) symbol = "circle.grid.3x3.fill";
+            const std::string symbol = tile.native ? toolbarItemSymbol(*tile.native) : "puzzlepiece.extension.fill";
             glyph("sf:" + symbol, cx, 16);
         }
     }
@@ -598,7 +689,7 @@ void CustomizeSheet::drawDefault(const ElementContext& c, DrawList& out, Rendere
 void CustomizeSheet::draw(const ElementContext& c, DrawList& out, Renderer& renderer,
                           BrowserToolbar& toolbar, Rect pane) {
     if (!isOpen()) return;
-    layout(c, pane);
+    layout(c, toolbar, pane);
     if (card_.w <= 0 || card_.h <= 0) return;
 
     // A pivot 12 / .025 points above the top combines the Swift sheet's
@@ -631,34 +722,28 @@ void CustomizeSheet::draw(const ElementContext& c, DrawList& out, Renderer& rend
         // Only Done and lifted controls refract the finished sheet.
         const DrawList::ScopedOverlayGroup controls(out, DrawList::OverlayLayer::Panel);
         for (const auto& tile : tiles_) {
-            if (tile.frame.bottom() <= palette_.y || tile.frame.y >= palette_.bottom()) continue;
-            bool visible = tile.inactive(toolbar);
-            // Lifting a toolbar item makes its palette copy available immediately.
-            // Carry that brightness into either removal or a return to the toolbar.
-            float opacity = 1;
-            if (press_.dragging && press_.matches(tile)) {
-                if (!press_.fromToolbar) continue;
-                if (visible && !(tile.native && isSpacer(*tile.native))) {
-                    opacity = lerpf(.41f, 1.f, draggingVisual().lift);
-                    visible = false;
-                }
-            }
+            float opacity = 1.f;
             for (auto& release : releases_) {
                 if (!release.drag.matches(tile)) continue;
                 if (release.landing == Landing::palette) {
-                    release.target = {tile.frame.center().x, tile.frame.y + 18};
-                    opacity = 0;
-                } else if (!release.drag.fromToolbar) opacity = release.progress.value();
-                else if (!(tile.native && isSpacer(*tile.native))) {
-                    const float start = lerpf(.41f, 1.f, release.start.lift);
-                    opacity = lerpf(start, visible ? .41f : 1.f, release.progress.value());
-                    visible = false;
+                    release.target = {tile.frame.center().x, tile.frame.y + 18.f};
+                    opacity = 0.f;
+                } else if (!release.drag.fromToolbar && tile.native && isSpacer(*tile.native)) {
+                    opacity = release.progress.value();
                 }
             }
-            if (opacity <= 0) continue;
+            if (press_.dragging && press_.matches(tile) &&
+                !(press_.fromToolbar && tile.native && isSpacer(*tile.native)))
+                continue;
+            if (opacity <= 0.f) continue;
+            Tile drawn = tile;
+            const auto off = tileOffset(tile);
+            drawn.frame.x += off.x;
+            drawn.frame.y += off.y;
+            if (drawn.frame.bottom() <= palette_.y || drawn.frame.y >= palette_.bottom()) continue;
             std::optional<ScopedPopoverTransform> fade;
-            if (opacity < 1) fade.emplace(out, PopoverTransform{{}, 1, opacity});
-            drawTile(c, out, renderer, tile, visible, clipOf(palette_));
+            if (opacity < 1.f) fade.emplace(out, PopoverTransform{{}, 1, opacity});
+            drawTile(c, out, renderer, drawn, false, clipOf(palette_));
         }
         if (paletteContentHeight_ > palette_.h && palette_.h > 1) {
             float thumbHeight = std::max(20.0f, palette_.h * palette_.h / paletteContentHeight_);

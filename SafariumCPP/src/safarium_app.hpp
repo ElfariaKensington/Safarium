@@ -398,6 +398,7 @@ public:
     bool hasTabThumbnail(int index) const { return static_cast<bool>(tabThumbnailImage(index)); }
     void clearThumbnailMemoryCache() { activeThumbnailCache().clearMemory(); }
     void setDarkMode(bool dark, bool snap = false);
+    void setDefaultBrowserForTesting(bool isDefault) { defaultBrowser_ = isDefault; }
     void setSidebarOpen(bool open, bool snap = false);
     void setSidebarMode(SidebarMode mode) { sidebarMode_ = mode; }
     void setTabOverviewOpen(bool open, bool snap = false);
@@ -1405,8 +1406,18 @@ private:
     float wallpaperOffset_ = 0;
     mutable float privateMessageWidth_ = 0;
     mutable std::vector<std::string> privateMessageLines_;
+    bool defaultBrowser_ = true;
+    bool defaultBrowserPending_ = false;
+    mutable float defaultBannerTextWidth_ = 0;
+    mutable std::string defaultBannerAppName_;
+    mutable std::vector<std::string> defaultBannerLines_;
+    bool showsDefaultBrowserBanner() const;
+    void refreshDefaultBrowserStatus();
+    void requestSetDefaultBrowserFromStartPage();
+    void dismissDefaultBrowserBanner();
     struct StartLayout {
         lg::Rect privateBanner{};
+        lg::Rect defaultBrowserBanner{}, defaultBrowserClose{}, defaultBrowserBtn{};
         float x = 0, width = 0, top = 0, favoritesY = 0, recentY = 0, closedY = 0, privacyY = 0;
         float favoritesBottom = 0, readingY = 0, suggestionsY = 0, bottom = 0;
         int suggestionCount = 0;
