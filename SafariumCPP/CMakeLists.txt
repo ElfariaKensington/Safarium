@@ -23,7 +23,7 @@ if(SAFARIUM_LIQUIDGLASS_DIR)
         OUTPUT_VARIABLE _lg_head OUTPUT_STRIP_TRAILING_WHITESPACE RESULT_VARIABLE _lg_result)
     if(_lg_result EQUAL 0 AND _lg_head STREQUAL SAFARIUM_LIQUIDGLASS_REVISION)
         execute_process(COMMAND "${GIT_EXECUTABLE}" --no-optional-locks -C "${SAFARIUM_LIQUIDGLASS_DIR}"
-            status --porcelain -- src CMakeLists.txt
+            status --porcelain -- src tests CMakeLists.txt
             OUTPUT_VARIABLE _lg_changes RESULT_VARIABLE _lg_result)
         if(_lg_result EQUAL 0 AND NOT _lg_changes)
             set(_lg_checkout "${SAFARIUM_LIQUIDGLASS_DIR}")
@@ -206,7 +206,7 @@ endif()
 target_sources(SafariumCPP PRIVATE src/main.cpp ${SAFARIUM_RUNTIME_SOURCES})
 
 target_include_directories(SafariumCPP PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src" "${BROWSER_CORE}" "${CMAKE_CURRENT_BINARY_DIR}")
-target_link_libraries(SafariumCPP PRIVATE LiquidGlass)
+target_link_libraries(SafariumCPP PRIVATE SafariumGlass)
 
 # Opt in while the Windows Swift port is being developed. The existing CEF
 # bootstrap and LiquidGlass host remain responsible for the native window.
@@ -570,7 +570,7 @@ if(BUILD_TESTING)
         target_sources(SafariumTabTests PRIVATE src/page_translate_mac.mm)
     endif()
     target_include_directories(SafariumTabTests PRIVATE src "${BROWSER_CORE}" "${CMAKE_CURRENT_BINARY_DIR}")
-    target_link_libraries(SafariumTabTests PRIVATE LiquidGlass)
+    target_link_libraries(SafariumTabTests PRIVATE SafariumGlass)
     if(WIN32)
         target_compile_definitions(SafariumTabTests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
         target_link_libraries(SafariumTabTests PRIVATE bcrypt)
@@ -661,7 +661,7 @@ if(BUILD_TESTING)
                 COMMAND ${CMAKE_COMMAND} -E copy_if_different "${SAFARIUM_SHADER_FILE}"
                     "$<TARGET_FILE_DIR:SafariumLiveTabTests>/"
                 VERBATIM)
-            target_link_libraries(SafariumLiveTabTests PRIVATE LiquidGlass SQLite3::SQLite3 "${_safarium_cef_wrapper_target}"
+            target_link_libraries(SafariumLiveTabTests PRIVATE SafariumGlass SQLite3::SQLite3 "${_safarium_cef_wrapper_target}"
                 "-framework Security" "-framework CoreImage" "-framework ImageIO" "-framework IOSurface" "-framework ApplicationServices" "-weak_framework ScreenCaptureKit")
             # Use Chromium's test mode so CTest owns the timeout on a busy build host.
             add_test(NAME SafariumToolbarDragTests COMMAND SafariumLiveTabTests --toolbar-drags)
