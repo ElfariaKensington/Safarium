@@ -19,7 +19,6 @@
 #if defined(__APPLE__)
 #include <dispatch/dispatch.h>
 #include "cef_surface_mac.hpp"
-#include "web_popup_mac.hpp"
 #include "external_open_mac.hpp"
 #include "extension_runtime_mac.hpp"
 #include "include/cef_client.h"
@@ -3148,12 +3147,6 @@ public:
             liveClients.erase(this);
         }
 #ifdef __APPLE__
-        auto popups = std::move(webPopups_);
-        if (popups) {
-            auto browsers = std::move(*popups);
-            popups.reset();
-            for (auto& popup : browsers) popup->GetHost()->CloseBrowser(true);
-        }
         extensions::registerBrowser(browser->GetIdentifier(), false);
         snapshotObserverReg_ = nullptr;
         if (nativeContainer_) {
@@ -3221,7 +3214,7 @@ public:
                        CefBrowserSettings& settings,
                        CefRefPtr<CefDictionaryValue>& extra_info,
                        bool* no_javascript_access) override {
-        if (detached_.load(std::memory_order_acquire)) return true;
+        // Always block raw Chromium popup windows; open user-gesture http(s) links in a real new tab (or fallback in-place).
         bool allowed = user_gesture;
         if (!allowed) {
             auto& cfg = engineConfig();
@@ -3229,24 +3222,6 @@ public:
             const auto origin = frame ? frame->GetURL().ToString() : currentHost_;
             allowed = !cfg.settings.siteSettingsForHost(origin).popUpBlocker;
         }
-#ifdef __APPLE__
-        // Keep Chromium's original browsing context for window.open, including
-        // blank windows that receive the authorization URL after creation.
-        if (allowed && browser && target_disposition == CEF_WOD_NEW_POPUP) {
-            const auto url = target_url.ToString();
-            if (user_gesture && !url.empty() && handleAppLink(url)) return true;
-            if (!url.empty() && url != "about:blank" &&
-                (!isSafeNavigableUrl(url) || !(url.starts_with("https://") || url.starts_with("http://"))))
-                return true;
-            if (auto snap = sx::privacy::SXPrivacyEngine::Shared().Snapshot()) {
-                extra_info = CefDictionaryValue::Create();
-                populatePrivacyExtraInfo(extra_info, *snap, private_);
-            }
-            if (!webPopups_) webPopups_ = std::make_shared<WebPopups>();
-            client = createWebPopup(windowInfo, popupFeatures, webPopups_, outstandingBrowsers);
-            return false;
-        }
-#endif
         if (allowed && browser && !target_url.empty()) {
             std::string u = target_url.ToString();
             if (user_gesture && handleAppLink(u)) return true;
@@ -5262,11 +5237,8 @@ public:
         case CEF_WOD_NEW_FOREGROUND_TAB:
             where = OpenDisposition::Foreground;
             break;
-        case CEF_WOD_NEW_POPUP:
-#ifdef __APPLE__
-            return false; // Continue to OnBeforePopup.
-#endif
         case CEF_WOD_NEW_WINDOW:
+        case CEF_WOD_NEW_POPUP:
             where = OpenDisposition::Window;
             break;
         case CEF_WOD_OFF_THE_RECORD:
@@ -5771,9 +5743,6 @@ private:
     std::string activePipFrameId_;
     bool pipActive_ = false;
     std::atomic<bool> editableFocused_{false};
-#ifdef __APPLE__
-    std::shared_ptr<WebPopups> webPopups_;
-#endif
     std::atomic<bool> detached_{false};
     std::atomic<uint32_t> currentDragOp_{lg::DragOperation::None};
     bool closed_ = false;

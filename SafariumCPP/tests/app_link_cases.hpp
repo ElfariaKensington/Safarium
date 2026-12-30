@@ -56,28 +56,6 @@ inline int exerciseAppLinks(SafariumApp& app, lg::Renderer& renderer, const std:
     app.navigateActiveTab(source);
     if (!waitFor([&] { return unchanged() && bar.tabs.front().title == "Local test"; }))
         return fail("Could not load source page");
-#ifdef __APPLE__
-    // OAuth providers often open a blank window before assigning the sign-in URL.
-    Json args;
-    args["userGesture"] = true;
-    args["expression"] = R"JS((() => {
-        const child = window.open('', 'signin', 'popup,width=440,height=500');
-        if (!child) { document.title = 'blocked'; return; }
-        child.location = '/index.html?signin';
-        const timer = setInterval(() => {
-            if (child.closed) {
-                clearInterval(timer);
-                document.title = 'popup closed';
-            } else if (child.location.search === '?signin' && child.document.readyState === 'complete') {
-                if (child.opener === window && child.innerWidth === 440 && child.innerHeight === 500)
-                    child.close();
-            }
-        }, 25);
-    })())JS";
-    app.activeWebSlotForTesting().tab->requestPageInfo("Runtime.evaluate", args, [](Json) {});
-    if (!waitFor([&] { return unchanged() && bar.tabs.front().title == "popup closed"; }))
-        return fail("Sign-in popup lost its opener, size or close behavior");
-#endif
     app.executeActiveTabJs("window.originalDocument = true; location.href = '/app-link'");
     if (!waitFor(prompt)) return fail("Server redirect did not ask before opening the app");
     for (const auto& item : frame.texts)
