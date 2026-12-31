@@ -14,7 +14,8 @@ string(REPLACE "LiquidGlass" "SafariumGlass" source_text "${source_text}")
 file(CONFIGURE OUTPUT "${_glass_dir}/CMakeLists.txt" CONTENT "@source_text@" @ONLY)
 file(GLOB _glass_files RELATIVE "${LG_SOURCE_DIR}" "${LG_SOURCE_DIR}/src/*")
 foreach(source IN LISTS _glass_files)
-    if(APPLE AND source STREQUAL "src/platform_macos.mm")
+    if((APPLE AND source STREQUAL "src/platform_macos.mm") OR
+       (UNIX AND NOT APPLE AND source STREQUAL "src/renderer_gl.cpp"))
         continue()
     endif()
     if(NOT source MATCHES "/(control_elements|presentation)[.]inl$" AND NOT source STREQUAL "src/elements.hpp")
@@ -51,6 +52,14 @@ if(APPLE)
             } else if (event.type == NSEventTypeMouseMoved && NSEvent.pressedMouseButtons == 0) {]=])
     string(REPLACE "// Keep our click-through behavior on the actual first responder.\n" "" source_text "${source_text}")
     file(CONFIGURE OUTPUT "${_glass_dir}/src/platform_macos.mm" CONTENT "@source_text@" @ONLY)
+elseif(UNIX)
+    # Match the D3D11 width estimate for layout before renderer initialization.
+    # init() clears the metrics cache before loading the actual FreeType faces.
+    file(READ "${LG_SOURCE_DIR}/src/renderer_gl.cpp" source_text)
+    safarium_glass_setting([=[        return impl_->getOrRasterizeText(text, sizePt, weight).advancePt;]=]
+[=[        if (!impl_->ftLib) return float(text.size()) * sizePt * 0.52f;
+        return impl_->getOrRasterizeText(text, sizePt, weight).advancePt;]=])
+    file(CONFIGURE OUTPUT "${_glass_dir}/src/renderer_gl.cpp" CONTENT "@source_text@" @ONLY)
 endif()
 
 file(READ "${LG_SOURCE_DIR}/src/control_elements.inl" source_text)
