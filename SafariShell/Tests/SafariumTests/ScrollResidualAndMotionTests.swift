@@ -56,23 +56,46 @@ final class ScrollResidualAndMotionTests: HermeticTestCase {
         XCTAssertTrue(sheet.isHidden, "dismiss must be immediate under Reduce Motion")
     }
 
-    func testFastScrollSkipsNearIdenticalCardsButResamplesOnSettleAndUndock() throws {
+    // Evaluate the detector and its scheduler together so scroll input and
+    // observed header state have the same lifetime as in the renderer.
+    private func fixedHeaderDetectorScript() throws -> String {
         let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
             .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
         let source = try String(contentsOf: root.appendingPathComponent("BrowserCore/src/SXHelperMain.mm"), encoding: .utf8)
         let detector = try XCTUnwrap(source.range(of: "function installReadOnlyFixedHeaderDetector()"))
         let start = try XCTUnwrap(source.range(of: "let lastKey = '';", range: detector.upperBound..<source.endIndex))
-        let end = try XCTUnwrap(source.range(of: "let rafPending = false;", range: start.upperBound..<source.endIndex))
+        let end = try XCTUnwrap(source.range(of: "function scheduleMutationProbe()", range: start.upperBound..<source.endIndex))
+        return """
+            class MutationObserver { observe() {} disconnect() {} }
+            const performance = {now: () => now};
+            const sxTopInset = {px: 0, isScrolling: () => true, noteScroll() {}};
+            const document = {body: {}, documentElement: {clientWidth: 908}};
+            function sxComposedParent(node) { return node.parentElement; }
+            function getComputedStyle(node) {
+                return {position: 'fixed', opacity: '1', backgroundImage: 'none',
+                        backgroundColor: node === bar ? 'rgb(20,20,20)' : 'rgb(255,255,255)'};
+            }
+            const window = {scrollY: 0, devicePixelRatio: 2, addEventListener() {}, getComputedStyle};
+            const bar = {
+                getRootNode: () => document,
+                getBoundingClientRect() {
+                    const width = document.documentElement.clientWidth;
+                    return {left: 0, right: width, width, top: 0, bottom: 48, height: 48};
+                }
+            };
+            \(source[start.lowerBound..<end.lowerBound])
+            """
+    }
+
+    func testFastScrollSkipsNearIdenticalCardsButResamplesOnSettleAndUndock() throws {
         let ctx = try XCTUnwrap(JSContext())
         ctx.evaluateScript("""
             var now = 0, calls = 0, reports = [], color = 255, docked = false;
-            const performance = { now: () => now }, sxTopInset = { px: 0 };
-            const window = { scrollY: 100, getComputedStyle: () => ({backgroundColor:'rgb(255,255,255)'}) };
-            const bar = {};
-            const document = {body:{}, documentElement:{}, elementsFromPoint: () => docked ? [bar] : []};
             function reportPageBg(r,g,b,edge) { if (edge) reports.push(Math.round(r*255)); }
-            \(source[start.lowerBound..<end.lowerBound])
-            isQualifyingFixedBar = () => [20,20,20,1];
+            \(try fixedHeaderDetectorScript())
+            window.scrollY = 100;
+            document.elementsFromPoint = () => docked ? [bar] : [];
+            Object.defineProperty(bar, 'isConnected', {get: () => docked});
             probeEdgeContentColor = () => { calls++; return [color,color,color]; };
             probeFixedHeader(false);
             color = 244;
@@ -88,25 +111,20 @@ final class ScrollResidualAndMotionTests: HermeticTestCase {
     }
 
     func testOffscreenDrawerDoesNotUndockHeaderWhenSidebarNarrowsViewport() throws {
-        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
-            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
-        let source = try String(contentsOf: root.appendingPathComponent("BrowserCore/src/SXHelperMain.mm"), encoding: .utf8)
-        let detector = try XCTUnwrap(source.range(of: "function installReadOnlyFixedHeaderDetector()"))
-        let start = try XCTUnwrap(source.range(of: "let lastKey = '';", range: detector.upperBound..<source.endIndex))
-        let end = try XCTUnwrap(source.range(of: "let rafPending = false;", range: start.upperBound..<source.endIndex))
         let ctx = try XCTUnwrap(JSContext())
         ctx.evaluateScript("""
-            const reported = [], bar = {}, sxTopInset = {px: 0}, performance = {now: () => 0};
+            const reported = [], now = 0;
+            \(try fixedHeaderDetectorScript())
             let left = -240;
             const drawer = {tagName:'DIV', getBoundingClientRect: () =>
                 ({left, right:left+240, top:-120, bottom:848, width:240, height:968})};
-            const window = {scrollY:0, getComputedStyle: () => ({backgroundColor:'rgb(255, 255, 255)'})};
-            const document = {body:{},documentElement:{clientWidth:908},
-                elementsFromPoint: x => x < 50 ? [drawer,bar] : [bar]};
+            // A shadow hit can include the drawer even when it is offscreen.
+            document.elementsFromPoint = () => [drawer, bar];
             function reportFixedHeader(active) { reported.push(active); }
-            \(source[start.lowerBound..<end.lowerBound])
-            isQualifyingFixedBar = node => node === bar ? [15,15,15,1] : null;
             probeFixedHeader(false);
+            document.documentElement.clientWidth = 460;
+            probeFixedHeader(false);
+            if (reported.join(',') !== 'true') throw Error('offscreen drawer obscured the header');
             left = 0; probeFixedHeader(false);
             left = -240; probeFixedHeader(true);
         """)
@@ -200,26 +218,16 @@ final class ScrollResidualAndMotionTests: HermeticTestCase {
     }
 
     func testHeaderProbeCoalescesViewportEventsAndRechecksAfterPinch() throws {
-        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
-            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
-        let source = try String(contentsOf: root.appendingPathComponent("BrowserCore/src/SXHelperMain.mm"), encoding: .utf8)
-        let start = try XCTUnwrap(source.range(of: "let rafPending = false;\n          let scrollSettleTimer"))
-        let end = try XCTUnwrap(source.range(of: "function scheduleMutationProbe()", range: start.upperBound..<source.endIndex))
         let ctx = try XCTUnwrap(JSContext())
         ctx.evaluateScript("""
             var now = 0, frames = [], probes = [], timer, zoom = false;
-            var lastKey = '', lastPageBgKey = '', lastEdgeKey = '';
-            const window = { devicePixelRatio: 2 };
-            const performance = { now: () => now };
-            const sxTopInset = { isScrolling: () => true, noteScroll: () => {} };
+            \(try fixedHeaderDetectorScript())
             function requestAnimationFrame(f) { frames.push(f); }
             function setTimeout(f) { timer = f; return 1; }
             var reads = 0;
-            function headerOutsideViewport() { reads++; return zoom; }
-            function notify() {}
-            function probeFixedHeader(fast) { probes.push(fast); }
+            headerOutsideViewport = () => { reads++; return zoom; };
+            probeFixedHeader = fast => probes.push(fast);
             function paint() { frames.splice(0).forEach(f => f()); }
-            \(source[start.lowerBound..<end.lowerBound])
             for (now = 0; now < 120; now += 8) {
                 const before = reads;
                 scheduleScrollProbe(); scheduleScrollProbe(); scheduleProbe();
