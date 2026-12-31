@@ -41,6 +41,111 @@ using namespace safarium;
 using namespace lg;
 namespace fs = std::filesystem;
 
+// Use a windowless tab to inspect Chromium's actual drag bitmap before the OS
+// takes over. The blue center fills a square cover crop. Stretching shows red.
+static int exerciseImageDrag(const fs::path& dir) {
+    const auto path = dir / "drag-image.html";
+    std::ofstream(path) << R"HTML(<!doctype html><body style="margin:30px">
+        <img style="width:120px;height:120px;background:lime">
+        <div style="width:50px;height:30px;background:orange"></div>
+        <p id="words" style="position:absolute;left:30px;top:80px;margin:0;font:24px/40px sans-serif" hidden>Selected words</p>
+        <textarea style="position:absolute;left:30px;top:240px;width:350px;height:70px"
+                  oninput="document.title=this.value"></textarea>
+        <script>
+        const c = document.createElement('canvas'), ctx = c.getContext('2d');
+        c.width = 400; c.height = 200;
+        ctx.fillStyle = 'red'; ctx.fillRect(0, 0, 400, 200);
+        ctx.fillStyle = 'blue'; ctx.fillRect(100, 0, 200, 200);
+        const img = document.images[0];
+        img.style.objectFit = location.hash === '#contain' ? 'contain' : 'cover';
+        if (location.hash === '#custom')
+            img.ondragstart = e => e.dataTransfer.setDragImage(document.querySelector('div'), 8, 6);
+        img.onload = () => {
+            if (location.hash === '#text') {
+                const words = document.querySelector('#words');
+                words.hidden = false;
+                words.onmousemove = () => {
+                    if (document.title !== 'hover') getSelection().selectAllChildren(words);
+                    document.title = 'hover';
+                };
+            }
+            document.title = 'ready';
+        };
+        img.onmousemove = () => document.title = 'hover';
+        img.src = c.toDataURL();
+        </script>)HTML";
+    auto& engine = WebEngine::shared();
+    auto until = [&](auto predicate) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (!predicate() && std::chrono::steady_clock::now() < deadline) {
+            engine.pumpMessageLoop();
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        return predicate();
+    };
+    for (std::string mode : {"cover", "contain", "custom", "text"}) {
+        std::string title;
+        bool started = false, correct = false;
+        DragData fragment;
+        WebTabCallbacks callbacks;
+        callbacks.onTitleChange = [&](const std::string& value) { title = value; };
+        callbacks.onStartDragging = [&](const DragData& data, uint32_t, const Image& image, Vec2 hotspot, int, int) {
+            started = true;
+            if (mode == "text") {
+                fragment = data;
+                correct = data.isFragment && data.text == "Selected words";
+                return false;
+            }
+            if (!image) return false;
+            if (mode == "custom") {
+                correct = image.width() == 100 && image.height() == 60 && hotspot.x == 8 && hotspot.y == 6;
+            } else if (image.width() == 240 && image.height() == 240 && hotspot.x == 40 && hotspot.y == 70) {
+                // At 2x, (20,20) is blue for cover and in the green margin for contain.
+                const auto* pixel = image.pixels().data() + (20 * image.width() + 20) * 4;
+                correct = pixel[mode == "cover" ? 2 : 1] > 200 && pixel[0] < 30;
+            }
+            if (!correct) std::cerr << "Unexpected preview " << image.width() << "x" << image.height()
+                                    << " at " << hotspot.x << "," << hotspot.y << '\n';
+            return false;
+        };
+        auto tab = engine.createTab("file://" + path.string() + "#" + mode, 640, 480, 2, std::move(callbacks));
+        if (!tab) return 1;
+        if (until([&] { return title == "ready"; })) {
+            tab->setFocus(true);
+            // Wait for hit testing to reach the image, even on a cold renderer.
+            int step = 0;
+            until([&] {
+                if (title == "hover") return true;
+                if (step++ % 8 == 0) tab->sendMouseMove(70 + (step / 8) % 2, 100, false);
+                return false;
+            });
+            tab->sendMouseClick(70, 100, 0, false, 1);
+            if (mode == "text") {
+                const auto held = std::chrono::steady_clock::now() + std::chrono::milliseconds(250);
+                until([&] { return std::chrono::steady_clock::now() >= held; });
+            }
+            tab->sendMouseMove(95, 110, false, 16u);
+            until([&] { return started; });
+            tab->sendMouseClick(95, 110, 0, true, 1);
+            if (mode == "text" && correct) {
+                tab->dragTargetEnter(fragment, 100, 265, DragOperation::Copy, 0);
+                tab->dragTargetOver(100, 265, DragOperation::Copy, 0);
+                correct = until([&] { return tab->currentDragOperation() != DragOperation::None; });
+                if (correct) {
+                    tab->dragTargetDrop(100, 265, 0);
+                    correct = until([&] { return title == fragment.text; });
+                }
+            }
+        }
+        tab->close();
+        if (!correct) {
+            std::cerr << "Content drag failed for " << mode << " (title=" << title << ", started=" << started << ")\n";
+            return 1;
+        }
+    }
+    return 0;
+}
+
 static bool exerciseBackgroundInsertion(bool reduceMotion) {
     SafariumApp app(true);
     app.setReducedMotion(reduceMotion);
@@ -2121,7 +2226,6 @@ static int exerciseTabs(SafariumApp& app, const fs::path& page, Renderer& render
         return false;
     };
     // A bottom stretch translates the live page without changing scrollY.
-    // Exercise this separately from the rows retained during document scroll.
     app.executeActiveTabJs("const bounceBand = document.createElement('div');"
                            "bounceBand.style.cssText='position:fixed;top:66px;left:25%;width:50%;height:104px;background:#4285f4';"
                            "document.body.appendChild(bounceBand);window.scrollTo(0,4000);"
@@ -2365,39 +2469,10 @@ static int exerciseTabs(SafariumApp& app, const fs::path& page, Renderer& render
     if (toolbarDifference(captureToolbar(draw())) > 1.0)
         return fail("Right toolbar did not return to its resting material after recoil");
 #endif
-    // The retained CPU rows belong to the default toolbar. Metal glass
-    // uses a larger private texture, checked through the captures above.
-    preferences.refractiveGlassToolbar = false;
-    app.setViewport(1200, 800);
-    gesturePageTop = Metrics::kToolbarHeight;
-    if (!until([&] { return frameIs(1200, int(800 - gesturePageTop)); }))
-        return fail("Default toolbar scroll fixture did not resize");
-    // Once the band is above the CEF viewport the next scroll produces
-    // another all-white paint. Its color must still travel through the lens.
+    // Offscreen tabs have no native backdrop. Reversals and jumps must
+    // never submit saved document rows to either toolbar material.
     app.executeActiveTabJs("pullFixture.remove(); stripeFixture.style.cssText="
-                           "'position:absolute;top:364px;left:0;right:0;height:20px;background:#4285f4';"
-                           "const fixedRail=document.createElement('div');"
-                           "fixedRail.style.cssText='position:fixed;inset:0 auto 0 0;width:80px;"
-                           "background:linear-gradient(white 64px,#4285f4 64px 84px,white 84px)';"
-                           "document.body.append(fixedRail);"
-                           "window.scrollTo(0,300);");
-    const int stripHeight = int(gesturePageTop * 2);
-    if (!until([&] { return hasBlueRow(int(2 * (800 - gesturePageTop)), 148); }))
-        return fail("Toolbar scroll band did not reach the page viewport");
-    app.executeActiveTabJs("window.scrollTo(0,398);");
-    if (!until([&] { return hasBlueRow(stripHeight, stripHeight - 48); }))
-        return fail("Scroll band did not enter the toolbar");
-    if (!hasBlueRow(int(2 * (800 - gesturePageTop)), 148, 72) ||
-        hasBlueRow(stripHeight, stripHeight - 48, 72))
-        return fail("Fixed sidebar icon was copied into the toolbar");
-    app.executeActiveTabJs("window.scrollTo(0,442);");
-    if (!until([&] { return !hasBlueRow(stripHeight, stripHeight - 48); }))
-        return fail("Toolbar froze over a uniform page");
-    app.executeActiveTabJs("window.scrollTo(0,398);");
-    if (!until([&] { return hasBlueRow(stripHeight, stripHeight - 48); }))
-        return fail("Toolbar lost the band after reversing direction");
-    // A long reversal should recover the exact band, even though the
-    // current viewport and the short motion-matching window are all white.
+                           "'position:absolute;top:364px;left:0;right:0;height:20px;background:#4285f4';");
     auto scrollAndPaint = [&](int y) {
         const auto marker = "Scrolled " + std::to_string(y);
         app.executeActiveTabJs("window.scrollTo(0," + std::to_string(y) + ");"
@@ -2407,37 +2482,20 @@ static int exerciseTabs(SafariumApp& app, const fs::path& page, Renderer& render
             return bar.tabs[0].title == marker;
         });
     };
-    for (int y = 598; y <= 2798; y += 200)
-        if (!scrollAndPaint(y)) return fail("Long downward scroll did not settle");
-    if (hasBlueRow(stripHeight, stripHeight - 48)) return fail("Old band remained under the toolbar");
-    for (int y = 2598; y >= 398; y -= 200)
-        if (!scrollAndPaint(y)) return fail("Long reverse scroll did not settle");
-    if (!until([&] { return hasBlueRow(stripHeight, stripHeight - 48); }))
-        return fail("Toolbar lost the page after reversing by 2400 points");
-    if (hasBlueRow(stripHeight, stripHeight - 48, 72))
-        return fail("Reverse scroll copied the fixed sidebar into the toolbar");
-    // Leave an unpainted range, then jump back to a known position. A
-    // queue of recent scroll events loses both the band and its position.
-    if (!scrollAndPaint(3200) || !scrollAndPaint(398) ||
-        !until([&] { return hasBlueRow(stripHeight, stripHeight - 48); }))
-        return fail("A disjoint scroll discarded the known toolbar image");
-    // A repaint at the document origin can resemble a scroll. There are
-    // no rows above the page for the toolbar to retain in this case.
-    app.executeActiveTabJs("fixedRail.remove(); window.scrollTo(0,0); stripeFixture.style.top='30px';");
-    if (!until([&] { return hasBlueRow(int(2 * (800 - gesturePageTop)), 80); }))
-        return fail("Toolbar repaint fixture did not reach the document origin");
-    app.executeActiveTabJs("stripeFixture.style.top='-20px';");
-    if (!until([&] { return !hasBlueRow(int(2 * (800 - gesturePageTop)), 80); }))
-        return fail("Toolbar repaint fixture did not disappear");
-    for (const auto& call : draw().images)
-        if (call.image.width() == 2400 && call.image.height() == stripHeight)
-            return fail("Toolbar retained stale pixels at the document origin");
-    app.executeActiveTabJs("stripeFixture.style.top='196px';");
-    if (!until([&] { return hasBlueRow(int(2 * (800 - gesturePageTop)), 412); }))
-        return fail("Fast scroll fixture did not paint");
-    app.executeActiveTabJs("window.scrollTo(0,230);");
-    if (!until([&] { return hasBlueRow(stripHeight, stripHeight - 48); }))
-        return fail("Toolbar dropped the color band during a single large scroll");
+    for (bool liquid : {true, false}) {
+        preferences.refractiveGlassToolbar = liquid;
+        app.setViewport(1200, 800);
+        gesturePageTop = Metrics::kToolbarHeight - (liquid ? toolbarGlassUnderlap : 0.f);
+        if (!until([&] { return frameIs(1200, int(800 - gesturePageTop)); }))
+            return fail("Offscreen viewport failed to resize");
+        for (int y : {300, 398, 510, 2798, 398, 380, 398, 0}) {
+            if (!scrollAndPaint(y)) return fail("Offscreen scroll failed to settle");
+            for (const auto& item : draw().images)
+                if (item.style.layer == ImageLayer::Backdrop && item.frame.w >= 1199 &&
+                    item.frame.y < gesturePageTop && item.frame.h <= Metrics::kToolbarHeight)
+                    return fail("Offscreen toolbar replayed document rows");
+        }
+    }
     // A fixed banner stays in the viewport while a full-width band scrolls below
     // it. Its button must not leave a second copy behind the toolbar controls.
     app.executeActiveTabJs("window.scrollTo(0,0);"
@@ -2463,15 +2521,6 @@ static int exerciseTabs(SafariumApp& app, const fs::path& page, Renderer& render
             renderer.captureNextFrameToPNG(path);
             renderer.renderImmediate(bannerFrame, true);
         }
-        for (const auto& call : bannerFrame.images) {
-            if (call.image.width() != 2400 || call.image.height() != bannerDepth) continue;
-            const auto pixels = call.image.pixels();
-            for (int row = 0; row < bannerDepth; ++row) {
-                const auto i = (size_t(row) * 2400 + 2140) * 4;
-                if (pixels[i + 2] > pixels[i] + 100)
-                    return fail("Fixed banner button leaked into the toolbar reflection");
-            }
-        }
 #ifdef __APPLE__
         if (liquid) {
             const auto cap = captureToolbar(bannerFrame);
@@ -2493,8 +2542,7 @@ static int exerciseTabs(SafariumApp& app, const fs::path& page, Renderer& render
     escapeAddress.keyCode = KeyCode::Escape;
     app.onInput(escapeAddress);
     // At rest a colored header can sit on an unrelated white canvas.
-    // Preserve the local colors and ignore the search field eight points
-    // below the edge, including the first few points of scroll.
+    // A single tint should ignore the search field below the edge.
     app.executeActiveTabJs("stripeFixture.style.cssText='position:absolute;top:0;left:0;right:0;"
                            "height:60px;background:linear-gradient(90deg,#253b82,#207a48)';"
                            "stripeFixture.innerHTML='<div style=\"position:absolute;inset:8px 20%;background:white\"></div>';");
@@ -2511,28 +2559,8 @@ static int exerciseTabs(SafariumApp& app, const fs::path& page, Renderer& render
             }
             return false;
         })) return fail("Gradient navigation fixture did not paint");
-        for (int offset : {0, 9, 0}) {
-            if (!scrollAndPaint(offset)) return fail("Header scroll did not settle");
-            const auto frame = draw();
-            if (chromeColor(frame).x > .3f)
-                return fail("A colorful header picked up the white page or its search field");
-#ifdef __APPLE__
-            const auto image = captureToolbar(frame);
-            if (!image) return fail("Could not capture the gradient toolbar");
-            const auto px = image.pixels();
-            auto greenMinusBlue = [&](int x) {
-                const size_t i = (size_t(5 * image.height() / 800) * image.width() + x * image.width() / 1200) * 4;
-                return int(px[i+1]) - int(px[i+2]);
-            };
-            // Default mixes in a neutral tint. Measure the change across
-            // the header, independent of that tint's own color balance.
-            const int spread = greenMinusBlue(1070) - greenMinusBlue(130);
-            std::cout << (liquid ? "Liquid" : "Default") << " header color spread at "
-                      << offset << "pt = " << spread << '\n';
-            if (spread < (liquid ? 50 : 10))
-                return fail("Glass flattened the local header colors at the document origin");
-#endif
-        }
+        if (!until([&] { return chromeColor(draw()).x < .3f; }))
+            return fail("A colorful header picked up the white page or its search field");
     }
     app.executeActiveTabJs("stripeFixture.replaceChildren();");
     // A contrasting navigation bar moves with the document. Pull, reverse
@@ -2581,127 +2609,6 @@ static int exerciseTabs(SafariumApp& app, const fs::path& page, Renderer& render
             difference(chromeColor(draw()), headerColor) > .001f)
             return fail("Releasing the top pull left a stale canvas color");
     }
-    // Jump beyond the visible document, reverse into unseen content, then
-    // change direction with only a few real rows above the viewport.
-    app.executeActiveTabJs("document.body.style.background='#292a2b';");
-    for (bool liquid : {true, false}) {
-        preferences.refractiveGlassToolbar = liquid;
-        for (bool favorites : {false, true}) {
-            preferences.showFavoritesBar = favorites;
-            app.setViewport(1200, 800);
-            const float top = Metrics::kToolbarHeight + (favorites ? Metrics::kFavoritesBarHeight : 0.f);
-            const int depth = int(2 * (top - (liquid && !favorites ? toolbarGlassUnderlap : 0.f)));
-            if (!until([&] { return frameIs(1200, 800-depth/2); })) return fail("Glass viewport resize failed");
-            app.executeActiveTabJs("stripeFixture.style.cssText='position:absolute;top:500px;left:25%;width:50%;"
-                                   "height:2400px;background:linear-gradient(90deg,#1376ed 50%,#ed5213 50%)'");
-            // CEF can deliver the title and surface separately. Start the
-            // reversal only after the new bands are visible at the origin.
-            if (!until([&] { return hasBlueRow(1600-depth, 1008, 900); }))
-                return fail("Two-color scroll fixture did not paint at the origin");
-            for (int y : {2400, 1680, 1660, 1672, 1750, 1666}) {
-                if (!scrollAndPaint(y) || !until([&] { return hasBlueRow(1600-depth, 8, 900); }))
-                    return fail("Glass reversal did not settle");
-                const auto frame = draw();
-                const auto strip = std::find_if(frame.images.begin(), frame.images.end(), [&](const auto& image) {
-                    return image.image.width() == 2400 && image.image.height() == depth;
-                });
-                if (strip == frame.images.end() || strip->style.clipRect.y > .5f)
-                    return fail("Missing or partially clipped toolbar after a jump or reversal");
-                const auto pixels = strip->image.pixels();
-                for (int row = 0; row < depth; ++row) {
-                    auto blue = [&](int x) {
-                        const auto i = (size_t(row) * 2400 + x) * 4;
-                        return int(pixels[i+2]) - pixels[i];
-                    };
-                    if (blue(900) < 100 || blue(1500) > -100 || std::abs(blue(560)) > 15) {
-                        std::cerr << "Glass=" << liquid << " favorites=" << favorites << " scroll=" << y
-                                  << " row=" << row << " chroma=" << blue(560) << ", " << blue(900)
-                                  << ", " << blue(1500) << '\n';
-                        return fail("Toolbar lost local colors or tinted the entire row");
-                    }
-                }
-            }
-#ifdef __APPLE__
-            const auto result = captureToolbar(draw());
-            if (!result) return fail("Could not capture the reversed toolbar");
-            const auto pixels = result.pixels();
-            auto chroma = [&](int x) {
-                const auto i = (size_t(result.height() * 5 / 800) * result.width() + x * result.width() / 1200) * 4;
-                return int(pixels[i+2]) - pixels[i];
-            };
-            if (chroma(450) < 15 || chroma(750) > -15)
-                return fail("Metal lost the left or right page color behind the toolbar");
-#endif
-            // A horizontal hairline and a narrow white stroke crossing
-            // the edge should not turn into a bright band behind the tabs.
-            app.executeActiveTabJs("stripeFixture.style.boxShadow='inset 0 1px 0 white';"
-                                   "stripeFixture.innerHTML='<div style=\"position:absolute;top:0;left:145px;"
-                                   "width:10px;height:34px;background:white\"></div>'");
-            if (!scrollAndPaint(500) || !until([&] {
-                    return hasBlueRow(1600-depth, 8, 820) && !hasBlueRow(1600-depth, 8, 900);
-                }))
-                return fail("Could not position the highlight at the seam");
-            if (!hasBlueRow(depth, 8, 900)) return fail("Thin highlight flooded the glass");
-            // Jump past the retained rows. Neither a rounded card nor a
-            // full-width image should project through a one-point gap.
-            app.executeActiveTabJs("stripeFixture.replaceChildren();"
-                                   "stripeFixture.style.cssText='position:absolute;top:2001px;left:1045px;"
-                                   "width:126px;height:126px;border-radius:12px;background:#1376ed'");
-            for (int y : {2000, 1000}) {
-                if (y == 1000)
-                    app.executeActiveTabJs("stripeFixture.style.cssText='position:absolute;top:1001px;left:0;"
-                                           "width:100%;height:126px;background:#1376ed'");
-                if (!scrollAndPaint(y) || !until([&] {
-                        return hasBlueRow(1600-depth, 8, 2200) && hasBlueRow(1600-depth, 8, 100) == (y == 1000);
-                    }))
-                    return fail("Image below the toolbar did not paint");
-                const auto frame = draw();
-                const auto strip = std::find_if(frame.images.begin(), frame.images.end(), [&](const auto& image) {
-                    return image.image.width() == 2400 && image.image.height() == depth;
-                });
-                if (strip == frame.images.end()) return fail("Missing toolbar above image");
-                const auto pixels = strip->image.pixels();
-                for (int row = 0; row < depth; ++row) {
-                    const size_t i = (size_t(row) * 2400 + 2200) * 4;
-                    if (pixels[i+2] > pixels[i] + 15)
-                        return fail("Image below the viewport edge stretched through the toolbar");
-                }
-            }
-            if (!scrollAndPaint(0)) return fail("Could not return to the document origin");
-            for (const auto& call : draw().images)
-                if (call.image.width() == 2400 && call.image.height() == depth)
-                    return fail("Glass kept a previous color at the document origin");
-        }
-    }
-    // The first jump lands on artwork that CEF has never painted. A
-    // pre-blurred color extension flattens its alternating horizontal bands
-    // even with the user's frost setting at zero.
-    preferences.showFavoritesBar = false;
-    preferences.refractiveGlassToolbar = true;
-    app.setViewport(1200, 800);
-    if (!until([&] { return frameIs(1200, 756); })) return fail("Glass viewport did not settle");
-    app.executeActiveTabJs("stripeFixture.style.cssText='position:absolute;top:2100px;left:25%;width:50%;"
-                           "height:240px;background:repeating-linear-gradient(#1376ed,#ed5213 8px,#1376ed 16px)'");
-    if (!scrollAndPaint(2100) || !until([&] { return hasBlueRow(1512, 2); }))
-        return fail("Unseen artwork did not reach the toolbar");
-    const int glassStripHeight = int(2 * (Metrics::kToolbarHeight - toolbarGlassUnderlap));
-    auto sharpReflection = [&] {
-        for (const auto& call : draw().images) {
-            if (call.image.width() != 2400 || call.image.height() != glassStripHeight) continue;
-            const auto px = call.image.pixels();
-            int low = 255, high = -255;
-            for (int row = 0; row < glassStripHeight; ++row) {
-                const int i = (row * 2400 + 1200) * 4;
-                const int chroma = int(px[i+2]) - px[i];
-                low = std::min(low, chroma);
-                high = std::max(high, chroma);
-            }
-            return low < -120 && high > 120;
-        }
-        return false;
-    };
-    if (!until(sharpReflection)) return fail("Liquid Glass switched to diffuse blur over an unseen image");
-    if (!scrollAndPaint(0)) return fail("Could not restore the document origin");
     preferences.refractiveGlassToolbar = originalGlass;
     app.executeActiveTabJs("document.body.style.background='';");
     app.executeActiveTabJs("document.getElementById('pullFixture')?.remove(); document.getElementById('stripeFixture')?.remove(); document.body.style.minHeight='';");
@@ -4308,6 +4215,12 @@ static bool exerciseContentDrops(const fs::path& dir) {
             e.x = point.x; e.y = point.y;
             return app.onDragEntered(e, data) != DragOperation::None && app.onDragPerformed(e, data);
         };
+        DragData words;
+        words.isFragment = true;
+        words.text = "Selected café words";
+        if (!drop(bar.tabRect(bar.selected).center(), words) || !bar.editing() ||
+            bar.addressEditorText() != words.text || bar.selected != 1 || bar.tabs.size() != 2 ||
+            !bar.tabs[1].address.empty()) return fail("Plain text must be editable before navigation");
         DragData link;
         link.isLink = true;
         link.url = "https://example.test/target?x=1#anchor";
@@ -6596,33 +6509,6 @@ body{background:#fff;min-height:3600px;}
     if (app.toolbar().tabs[app.toolbar().selected].title != "ZoomScrollFixture") return fail("Fixture did not load");
     pump(15);
 
-    // A first zoomed paint at a different origin must still sample the
-    // pre-pinch page above the new viewport, without capturing it again.
-    {
-        for (int i = 0; i < 60 && !app.activeWebSlotForTesting().frame.hasNativeSurface(); ++i) pump(1);
-        const auto& pageImage = app.activeWebSlotForTesting().frame;
-        if (!pageImage.hasNativeSurface()) return fail("Missing zoom source frame");
-        ToolbarGlassBacking backing;
-        ToolbarGlassBacking::FrameParams bp;
-        bp.slotId = 1;
-        bp.webR = {0, 52, 1200, 748};
-        bp.viewport.height = bp.webR.h;
-        bp.underToolbar = bp.pinching = true;
-        backing.beginPinch(pageImage, bp);
-        bp.viewport.scale = 1.5f;
-        bp.viewport.y = 90;
-        DrawList zoomed;
-        backing.updateAndDraw(pageImage, bp, zoomed);
-        if (zoomed.images.size() != 1 || zoomed.images.front().style.source.y <= 0)
-            return fail("First zoom frame discarded the original toolbar snapshot");
-        const auto revision = zoomed.images.front().image.revision();
-        zoomed.clear();
-        bp.viewport.y += 4;
-        backing.updateAndDraw(pageImage, bp, zoomed);
-        if (zoomed.images.size() != 1 || zoomed.images.front().image.revision() != revision)
-            return fail("Pinch motion replaced the original toolbar snapshot");
-    }
-
     // Pinch zoom IN to ~1.9x
     auto magnify = [&](ScrollPhase phase, float delta) {
         auto e = InputEvent::signal(InputEvent::Magnify);
@@ -6633,8 +6519,7 @@ body{background:#fff;min-height:3600px;}
     for (int i = 0; i < 16; ++i) { magnify(ScrollPhase::Changed, 0.038f); pump(2); }
     magnify(ScrollPhase::Ended, 0.f); pump(12);
 
-    // Now send realistic trackpad scrolling while zoomed (slight diagonal dx jitter + deep vertical scroll
-    // crossing past snapTex's bottom + scrolling back up!), capturing EVERY frame's toolbar stats!
+    // Trackpad scrolling with slight horizontal drift and a mid-gesture reversal.
     int blankFlashes = 0;
     int darkFlips = 0;
     float prevMeanLuma = -1.f;
@@ -6643,7 +6528,6 @@ body{background:#fff;min-height:3600px;}
         InputEvent sc = InputEvent::signal(InputEvent::Scroll);
         sc.x = 600.f; sc.y = 400.f;
         sc.precise = true;
-        // First 35 ticks scroll down past snapTex with realistic small horizontal drift; last 15 scroll back up.
         sc.dy = (step < 35) ? -42.f : 36.f;
         sc.dx = (step % 4 == 0) ? -6.f : ((step % 4 == 2) ? 6.f : 0.f);
         sc.phase = (step == 0) ? ScrollPhase::Began : (step == 49 ? ScrollPhase::Ended : ScrollPhase::Changed);
@@ -7616,6 +7500,7 @@ static bool renderTabPreviews(SafariumApp& app, Renderer& renderer, const fs::pa
 
 void sendScrollKey(SafariumApp&, const InputEvent&, bool repeat);
 bool checkMacWheelDistances();
+bool dropTextInMacWebView(uintptr_t handle, const std::string& text, int x, int y);
 
 static int exerciseNativeGestures(SafariumApp& app, Renderer& renderer, const fs::path& dir) {
     using namespace std::chrono_literals;
@@ -7629,13 +7514,44 @@ static int exerciseNativeGestures(SafariumApp& app, Renderer& renderer, const fs
         DrawList frame;
         app.buildDrawList(frame, renderer);
         std::this_thread::sleep_for(5ms);
-        for (const auto& rect : frame.backdropRects) {
-            if (rect.y == 0 && rect.w == 1200 && rect.h > 40 && rect.h <= 56)
-                chrome = rect.fillColor;
+        if (app.toolbar().nativeToolbarBackdrop) {
+            const auto tint = macToolbarForTesting(app.nativeWindowHandleForTesting());
+            chrome = Vec4::rgba(tint.r, tint.g, tint.b, tint.alpha);
+        } else {
+            for (const auto& rect : frame.backdropRects)
+                if (rect.y == 0 && rect.w == 1200 && rect.h > 40 && rect.h <= 56)
+                    chrome = rect.fillColor;
         }
         return frame;
     };
     auto draw = [&] { return drawFrame().underlayPunchoutRect; };
+    auto nativeTint = [&] { return macToolbarForTesting(app.nativeWindowHandleForTesting()); };
+    auto liveInset = [&](const DrawList& frame) {
+        const auto& slot = app.activeWebSlotForTesting();
+        const auto& clip = frame.underlayPunchoutRect;
+        return slot.tab && slot.tab->nativeTopContentInset() == Metrics::kToolbarHeight &&
+            app.toolbar().nativeToolbarBackdrop && clip.y == 0 && clip.w == 1200 && clip.bottom() == 800 &&
+            // A solid Metal scene under the lenses blocks page color even
+            // when the native backdrop is visible between the controls.
+            std::none_of(frame.backdropRects.begin(), frame.backdropRects.end(), [](const auto& rect) {
+                return rect.y <= 0 && rect.w >= 1199 && rect.h >= 40 && rect.fillColor.w >= .99f;
+            }) &&
+            std::none_of(frame.images.begin(), frame.images.end(), [](const auto& cmd) {
+                return cmd.style.layer == ImageLayer::Backdrop && cmd.frame.y < Metrics::kToolbarHeight &&
+                       cmd.frame.w >= 1199 && cmd.frame.h <= Metrics::kToolbarHeight;
+            });
+    };
+    // Page.captureScreenshot includes the inset before Safarium crops the
+    // preview. Inspect those compositor pixels independently of Metal.
+    auto compositor = [&]() -> Image {
+        auto result = std::make_shared<std::optional<Image>>();
+        app.activeWebSlotForTesting().tab->captureLiveFrameFast([result](auto surface, int, int) {
+            const auto data = surface ? macNavigationData(*surface) : nullptr;
+            *result = data ? loadImage(*data) : Image{};
+        });
+        for (int i = 0; !*result && i < 150; ++i) draw();
+        return result->value_or(Image{});
+    };
     auto title = [&] { return app.toolbar().tabs.at(app.toolbar().selected).title; };
     auto until = [&](const char* expected, int frames = 300) {
         for (int i = 0; i < frames; ++i)
@@ -7658,6 +7574,58 @@ static int exerciseNativeGestures(SafariumApp& app, Renderer& renderer, const fs
         }
         return draw();
     };
+    if (const auto* mode = std::getenv("SAFARIUM_TEST_NATIVE_GESTURES"); mode && std::string_view(mode) == "text-drag") {
+        const auto page = dir / "selection.html";
+        std::ofstream(page) << R"HTML(<!doctype html><title>Selection</title>
+            <body style="margin:60px;font:26px/30px system-ui"><p>Selected words</p>
+            <textarea style="width:500px;height:96px" oninput="document.title='Dropped '+this.value"></textarea>
+            <script>
+              addEventListener("dragstart", e => {
+                e.preventDefault(); // Stop before AppKit starts tracking the system pointer.
+                document.title = "Drag " + e.dataTransfer.getData("text/plain");
+              });
+            </script>)HTML";
+        app.navigateActiveTab("file://" + page.string());
+        if (!until("Selection")) return fail("Missing selection fixture");
+        app.onInput(InputEvent::signal(InputEvent::FocusGained));
+        auto mouse = [&](InputEvent::Type type, int x, int y) {
+            auto event = InputEvent::signal(type);
+            event.x = x;
+            event.y = y + Metrics::kToolbarHeight;
+            event.clickCount = 1;
+            app.onInput(event);
+            draw();
+        };
+        mouse(InputEvent::MouseMove, 60, 75);
+        mouse(InputEvent::MouseDown, 60, 75);
+        mouse(InputEvent::MouseMove, 130, 75);
+        mouse(InputEvent::MouseMove, 266, 75);
+        mouse(InputEvent::MouseUp, 266, 75);
+        app.executeActiveTabJs("document.title = getSelection().toString().trim()");
+        if (!until("Selected words")) return fail("Pointer selection failed");
+        for (int i = 0; i < 15; ++i) draw();
+        mouse(InputEvent::MouseDown, 95, 75);
+        mouse(InputEvent::MouseMove, 97, 75);
+        mouse(InputEvent::MouseMove, 120, 145);
+        const bool dragged = until("Drag Selected words", 100);
+        mouse(InputEvent::MouseUp, 120, 145);
+        if (!dragged) return fail("Immediate motion replaced the selection instead of starting a drag");
+        DragData fragment;
+        fragment.isFragment = true;
+        fragment.text = title().substr(5);
+        const auto& tab = app.activeWebSlotForTesting().tab;
+        if (!dropTextInMacWebView(tab->nativeChildViewHandle(), fragment.text, 120, 145 + tab->nativeTopContentInset()) ||
+            !until("Dropped Selected words", 100)) return fail("Native drop did not insert the selected text");
+        const auto& bar = app.toolbar();
+        const auto address = bar.tabRect(bar.selected).center();
+        DragEvent drop{};
+        drop.x = address.x;
+        drop.y = address.y;
+        if (!app.onDragEntered(drop, fragment) || !app.onDragPerformed(drop, fragment) ||
+            !bar.editing() || bar.addressEditorText() != fragment.text)
+            return fail("The active page's selection did not reach the address editor");
+        return 0;
+    }
     if (const auto* mode = std::getenv("SAFARIUM_TEST_NATIVE_GESTURES"); mode && std::string_view(mode) == "inline")
         return exerciseInlineMenu(app, dir, draw, until);
     if (const auto* mode = std::getenv("SAFARIUM_TEST_NATIVE_GESTURES"); mode && std::string_view(mode) == "passkeys")
@@ -8128,15 +8096,9 @@ static int exerciseNativeGestures(SafariumApp& app, Renderer& renderer, const fs
             if (first.underlayPunchoutRect.w != 1200 ||
                 !macUnderlayMatchesPageForTesting(app.nativeWindowHandleForTesting()))
                 return fail("Warm tab exposed the previous page's background");
-            const auto path = dir / "first-toolbar.png";
-            if (!renderer.captureNextFrameToPNG(path.string()) || !renderer.renderImmediate(first, true))
-                return fail("Cannot render first toolbar frame");
-            const auto image = loadImageFile(path);
-            if (!image) return fail("Cannot read first toolbar frame");
-            auto pixels = image.pixels();
-            int sum = 0;
-            for (int x = 0; x < image.width(); ++x) sum += pixels[(image.width() * 8 + x) * 4];
-            const int mean = sum / image.width();
+            const auto tint = nativeTint();
+            if (!liveInset(first) || tint.alpha == 0) return fail("Missing native first toolbar frame");
+            const int mean = int(tint.r * 255);
             if ((index == 0 && mean < 175) || (index == 1 && mean > 100))
                 return fail("First toolbar frame retained the previous tab's tint");
             for (int i = 0; i < 30; ++i) draw();
@@ -8170,31 +8132,23 @@ static int exerciseNativeGestures(SafariumApp& app, Renderer& renderer, const fs
         // Content zoom can change the page theme through responsive layout.
         // Trackpad magnification moves the underlying pixels within that theme.
         {
-            auto sampleTopMean = [&](const char* tag, int& outMean) {
-                const DrawList frame = drawFrame();
-                if (frame.underlayPunchoutRect.w != 1200) return false;
-                const auto shot = dir / tag;
-                if (!renderer.captureNextFrameToPNG(shot.string()) || !renderer.renderImmediate(frame, true))
-                    return false;
-                const auto img = loadImageFile(shot);
-                if (!img || img.width() < 200 || img.height() < 20) return false;
-                const auto px = img.pixels();
-                long long sum = 0;
-                for (int x = 0; x < img.width(); ++x) sum += px[(size_t(img.width()) * 8 + size_t(x)) * 4];
-                outMean = int(sum / img.width());
-                return true;
+            auto sampleTopMean = [&](int& outMean) {
+                if (!liveInset(drawFrame())) return false;
+                const auto tint = nativeTint();
+                outMean = int(tint.r * 255);
+                return tint.alpha > 0;
             };
             auto waitToolbarPolarity = [&](bool expectDark, const char* tag) {
                 for (int i = 0; i < 150; ++i) {
                     drawFrame();
                     if (app.activeWebSlotForTesting().darkPage != expectDark) continue;
                     int mean = 0;
-                    if (sampleTopMean(tag, mean) && (expectDark ? (mean < 110) : (mean > 170))) {
+                    if (sampleTopMean(mean) && (expectDark ? (mean < 110) : (mean > 170))) {
                         return true;
                     }
                 }
                 int mean = -1;
-                sampleTopMean(tag, mean);
+                sampleTopMean(mean);
                 std::cerr << "native polarity mismatch tag=" << tag
                           << " expectDark=" << expectDark
                           << " actualDark=" << app.activeWebSlotForTesting().darkPage
@@ -8218,9 +8172,19 @@ nav{position:sticky;top:0;margin-top:600px}
             app.executeActiveTabJs("scrollTo(0,960)");
             if (!waitToolbarPolarity(true, "article-nav.png"))
                 return fail("Toolbar kept dark controls over a pinned dark navigation bar");
+            if (nativeTint().blurred || nativeTint().alpha < .99f)
+                return fail("A distinct pinned masthead exposed the scrolling canvas");
+            // On a scripted reversal, WebKit keeps the previous dark fill
+            // until the owning navigation loses its layout box.
             app.executeActiveTabJs("scrollTo(0,360)");
-            if (!waitToolbarPolarity(false, "article-unpinned.png"))
-                return fail("Toolbar did not recover after the navigation bar unpinned");
+            for (int i = 0; i < 90 && std::abs(app.activeWebSlotForTesting().viewport.y - 360) > 1; ++i)
+                draw();
+            if (std::abs(app.activeWebSlotForTesting().viewport.y - 360) > 1 ||
+                !waitToolbarPolarity(true, "article-unpinned.png") || nativeTint().blurred)
+                return fail("A scripted reversal discarded the navigation color");
+            app.executeActiveTabJs("document.querySelector('nav').remove()");
+            if (!waitToolbarPolarity(false, "article-removed.png") || !nativeTint().blurred)
+                return fail("Removing the navigation did not expose the white article");
             app.executeActiveTabJs("scrollTo(0,0)");
             if (!waitToolbarPolarity(true, "article-return.png"))
                 return fail("Toolbar did not restore the masthead colors at the top");
@@ -8300,18 +8264,25 @@ body{background:linear-gradient(to right,#ad1010 50%,#1010ad 50%)}.top{height:96
                 bool stable = true, split = false;
                 auto checkPinch = [&] {
                     const auto frame = drawFrame();
-                    if (slot.darkPage != dark || !frame.toolbarReflections.empty()) stable = false;
-                    for (const auto& image : frame.images) {
-                        if (image.style.layer != ImageLayer::Backdrop || image.frame.y > .5f ||
-                            image.frame.h > 53 || image.style.source.y <= 0 || image.image.height() < 500) continue;
-                        if (std::abs(lastSource - image.style.source.y) > 1) ++moves;
-                        lastSource = image.style.source.y;
+                    // The compositor can cross 1x before the viewport IPC
+                    // arrives. Check the actual scale around the pinch anchor.
+                    const auto& clip = frame.underlayPunchoutRect;
+                    const float scale = clip.w / 1200.f;
+                    const float top = Metrics::kToolbarHeight;
+                    const bool shrinking = scale > 0 && scale < 1 &&
+                        std::abs(clip.center().x - 600.f) < .5f &&
+                        std::abs(clip.y - (500.f + (top - 500.f) * scale)) < .5f &&
+                        std::abs(clip.h - (800.f - top) * scale) < .5f && app.toolbar().nativeToolbarBackdrop &&
+                        slot.tab->nativeTopContentInset() == Metrics::kToolbarHeight;
+                    if ((!liveInset(frame) && !shrinking) || slot.darkPage != dark ||
+                        !frame.toolbarReflections.empty()) {
+                        stable = false;
                     }
+                    if (std::abs(lastSource - slot.viewport.y) > 1) ++moves;
+                    lastSource = slot.viewport.y;
                     if (split || slot.viewportScale < 1.6f || slot.viewport.y < 145.f) return;
-                    const auto shot = dir / "r4_pinch_in.png";
-                    if (!renderer.captureNextFrameToPNG(shot.string()) || !renderer.renderImmediate(frame, true)) return;
-                    const auto img = loadImageFile(shot);
-                    if (!img || img.height() < 10) return;
+                    const auto img = compositor();
+                    if (!img || img.height() < 10 || !nativeTint().blurred) return;
                     const auto px = img.pixels();
                     const size_t left = (size_t(img.width()) * 8 + img.width() / 4) * 4;
                     const size_t right = left + img.width() * 2;
@@ -8393,7 +8364,7 @@ body{background:linear-gradient(to right,#ad1010 50%,#1010ad 50%)}.top{height:96
                 for (int i = 0; i < 75; ++i) {
                     const auto rect = draw();
                     if (rect.w != rest.w) return fail("Lost native page while scrolling by keyboard");
-                    gap = up ? rect.y - rest.y : rest.bottom() - rect.bottom();
+                    gap = up ? std::max(0.f, rect.y - Metrics::kToolbarHeight) : rest.bottom() - rect.bottom();
                     if (gap > .5f && std::abs(slot.viewport.y - (up ? 0 : limit)) > 1)
                         return fail("Keyboard bounce began before the page reached the edge");
                     peak = std::max(peak, gap);
@@ -8487,31 +8458,92 @@ body{background:linear-gradient(to right,#ad1010 50%,#1010ad 50%)}.top{height:96
             }
             for (int i = 0; i < 45; ++i) draw();
             const auto frame = drawFrame();
-            const auto path = dir / (dark ? "video-dark.png" : "video-light.png");
-            if (!renderer.captureNextFrameToPNG(path.string()) || !renderer.renderImmediate(frame, true))
-                return fail("Cannot capture video toolbar");
-            const auto pixels = loadImageFile(path);
-            if (!pixels || pixels.height() < 20) return fail("Cannot read video toolbar");
-            const auto data = pixels.pixels();
-            int mean = 0;
-            for (int x = 0; x < pixels.width(); ++x) mean += data[(pixels.width() * 8 + x) * 4];
-            mean /= pixels.width();
+            const auto tint = nativeTint();
+            if (!liveInset(frame) || tint.alpha < .99f || tint.blurred)
+                return fail("Opaque video header exposed the page through the toolbar");
+            const int mean = int(tint.r * 255);
             std::cout << "Video toolbar header=" << slot.domFixedHeaderColor.x << " dark=" << slot.darkPage
                       << " rendered=" << mean << std::endl;
             if (slot.darkPage != dark || (dark ? mean > 100 : mean < 175))
                 return fail("Video toolbar background and controls disagree with the fixed header");
         }
-        // A settled opaque header deliberately suppresses new scroll
-        // snapshots. Make the rows visible again before measuring motion.
+        // A translucent backing need not occlude page paints to supply a
+        // solid toolbar. The transparent controls above it do not supply
+        // the color. Exercise both an absolute child and a fixed sibling.
         if (!slot.hasFullWidthOpaqueStickyHeader || !slot.stickyHeaderSettled)
             return fail("Opaque video header did not settle");
-        app.executeActiveTabJs("document.querySelector('header').style.cssText='background:rgba(255,255,255,.92)'");
+        app.executeActiveTabJs(R"JS(
+            let mast = document.querySelector('header');
+            mast.style.cssText='position:fixed;inset:0 0 auto;height:56px;background:transparent;z-index:2';
+            const backing = document.createElement('div');
+            backing.style.cssText='position:absolute;inset:0;background:rgba(255,255,255,.9);backdrop-filter:blur(48px)';
+            mast.append(backing);
+            mast.insertAdjacentHTML('beforeend','<div style="position:relative;height:100%"><input style="margin-top:8px"></div>');
+            scrollTo(0,260);
+        )JS");
+        for (bool sibling : {false, true}) {
+            if (sibling) app.executeActiveTabJs(
+                "backing.style.cssText+=';position:fixed;bottom:auto;height:56px;z-index:1;background:rgba(15,15,15,.9)';"
+                "mast.before(backing);scrollTo(0,480)");
+            int settled = 0;
+            for (int i = 0; i < 120 && settled < 20; ++i) {
+                const auto frame = drawFrame();
+                const auto tint = nativeTint();
+                const bool matches = slot.viewport.y >= 260 && !slot.hasFullWidthOpaqueStickyHeader &&
+                    liveInset(frame) && !tint.blurred && tint.alpha >= .99f &&
+                    (sibling ? tint.r < .1f : tint.r > .98f);
+                settled = matches ? settled + 1 : 0;
+            }
+            if (settled < 20) return fail("Separate frosted video header exposed the scrolling player");
+            if (sibling) break;
+
+            // Mount a fresh owner for each geometry. An existing owner can
+            // retain its previous fill even after its backing fades out.
+            struct BackingCase {
+                const char* css;
+                bool extend;
+            };
+            constexpr BackingCase cases[] = {
+                {"background:transparent;backdrop-filter:blur(12px)", false},
+                {"height:14px", true},
+                {"height:4px", false},
+                {"width:93%;margin:auto", true},
+                {"width:75%;margin:auto", false},
+                {"border-radius:15px", true},
+                {"top:12px", false},
+                {"background:rgba(18,52,86,.9);backdrop-filter:blur(48px)", true},
+                {"display:none", false},
+                {"display:block", true},
+            };
+            for (const auto& test : cases) {
+                app.executeActiveTabJs(std::string("(()=>{const next=mast.cloneNode(false);"
+                    "next.append(...mast.childNodes);mast.replaceWith(next);mast=next;})();"
+                    "backing.style.cssText='position:absolute;inset:0;background:#123456;")
+                    + test.css + "'");
+                int stable = 0;
+                for (int i = 0; i < 90 && stable < 6; ++i) {
+                    const auto frame = drawFrame();
+                    const auto tint = nativeTint();
+                    const bool matches = liveInset(frame) && slot.extendsTopColor == test.extend &&
+                        (test.extend ? (!tint.blurred && tint.alpha >= .99f &&
+                            std::abs(tint.r * 255 - 18) < 5) : tint.blurred);
+                    stable = matches ? stable + 1 : 0;
+                }
+                if (stable < 6) {
+                    std::cerr << "Video backing: " << test.css << std::endl;
+                    return fail("Changing only the backing left a stale toolbar material");
+                }
+            }
+        }
+        // With the painted layer removed the inset must move independently.
+        app.executeActiveTabJs("backing.remove();mast.replaceChildren();"
+            "mast.style.cssText='background:transparent;border-bottom:1px solid silver;box-sizing:border-box'");
         for (int scale : {1, 2}) {
             slot.tab->setPageScale(float(scale));
             app.executeActiveTabJs("scrollTo(0,0);document.title='Origin'");
             for (int i = 0; i < 40; ++i) {
                 const auto visible = draw();
-                if (visible.w > 0 && (visible.y != Metrics::kToolbarHeight || visible.bottom() != 800))
+                if (visible.w > 0 && (visible.y != 0 || visible.bottom() != 800))
                     return fail("Changing material or zoom moved the native page edge");
             }
             app.executeActiveTabJs("scrollTo(0,230)");
@@ -8520,8 +8552,6 @@ body{background:linear-gradient(to right,#ad1010 50%,#1010ad 50%)}.top{height:96
                 std::abs(slot.viewport.scale - scale) > .02f ||
                 std::abs(slot.viewport.y - 230) > 1 || slot.viewport.fixedHeaderHeight < 89)
                 return fail("Missing toolbar motion preconditions");
-            const int depth = int(std::round(2 * draw().y));
-            if (depth != 2 * Metrics::kToolbarHeight) return fail("Unexpected toolbar depth");
             app.executeActiveTabJs(R"JS((()=>{
                 let n=0;
                 function step() {
@@ -8530,62 +8560,192 @@ body{background:linear-gradient(to right,#ad1010 50%,#1010ad 50%)}.top{height:96
                 }
                 requestAnimationFrame(step);
             })())JS");
-            int moves = 0, changes = 0, between = 0, advanced = 0, aligned = 0;
+            int moves = 0;
             float lastY = -1;
-            uint64_t lastRevision = 0;
-            std::array<int, 8> last{};
             for (int i = 0; i < 900 && title() != "Done"; ++i) {
                 const auto frame = drawFrame();
-                const float y = slot.viewport.y;
-                const auto revision = slot.frame.revision();
-                std::array<int, 8> sample{};
-                for (const auto& call : frame.images) {
-                    if (call.image.width() != 2400 || call.image.height() != depth) continue;
-                    const auto px = call.image.pixels();
-                    if (px.size() < size_t(2400 * depth * 4)) continue;
-                    for (int j = 0; j < 8; ++j) sample[j] = px[(((2 * j + 1) * depth / 16) * 2400 + 1680) * 4];
-                }
-                if (lastY >= 0 && lastY != y) {
-                    ++moves;
-                    changes += sample != last;
-                    if (revision == lastRevision) { ++between; advanced += sample != last; }
-                    float error = 0;
-                    for (int j = 0; j < 8; ++j) {
-                        const float cssY = y - (depth - (2 * j + 1) * depth / 16 - .5f) / (2 * scale);
-                        const float red = 18 + 209 * std::abs(std::fmod(cssY, 240.f) - 120) / 120;
-                        error += std::abs(sample[j] - red);
-                    }
-                    aligned += error < 8 * 20;
-                }
-                last = sample;
-                lastRevision = revision;
-                lastY = y;
+                if (!liveInset(frame) || !nativeTint().blurred)
+                    return fail("Video scroll disconnected the native document from the glass");
+                if (lastY >= 0 && lastY != slot.viewport.y) ++moves;
+                lastY = slot.viewport.y;
             }
-            std::cout << "Toolbar scale=" << scale << " changed=" << changes << "/" << moves
-                      << " between paints=" << advanced << "/" << between << " aligned=" << aligned << std::endl;
-            if (title() != "Done" || moves < 20 || changes * 10 < moves * 9 || advanced * 10 < between * 9 ||
-                aligned * 4 < moves * 3) return fail("Toolbar pixels stalled or lost their document position");
+            if (title() != "Done" || moves < 20) return fail("Video toolbar motion stopped");
+            // Probe at known positions in both directions. A retained strip
+            // cannot predict these jumps when the next paint skips a band.
+            for (int y : {360, 725, 1080, 725, 360}) {
+                app.executeActiveTabJs("scrollTo(0," + std::to_string(y) + ")");
+                for (int i = 0; i < 100 && std::abs(slot.viewport.y - y) > 1; ++i) draw();
+                const auto image = compositor();
+                if (!image || image.height() != 1600 || !liveInset(drawFrame()))
+                    return fail("Missing full compositor surface");
+                auto px = image.pixels();
+                for (int row : {12, 48, 92}) {
+                    const float cssY = y + (row + .5f - 104) / (2 * scale);
+                    const float red = 18 + 209 * std::abs(std::fmod(cssY, 240.f) - 120) / 120;
+                    const int actual = px[(row * image.width() + image.width() * 7 / 10) * 4];
+                    if (std::abs(actual - red) > 15) {
+                        std::cerr << "Inset y=" << y << " row=" << row << " scale=" << scale
+                                  << " expected=" << red << " actual=" << actual << '\n';
+                        return fail("Inset pixels lost their document position");
+                    }
+                }
+            }
             const bool dark = slot.darkPage;
             gesture(InputEvent::Magnify, ScrollPhase::Began, 0);
             const auto pickup = drawFrame();
             gesture(InputEvent::Magnify, ScrollPhase::Cancelled, 0);
-            if (slot.darkPage != dark || std::none_of(pickup.images.begin(), pickup.images.end(), [&](const auto& call) {
-                return call.image.width() == 2400 && call.image.height() == depth &&
-                    call.style.layer == ImageLayer::Backdrop && call.style.clipRect.w >= depth * .5f - 1;
-            })) {
-                std::cerr << "Pinch pickup scale=" << scale << " depth=" << depth
-                          << " dark=" << dark << " -> " << slot.darkPage << " images " << pickup.images.size() << '\n';
-                for (const auto& call : pickup.images) if (call.style.layer == ImageLayer::Backdrop)
-                    std::cerr << "backdrop " << call.image.width() << "x" << call.image.height()
-                              << " clip " << call.style.clipRect.w << '\n';
-                return fail("Pinch pickup dropped the scrolled toolbar rows or changed appearance");
-            }
+            if (slot.darkPage != dark || !liveInset(pickup))
+                return fail("Pinch pickup lost the live inset or changed appearance");
         }
         app.executeActiveTabJs("clearInterval(paint);v.srcObject.getTracks().forEach(t=>t.stop());v.srcObject=null");
         for (int i = 0; i < 12; ++i) draw();
+
+        // A full-width navigation bar can have exactly the same color as
+        // the feed. Its controls may live inside a web component. Check the
+        // native material on every frame, including the fast scroll probes.
+        const auto feed = dir / "feed.html";
+        std::ofstream(feed) << R"HTML(<!doctype html><title>Feed</title>
+            <style>
+              body {margin:0;background:white;--panel:white}
+              main {margin:auto;width:48%;height:5000px;
+                    background:repeating-linear-gradient(#131313 0 200px,#ed7011 200px 400px)}
+              aside {position:fixed;left:0;top:56px;bottom:0;width:20%;background:var(--panel)}
+            </style>
+            <feed-app></feed-app><aside></aside><main></main>
+            <script>
+              const root = document.querySelector('feed-app').attachShadow({mode:'open'});
+              root.innerHTML = '<nav style="position:fixed;inset:0 0 auto;height:56px;background:var(--panel);z-index:2"><input type="search"></nav>';
+              const bar = root.querySelector('nav');
+              function sweep() {
+                let n = 0;
+                function step() {
+                  scrollTo(0,310 + 14 * (48 - Math.abs(++n - 48)));
+                  if (n < 96) requestAnimationFrame(step);
+                  else document.title = 'Returned';
+                }
+                requestAnimationFrame(step);
+              }
+            </script>)HTML";
+        app.navigateActiveTab("file://" + feed.string());
+        if (!until("Feed")) return fail("Feed did not load");
+        auto checkFeed = [&](bool solid, bool dark) {
+            const auto frame = drawFrame();
+            const auto tint = nativeTint();
+            return liveInset(frame) && tint.blurred != solid &&
+                std::abs(tint.alpha - (solid ? 1.f : .84f)) < .005f &&
+                (dark ? tint.r < .12f : tint.r > .98f);
+        };
+        auto waitFeed = [&](bool solid, bool dark = false) {
+            int consecutive = 0;
+            for (int i = 0; i < 120; ++i) {
+                consecutive = checkFeed(solid, dark) ? consecutive + 1 : 0;
+                if (consecutive >= 15) return true;
+            }
+            return false;
+        };
+        if (!waitFeed(true)) return fail("Feed navigation was not solid at the origin");
+        app.executeActiveTabJs("sweep()");
+        int changes = 0;
+        float previous = 0;
+        for (int i = 0; i < 500 && title() != "Returned"; ++i) {
+            if (!checkFeed(true, false)) return fail("A feed card flashed through pinned navigation");
+            if (slot.viewport.y != previous) ++changes;
+            previous = slot.viewport.y;
+        }
+        if (changes < 12 || title() != "Returned" || !waitFeed(true))
+            return fail("Feed failed to return to opaque navigation");
+        app.executeActiveTabJs("document.querySelector('aside').remove();scrollTo(0,520)");
+        if (!waitFeed(true)) return fail("Closing the sidebar exposed the feed");
+        app.executeActiveTabJs("document.body.style.cssText='background:#0e1113;--panel:#0e1113';scrollTo(0,720)");
+        if (!waitFeed(true, true)) return fail("Dark navigation exposed the feed");
+        app.settingsStore().data().refractiveGlassToolbar = true;
+        if (!waitFeed(true, true)) return fail("Refractive toolbar exposed pinned feed content");
+        app.settingsStore().data().refractiveGlassToolbar = false;
+        app.executeActiveTabJs("bar.style.display='none'");
+        if (!waitFeed(false, true)) return fail("Hidden navigation left a solid cover at the same offset");
+        app.executeActiveTabJs("bar.style.display='block'");
+        if (!waitFeed(true, true)) return fail("Restoring navigation required a scroll");
+        app.executeActiveTabJs("document.body.style.cssText='';bar.style.background='#ffffff88'");
+        if (!waitFeed(true)) return fail("Translucent navigation did not blend with the page canvas");
+        app.executeActiveTabJs("bar.style.background='transparent'");
+        if (!waitFeed(true)) return fail("Fading the navigation discarded its last painted color");
+        app.executeActiveTabJs("bar.style.transform='translateY(-100%)'");
+        if (!waitFeed(true)) return fail("Translating the navigation discarded its last painted color");
+        app.executeActiveTabJs("bar.style.display='none'");
+        if (!waitFeed(false)) return fail("A header without a layout box retained its color");
+        app.executeActiveTabJs("bar.style.display='block';bar.style.transform='none'");
+        if (!waitFeed(false)) return fail("Newly visible transparent controls hid the live inset");
+        app.executeActiveTabJs("bar.style.background='white';scrollTo(0,980)");
+        if (!waitFeed(true)) return fail("Restored navigation leaked feed colors");
+        app.executeActiveTabJs("bar.remove();scrollTo(0,1050)");
+        if (!waitFeed(false)) return fail("Removing navigation left an opaque cover");
         return 0;
     }
     if (const auto* mode = std::getenv("SAFARIUM_TEST_NATIVE_GESTURES"); mode && std::string_view(mode) == "toolbar") {
+        // A wide pale card can dominate the pixel sampler even though the
+        // gutter is white and a smaller image is scrolling beside it.
+        renderer.resize(2400, 1600, 2);
+        const auto columns = dir / "columns.html";
+        std::ofstream(columns) << R"HTML(<!doctype html><title>Columns</title>
+            <style>
+              body {margin:0;height:2400px;background:white}
+              aside,main {position:absolute;top:120px;height:200px}
+              aside {left:60px;width:200px;background:linear-gradient(90deg,
+                     #f0f0f0 48px,#cb6e8c 48px 96px,#f0f0f0 96px)}
+              main {left:300px;right:40px;background:#ddf4ff}
+            </style><aside></aside><main></main>)HTML";
+        app.navigateActiveTab("file://" + columns.string());
+        if (!until("Columns")) return fail("Missing toolbar color columns");
+        for (int y : {0, 220, 420, 220, 0}) {
+            app.executeActiveTabJs("scrollTo(0," + std::to_string(y) + ")");
+            DrawList frame;
+            for (int i = 0; i < 120; ++i) {
+                frame = drawFrame();
+                const auto& slot = app.activeWebSlotForTesting();
+                // Check the first frame past the card for trailing color.
+                // At the other stops also allow the full-width tint to settle.
+                if (slot.viewport.y == y && slot.frame && (y == 420 || i >= 35)) break;
+                if (i == 119) return fail("Column scroll did not settle");
+            }
+            if (!liveInset(frame)) return fail("The page stopped at the toolbar boundary");
+            if (std::none_of(frame.uiMainRects.begin(), frame.uiMainRects.end(), [](const auto& rect) {
+                    return rect.clipRect.y == Metrics::kToolbarHeight && rect.clipRect.w == .5f &&
+                           rect.clipRect.z >= 1199 && std::abs(rect.fillColor.w - .10f) < .001f;
+                })) return fail("Missing single-pixel divider at the document edge");
+            const auto image = compositor();
+            if (!image || image.width() != 2400 || image.height() != 1600)
+                return fail("Cannot read uncropped scrolling columns");
+            const auto pixels = image.pixels();
+            auto rgb = [&](int x) { return pixels.data() + (8 * image.width() + x * 2) * 4; };
+            auto pink = [&](int x) { return int(rgb(x)[0]) - rgb(x)[1]; };
+            auto blue = [&](int x) { return int(rgb(x)[2]) - rgb(x)[0]; };
+            std::cout << "Columns y=" << y << " gutter=" << blue(32) << " pink=" << pink(132)
+                      << " edge=" << pink(162) << " gray=" << pink(180) << " card=" << blue(800) << std::endl;
+            if (std::abs(blue(32)) > 2 || std::abs(blue(180)) > 2)
+                return fail("The card tinted the gutter or adjacent image");
+            if (y == 220) {
+                if (std::abs(pink(132) - 93) > 6 || std::abs(blue(800) - 34) > 6 ||
+                    std::abs(pink(162)) > 4 || !nativeTint().blurred || nativeTint().alpha >= 1 ||
+                    std::abs(nativeTint().blurRadius - 6.f) > .25f)
+                    return fail("The native glass lost the underlying column colors");
+            } else if (std::abs(pink(132)) > 2 || std::abs(blue(800)) > 2) {
+                return fail("The toolbar retained colors after the columns scrolled away");
+            }
+        }
+        app.executeActiveTabJs("document.body.style.background='#f5f7fb radial-gradient(ellipse at 20% 0%,#dfebff,transparent 65%) fixed'");
+        for (int i = 0; i < 120; ++i) {
+            const auto frame = drawFrame();
+            const auto tint = nativeTint();
+            if (liveInset(frame) && !tint.blurred && tint.alpha >= .99f &&
+                std::abs(tint.r * 255 - 245) < 1 && std::abs(tint.g * 255 - 247) < 1 &&
+                std::abs(tint.b * 255 - 251) < 1) {
+                if (std::none_of(frame.texts.begin(), frame.texts.end(), [](const auto& label) {
+                        return label.text == "sf:safari" && label.sizePt == 13 && label.y < Metrics::kToolbarHeight;
+                    })) return fail("A generated domain icon masked the local file compass");
+                break;
+            }
+            if (i == 119) return fail("A translucent root gradient bled into the resting toolbar");
+        }
         // Two pinned navigation rows cover the moving cards. Inspect the
         // composited frost above the controls, including the return trip.
         const auto page = dir / "toolbar.html";
@@ -8598,8 +8758,8 @@ body{background:linear-gradient(to right,#ad1010 50%,#1010ad 50%)}.top{height:96
               nav {top:74px;height:36px;background:#135bda}
               main {position:absolute;top:160px;width:100%;height:80px;
                     background:linear-gradient(90deg,#4285f4 50%,#48e05e 50%)}
-              section {position:absolute;top:460px;left:5%;width:20%;height:30px;background:#333}
-            </style><header></header><nav></nav><main></main><section></section>)HTML";
+              section {position:fixed;top:110px;right:26px;width:376px;height:268px;background:white}
+            </style><header></header><nav></nav><main></main><section>Fixed panel</section>)HTML";
         app.navigateActiveTab("file://" + page.string());
         if (!until("Cards")) return fail("Pinned navigation fixture did not load");
         // A title can arrive before the first native snapshot. Wait until
@@ -8632,7 +8792,7 @@ body{background:linear-gradient(to right,#ad1010 50%,#1010ad 50%)}.top{height:96
                     if (!image.afterRects || image.afterRects > frame.backdropRects.size()) return false;
                     const auto& gap = frame.backdropRects[image.afterRects - 1];
                     const auto& clip = image.style.clipRect;
-                    if (gap.fillColor.w < 1 || gap.y != rest.y || gap.w != rest.w ||
+                    if (gap.fillColor.w < 1 || gap.y != Metrics::kToolbarHeight || gap.w != rest.w ||
                         clip.y != gap.y || clip.w > gap.h ||
                         gap.y + gap.h > frame.underlayPunchoutRect.y + .01f) return false;
                     hasSpinner = true;
@@ -8642,7 +8802,7 @@ body{background:linear-gradient(to right,#ad1010 50%,#1010ad 50%)}.top{height:96
         };
         gesture(InputEvent::Scroll, ScrollPhase::MayBegin, 0);
         gesture(InputEvent::Scroll, ScrollPhase::Began, 0, 16);
-        if (!checkReveal(false) || gesture(InputEvent::Scroll, ScrollPhase::Changed, 0, 33).y <= rest.y + 20 ||
+        if (!checkReveal(false) || gesture(InputEvent::Scroll, ScrollPhase::Changed, 0, 33).y <= Metrics::kToolbarHeight + 20 ||
             !checkReveal(true)) return fail("Direct pull did not reveal the spinner before reload");
         gesture(InputEvent::Scroll, ScrollPhase::Changed, 0, -33);
         if (!checkReveal(false)) return fail("Reversing the pull did not hide the preview");
@@ -8658,10 +8818,12 @@ body{background:linear-gradient(to right,#ad1010 50%,#1010ad 50%)}.top{height:96
         if (std::abs(draw().y - rest.y) > .5f) return fail("Overscroll did not settle");
         // Expand the fixed header while scrolling, then repeat under a
         // sticky header. An inline wrapper has no scroll containment box.
-        enum Action { Opaque, Reveal, ShowNav, HideNav, MountSticky };
+        enum Action { Opaque, Reveal, ShowNav, HideNav, MountSticky, CanvasNav, ContrastNav };
         struct Step { int y; Action action = ShowNav; };
         const Step steps[] = {{0, Opaque}, {224, Opaque}, {0, Reveal}, {118}, {224}, {320}, {224}, {0}, {32, HideNav}, {224},
-                              {0, MountSticky}, {118}, {224}, {320}, {224}, {0}};
+                              {0, MountSticky}, {118}, {224}, {320}, {224}, {0},
+                              {0, CanvasNav}, {118, CanvasNav}, {224, CanvasNav}, {320, CanvasNav},
+                              {224, CanvasNav}, {224, ContrastNav}, {0, CanvasNav}};
         for (auto [y, action] : steps) {
             if (action == Reveal)
                 app.executeActiveTabJs("document.body.classList.add('translucent')");
@@ -8677,22 +8839,41 @@ body{background:linear-gradient(to right,#ad1010 50%,#1010ad 50%)}.top{height:96
                     header.append(nav);
                 })())JS");
             }
+            // The same sticky box grows a second row. A scripted scroll
+            // can pick up a change of backing at the same offset.
+            if (action == CanvasNav || action == ContrastNav) {
+                app.executeActiveTabJs("document.body.classList.remove('translucent');"
+                    "document.querySelector('nav').style.cssText='position:absolute;top:60px;"
+                    "background:#e32824;height:" + std::string(y ? "45px" : "0") + "';"
+                    "document.querySelector('header').style.cssText='position:sticky;top:0;height:" +
+                    std::string(y ? "105px" : "60px") + ";background:" +
+                    (action == CanvasNav ? "white" : "#333") + "'");
+            }
             app.executeActiveTabJs("document.querySelector('nav').hidden=" + std::string(action == HideNav ? "true" : "false") +
                 "; scrollTo(0," + std::to_string(y) +
                 "); requestAnimationFrame(()=>document.title='Row '+scrollY)");
             if (!until(("Row " + std::to_string(y)).c_str())) return fail("Card scroll did not settle");
             for (int i = 0; i < 30; ++i) draw();
             const auto& slot = app.activeWebSlotForTesting();
-            if (!slot.hasDomFixedHeader || slot.hasFullWidthOpaqueStickyHeader != (action == Opaque) ||
-                slot.stickyHeaderSettled != (action == Opaque))
-                return fail("Changing header opacity did not update scroll capture");
+            const bool opaque = action == Opaque || action == CanvasNav || action == ContrastNav;
+            if (!slot.hasDomFixedHeader || slot.hasFullWidthOpaqueStickyHeader != opaque ||
+                slot.stickyHeaderSettled != opaque)
+                return fail("Changing the header backing did not update the pinned row metrics");
+            if (action == CanvasNav && (slot.domFixedHeaderColor.w < .99f ||
+                slot.viewport.fixedHeaderHeight != (y ? 105 : 60)))
+                return fail("Live toolbar lost the opaque navigation row or its height");
             DrawList frame;
             app.buildDrawList(frame, renderer);
-            const auto path = dir / "toolbar.png";
-            if (!renderer.captureNextFrameToPNG(path.string()) || !renderer.renderImmediate(frame, true))
-                return fail("Cannot render Default toolbar");
-            const auto image = loadImageFile(path);
-            if (!image) return fail("Cannot read Default toolbar");
+            const auto tint = nativeTint();
+            if (!liveInset(frame) || tint.blurred || std::abs(tint.alpha - 1.f) > .005f)
+                return fail("Header selected the wrong native toolbar backing");
+            if (action == ContrastNav) {
+                if (std::abs(tint.r - .2f) > .02f || !slot.darkPage)
+                    return fail("Scripted scroll lost a change of header color");
+            } else if (y > 0 && (tint.r < .98f || tint.g < .98f || tint.b < .98f || slot.darkPage))
+                return fail("Docked navigation recolored the inset or inverted the controls");
+            const auto image = compositor();
+            if (!image || image.height() != 1600) return fail("Cannot read the live inset above the header");
             const auto pixels = image.pixels();
             auto chroma = [&](int eighth, int channel) {
                 const size_t at = (size_t(image.height() / 160) * image.width() + image.width() * eighth / 8) * 4;
@@ -8700,20 +8881,145 @@ body{background:linear-gradient(to right,#ad1010 50%,#1010ad 50%)}.top{height:96
             };
             const int blue = chroma(2, 2), green = chroma(7, 1);
             std::cout << "Toolbar at " << y << " blue " << blue << " green " << green << '\n';
-            if (y == 224 && action != Opaque) {
+            if (y == 224) {
                 if (blue < 10 || green < 10) return fail("Cards did not emerge above both pinned rows");
             } else if (std::abs(blue) > 6 || std::abs(green) > 6) {
                 return fail("Pinned navigation or stale card leaked into the toolbar");
             }
         }
-        // The native child can scroll several times during one capture.
-        // Check the actual strip pixels on those intermediate draws in both directions.
-        // Seed the whole gradient at the origin before it passes behind the header.
+        // A user scroll keeps a resized header's color. A remount releases
+        // it, even with identical dimensions and a logo at the same point.
+        const auto footer = dir / "footer.html";
+        std::ofstream(footer) << R"HTML(<!doctype html><title>Footer</title>
+            <style>
+              body {margin:0;background:white}
+              header {position:sticky;top:0;height:61px;background:white}
+              header span {display:block;margin-left:12%;width:20%;height:60px;
+                           background:linear-gradient(90deg,transparent,transparent)}
+              main {height:2300px;background:linear-gradient(90deg,#180d06 55%,#feb536 55%)}
+              footer {height:480px}
+            </style><header><span>Logo</span></header><main></main><footer></footer>
+            <script>
+              // The travel navigation remounts when the search field appears.
+              onscroll = () => {
+                const h = document.querySelector('header');
+                if (h.hasAttribute('compact') === (scrollY > 0)) return;
+                if (window.resizeOnly) {
+                  h.style.height = scrollY > 0 ? '105px' : '61px';
+                  h.toggleAttribute('compact', scrollY > 0);
+                  return;
+                }
+                const next = h.cloneNode(true);
+                next.toggleAttribute('compact', scrollY > 0);
+                h.replaceWith(next);
+              };
+            </script>)HTML";
+        app.toolbar().newTab();
+        app.navigateActiveTab("file://" + footer.string());
+        if (!until("Footer")) return fail("Footer page did not load");
+        auto footerGlass = [&](const DrawList& frame) {
+            const auto tint = nativeTint();
+            return liveInset(frame) && tint.blurred && std::abs(tint.alpha - .84f) < .005f;
+        };
+        for (bool resized : {true, false}) {
+            app.executeActiveTabJs(resized ? "window.resizeOnly=true" : "window.resizeOnly=false");
+            for (int i = 0; i < 25; ++i) draw();
+            const auto& tab = app.activeWebSlotForTesting();
+            if (tab.viewport.y > 1 || !tab.extendsTopColor) return fail("Missing header at the origin");
+            tab.tab->sendMouseWheel(600, 400, 0, -360);
+            int stable = 0;
+            for (int i = 0; i < 120 && stable < 12; ++i) {
+                const auto frame = drawFrame();
+                const bool matches = tab.viewport.y > 100 && tab.viewport.fixedHeaderHeight == (resized ? 105 : 61) &&
+                    (resized ? (liveInset(frame) && !nativeTint().blurred && tab.extendsTopColor) : footerGlass(frame));
+                stable = matches ? stable + 1 : 0;
+            }
+            if (stable < 12) {
+                std::cerr << "Scroll y=" << tab.viewport.y << " height=" << tab.viewport.fixedHeaderHeight
+                          << " extended=" << tab.extendsTopColor << " blurred=" << nativeTint().blurred << '\n';
+                return fail(resized ? "Resizing a header released its color" :
+                    "A replacement header covered the live inset during user scroll");
+            }
+            if (resized) {
+                app.executeActiveTabJs("scrollTo(0,0)");
+                for (int i = 0; i < 100; ++i) {
+                    draw();
+                    if (tab.viewport.y <= 1 && tab.viewport.fixedHeaderHeight == 61 && tab.extendsTopColor) break;
+                    if (i == 99) return fail("Resized header did not return to its initial layout");
+                }
+            }
+        }
+        for (int d : {0, 269, 0}) {
+            app.executeActiveTabJs("scrollTo(0,document.documentElement.scrollHeight-innerHeight-" +
+                std::to_string(d) + ")");
+            int settled = 0;
+            for (int i = 0; i < 120 && settled < 35; ++i) {
+                const auto frame = drawFrame();
+                const auto& v = app.activeWebSlotForTesting().viewport;
+                if (v.y < 1000 || v.fixedHeaderHeight != 61) continue;
+                if (!footerGlass(frame))
+                    return fail("Decorated navigation covered the inset while scrolling or settling");
+                settled = std::abs(v.contentHeight - v.y - v.height - d) <= 1 ? settled + 1 : 0;
+            }
+            if (settled < 35) return fail("Footer did not settle at the requested offset");
+            const auto image = compositor();
+            if (!image || image.width() != 2400 || image.height() != 1600)
+                return fail("Missing footer compositor frame");
+            const auto pixels = image.pixels();
+            const auto red = [&](int x) { return pixels[(20 * image.width() + x) * 4]; };
+            if (red(600) > 45 || red(1800) < 230)
+                return fail("Footer artwork did not extend under the toolbar");
+        }
+        gesture(InputEvent::Scroll, ScrollPhase::MayBegin, 0);
+        gesture(InputEvent::Scroll, ScrollPhase::Began, 0, -36);
+        for (int i = 0; i < 12; ++i) {
+            gesture(InputEvent::Scroll, ScrollPhase::Changed, 0, -64);
+            if (!footerGlass(drawFrame())) return fail("Bottom stretch hid the native toolbar glass");
+        }
+        gesture(InputEvent::Scroll, ScrollPhase::Ended, 0);
+        for (int i = 0; i < 65; ++i)
+            if (!footerGlass(drawFrame())) return fail("Bottom return hid the native toolbar glass");
+        app.executeActiveTabJs("scrollTo(0,0)");
+        for (int i = 0; i < 90; ++i) {
+            draw();
+            const auto tint = nativeTint();
+            if (tint.blurred) {
+                if (i == 89) return fail("Missing solid navigation at the page origin");
+                continue;
+            }
+            if (tint.animating || tint.alpha < .99f)
+                return fail("Filter was removed before the toolbar became opaque");
+            break;
+        }
+        // The same foreground decoration must also leave a distinct
+        // masthead dark. A patterned backing has no uniform tint to extend.
+        app.executeActiveTabJs("onscroll=null;document.querySelector('header').style.background='#191919'");
+        for (int i = 0; i < 90; ++i) {
+            draw();
+            if (nativeTint().r < .15f && app.activeWebSlotForTesting().hasDomFixedHeader) break;
+            if (i == 89) return fail("A logo vetoed the dark masthead color");
+        }
+        app.executeActiveTabJs("scrollTo(0,document.body.scrollHeight)");
+        for (int i = 0; i < 40; ++i) {
+            draw();
+            const auto tint = nativeTint();
+            if (tint.blurred || tint.r > .15f || tint.alpha < .99f)
+                return fail("Dark masthead changed while scrolling or settling");
+        }
+        app.executeActiveTabJs("document.querySelector('header').style.background='linear-gradient(90deg,white,silver)'");
+        for (int i = 0; i < 90; ++i) {
+            const auto frame = drawFrame();
+            const auto& slot = app.activeWebSlotForTesting();
+            if (slot.viewport.y > 1000 && slot.hasFullWidthOpaqueStickyHeader &&
+                !slot.hasDomFixedHeader && liveInset(frame) && !nativeTint().blurred && nativeTint().r > .98f) break;
+            if (i == 89) return fail("An opaque gradient did not extend the page canvas");
+        }
+        // The live compositor should keep moving between preview captures.
         const auto bands = dir / "bands.html";
         std::ofstream(bands) << R"HTML(<!doctype html><title>Bands</title>
             <style>
               body {margin:0;height:1800px;background:repeating-linear-gradient(#e32c20,#1256dc 80px,#e32c20 160px)}
-              header {position:sticky;top:0;height:104px;background:rgba(255,255,255,.92)}
+              header {position:sticky;top:0;height:104px;box-sizing:border-box;border-bottom:1px solid silver}
             </style><body><span><header></header></span>)HTML";
         app.navigateActiveTab("file://" + bands.string());
         if (!until("Bands") || !originPainted(104)) return fail("Missing initial painted bands");
@@ -8728,43 +9034,23 @@ body{background:linear-gradient(to right,#ad1010 50%,#1010ad 50%)}.top{height:96
             }
             requestAnimationFrame(move);
         })())JS");
-        int moves = 0, updates = 0, between = 0, advanced = 0;
+        int moves = 0, between = 0;
         float lastY = -1;
         uint64_t lastRevision = 0;
-        std::array<uint8_t, 8> last{};
         for (int i = 0; i < 500 && title() != "Returned"; ++i) {
-            CFRunLoopRunInMode(kCFRunLoopDefaultMode, .005, false);
-            app.tick(.01f);
-            DrawList frame;
-            app.buildDrawList(frame, renderer);
+            const auto frame = drawFrame();
             const auto& slot = app.activeWebSlotForTesting();
-            const float y = slot.viewport.y;
-            const auto revision = slot.frame.revision();
-            std::array<uint8_t, 8> sample{};
-            for (const auto& call : frame.images) {
-                if (call.image.width() != 2400 || call.image.height() != 104) continue;
-                const auto pixels = call.image.pixels();
-                for (int row = 0; row < 8; ++row)
-                    sample[row] = pixels[(size_t(6 + 12 * row) * 2400 + 600) * 4];
-            }
-            if (lastY >= 0 && lastY != y) {
+            if (!liveInset(frame) || !nativeTint().blurred)
+                return fail("Scrolling bands lost their native backdrop");
+            if (lastY >= 0 && lastY != slot.viewport.y) {
                 ++moves;
-                updates += sample != last;
-                if (revision == lastRevision) {
-                    ++between;
-                    advanced += sample != last;
-                }
+                if (slot.frame.revision() == lastRevision) ++between;
             }
-            lastY = y;
-            lastRevision = revision;
-            last = sample;
-            std::this_thread::sleep_for(5ms);
+            lastY = slot.viewport.y;
+            lastRevision = slot.frame.revision();
         }
-        std::cout << "Toolbar changed on " << updates << "/" << moves << " scroll draws, "
-                  << advanced << "/" << between << " between snapshots\n";
-        if (title() != "Returned" || moves < 10 || updates * 10 < moves * 9 ||
-            (between >= 5 && advanced * 10 < between * 9))
-            return fail("Toolbar stalled between native snapshots");
+        if (title() != "Returned" || moves < 10 || between < 5)
+            return fail("Native scroll did not advance independently of snapshots");
         return 0;
     }
 
@@ -8777,8 +9063,8 @@ body{background:linear-gradient(to right,#ad1010 50%,#1010ad 50%)}.top{height:96
         auto& cache = app.browserProfile()->thumbnailCache;
         auto matches = [](const Image& image, int shade) {
             std::vector<uint8_t> row;
-            return image.width() == 2400 && image.height() >= 1400 && image.readTopRowsRGBA(1, row) &&
-                   !row.empty() && std::abs(int(row[0]) - shade) <= 5;
+            return image.width() == 2400 && image.height() == 1496 && image.readTopRowsRGBA(13, row) &&
+                   std::abs(int(row[(12 * 2400 + 20) * 4]) - shade) <= 5;
         };
         auto painted = [&](const char* page, int shade) {
             if (!until(page)) return false;
@@ -8970,9 +9256,12 @@ body{background:linear-gradient(to right,#ad1010 50%,#1010ad 50%)}.top{height:96
                         return fail("History gesture enlarged a reduced-resolution capture");
                     if (std::abs(cmd.frame.x * 2 - std::round(cmd.frame.x * 2)) > .001f)
                         return fail("History preview moved by fractional device pixels");
+                    // The corner includes Chromium's inset edge shading.
+                    // Sample the gradient ten points into the document.
                     std::vector<uint8_t> row;
-                    if (cmd.image.readTopRowsRGBA(1, row) && !row.empty() &&
-                        std::abs(int(row[0]) - (25 + current * 38)) < 10) found = true;
+                    if (cmd.image.height() == 1496 && cmd.image.readTopRowsRGBA(13, row) &&
+                        std::abs(int(row[(12 * cmd.image.width() + 20) * 4]) - (25 + current * 38)) < 10)
+                        found = true;
                 }
                 if (!found) {
                     std::cerr << "Missing original capture for " << pageName(current) << '\n';
@@ -9303,16 +9592,18 @@ body{background:linear-gradient(to right,#ad1010 50%,#1010ad 50%)}.top{height:96
     for (int i = 0; i < 60; ++i) draw();
     if (chrome.y < .7f) return fail("Missing loading screen tint");
     app.executeActiveTabJs("document.body.style.background='linear-gradient(blue,navy)';");
-    bool intermediate = false;
-    for (int i = 0; i < 120 && (chrome.z < .7f || chrome.y > .2f); ++i) {
-        const auto previous = chrome;
+    // Core Animation now interpolates the native tint. Inspect the color
+    // animation on that layer, since Metal never draws the intermediate colors.
+    bool animating = false;
+    for (int i = 0; i < 120; ++i) {
         draw();
-        if (std::abs(chrome.z - previous.z) > .25f) return fail("Toolbar flashed between paints");
-        if (chrome.z > .2f && chrome.z < .7f) intermediate = true;
+        const auto tint = nativeTint();
+        animating |= tint.animating && tint.b > .7f && tint.g < .2f;
+        if (animating) break;
     }
-    if (!intermediate || chrome.z < .7f || chrome.y > .2f) {
+    if (!animating || chrome.z < .7f || chrome.y > .2f) {
         std::cerr << "Toolbar tint " << chrome.x << " " << chrome.y << " " << chrome.z
-                  << " intermediate " << intermediate << '\n';
+                  << " animated " << animating << '\n';
         return fail("Toolbar did not fade away from the loading screen tint");
     }
 
@@ -9334,7 +9625,12 @@ body{background:linear-gradient(to right,#ad1010 50%,#1010ad 50%)}.top{height:96
     int last = 0, changes = 0;
     for (int i = 0; i < 600 && title() == "scrolling"; ++i) {
         draw();
-        const int color = chrome.x > chrome.z + .4f ? 1 : chrome.z > chrome.x + .4f ? 2 : 0;
+        if (!liveInset(drawFrame())) return fail("Running animation lost the native inset");
+        const auto document = compositor();
+        if (!document || document.height() != 1600) return fail("Missing animated compositor frame");
+        const auto pixels = document.pixels();
+        const auto at = (48 * document.width() + document.width() / 2) * 4;
+        const int color = pixels[at] > pixels[at + 2] + 100 ? 1 : pixels[at + 2] > pixels[at] + 100 ? 2 : 0;
         if (!color) continue;
         if (last && color != last) ++changes;
         last = color;
@@ -12910,6 +13206,7 @@ static int exerciseSettingsPreviews(const fs::path& dir, const fs::path& shots) 
 }
 
 int exerciseMacWindowButtons(SafariumApp& app);
+int exerciseMacActivationClicks(SafariumApp& app, const std::string& url);
 int exerciseMacContextMenu(SafariumApp& app, const std::string& url);
 
 #ifdef __APPLE__
@@ -13077,6 +13374,66 @@ static int exerciseMacForceLookUpCaret(SafariumApp& app, const fs::path& dir, Re
         std::cerr << "[LOOKUP CARET] gradHit textLuma=" << gradHit.textLuma << " bgLuma=" << gradHit.bgLuma << '\n';
         return fail("prepareMacForceLookUpAtPoint did not measure background-clip:text / oklch dark luminance");
     }
+
+    // Measure the same word through different DOM boundaries using the live renderer.
+    auto hitAt = [&](const Json& point) {
+        auto result = std::make_shared<std::optional<MacLookUpHit>>();
+        if (!point.isObject()) return MacLookUpHit{};
+        app.prepareMacForceLookUpAtPointForTesting(
+            web.x + float(point.get("x").asDouble()), web.y + float(point.get("y").asDouble()),
+            [result](MacLookUpHit hit) { *result = std::move(hit); });
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(4);
+        while (!*result && std::chrono::steady_clock::now() < deadline) pump(10);
+        if (!*result) std::cerr << "[LOOKUP CARET] timed out waiting for hit\n";
+        return result->value_or(MacLookUpHit{});
+    };
+    const auto points = evalJson(R"JS((() => {
+        document.body.innerHTML = '<div id="outer"></div><input id="field"><textarea id="area"></textarea>' +
+            '<input type="password" id="secret"><input id="masked" style="-webkit-text-security:disc">' +
+            '<span id="word">wonderful</span> <a id="link" href="https://example.org/">wonderful</a>';
+        const middle = el => {
+            const b = el.getBoundingClientRect();
+            return {x:b.left + b.width / 2, y:b.top + b.height / 2};
+        };
+        const outer = document.querySelector('#outer').attachShadow({mode:'open'});
+        outer.innerHTML = '<div></div>';
+        const inner = outer.firstChild.attachShadow({mode:'open'});
+        inner.innerHTML = '<span>wonderful</span>';
+        const points = {shadow:middle(inner.firstChild)};
+        for (const el of document.querySelectorAll('input,textarea')) {
+            el.style.cssText += ';display:block;font:16px/24px monospace;width:260px;padding:0;border:0';
+            el.value = el.id === 'area' ? 'first line\nhello wonderful' : 'hello wonderful';
+            const b = el.getBoundingClientRect();
+            points[el.id] = {x:b.left + 100, y:b.top + (el.id === 'area' ? 36 : 12)};
+        }
+        points.word = middle(document.querySelector('#word'));
+        points.link = middle(document.querySelector('#link'));
+        const field = document.querySelector('#field');
+        field.focus(); field.setSelectionRange(1,4);
+        return points;
+    })())JS");
+    for (const char* key : {"shadow", "field", "area"}) {
+        const auto& pt = points.get(key);
+        const auto hit = hitAt(pt);
+        const float x = web.x + float(pt.get("x").asDouble()), y = web.y + float(pt.get("y").asDouble());
+        if (hit.term != "wonderful" || x < hit.rectX || x > hit.rectX + hit.rectW ||
+            y < hit.rectY || y > hit.rectY + hit.rectH) {
+            std::cerr << "[LOOKUP CARET] element=" << key << '\n';
+            return fail("missing word or incorrect highlight bounds");
+        }
+    }
+    if (!evalJson("document.activeElement.id === 'field' && document.activeElement.selectionStart === 1 && "
+                  "document.activeElement.selectionEnd === 4").asBool(false))
+        return fail("lookup changed the text field's selection or focus");
+    for (const char* key : {"secret", "masked"}) {
+        if (!hitAt(points.get(key)).term.empty()) return fail("lookup disclosed masked text");
+    }
+    evalJson("CanvasRenderingContext2D.prototype.getImageData = () => { throw Error('blocked'); }; true");
+    const auto word = hitAt(points.get("word"));
+    if (word.term != "wonderful" || word.textLuma != -1.f || word.bgLuma != -1.f)
+        return fail("blocked canvas readback interrupted word lookup");
+    if (hitAt(points.get("link")).linkUrl != "https://example.org/")
+        return fail("blocked canvas readback interrupted link preview");
     return 0;
 }
 #endif
@@ -13199,8 +13556,10 @@ int main(int argc, char** argv) {
     auto& engine = WebEngine::shared();
     int result = 1;
     if (engine.initialize(argc, argv, nullptr, &app.privacyEngine(), app.settingsStore().data().downloadsLocation)) {
-        if (std::getenv("SAFARIUM_TEST_NATIVE_CONTEXT_MENU")) {
-            result = exerciseMacContextMenu(app, "file://" + page.string());
+        const bool activation = std::getenv("SAFARIUM_TEST_ACTIVATION_CLICK") != nullptr;
+        if (activation || std::getenv("SAFARIUM_TEST_NATIVE_CONTEXT_MENU")) {
+            const auto test = activation ? exerciseMacActivationClicks : exerciseMacContextMenu;
+            result = test(app, "file://" + page.string());
             engine.shutdown();
             fs::remove_all(dir);
             return result;
@@ -13208,6 +13567,7 @@ int main(int argc, char** argv) {
         const bool native = std::getenv("SAFARIUM_TEST_NATIVE_GESTURES") != nullptr;
         auto runTests = [&](Renderer& renderer) {
             app.setReducedMotion(false);
+            if (std::getenv("SAFARIUM_TEST_IMAGE_DRAG")) return exerciseImageDrag(dir);
             if (native) return exerciseNativeGestures(app, renderer, dir);
             if (std::getenv("SAFARIUM_TEST_TRANSITIONS")) return exercisePageTransitions(app, renderer, dir);
             if (devToolsOnly) return exerciseDevTools(app, page, renderer);

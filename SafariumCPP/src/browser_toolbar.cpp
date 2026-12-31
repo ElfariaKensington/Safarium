@@ -24,6 +24,35 @@ constexpr auto regular = FontWeight::Regular;
 constexpr float longPressDelay = .35f;
 constexpr float compactTabLabelMinWidth = 84.f;
 constexpr float addressEditDuration = .155f;
+
+// Keep the same shaped glyph run through the fade, including ligatures and
+// multi-byte filenames. Only its clip and opacity change at the trailing edge.
+void drawAddressLabel(const ElementContext& c, DrawList& out, Renderer& renderer,
+                      const std::string& address, float x, float cy, float left, float right) {
+    const float width = right - x;
+    if (width < 13.f) return;
+    const auto fit = fitToolbarLabel(renderer, address, width);
+    if (fit == address) {
+        drawTabLabel(c, out, fit, x, cy, left, right, true);
+        return;
+    }
+    auto run = fitToolbarLabel(renderer, address, width + 32.f);
+    if (run != address && run.ends_with("…")) run.resize(run.size() - std::string_view("…").size());
+    if (run.empty()) return;
+    const int fade = std::min(16, int(width * .45f));
+    const float end = std::floor(right);
+    const auto before = out.texts.size();
+    drawTabLabel(c, out, run, x, cy, left, end - fade, true);
+    if (out.texts.size() == before) return;
+    auto slice = out.texts.back();
+    const auto alpha = slice.color.w;
+    slice.clipRect.z = 1.f;
+    for (int i = 0; i < fade; ++i) {
+        slice.clipRect.x = end - fade + i;
+        slice.color.w = alpha * (1.f - (i + .5f) / fade);
+        out.texts.push_back(slice);
+    }
+}
 constexpr auto addressPrompt = "Search or enter website name";
 
 // Match Safari's 12 × 9 page-menu bars (two 12pt bars + one 8pt bar, crisp 1pt stroke).
@@ -1585,6 +1614,7 @@ void BrowserToolbar::send(Action a, int i) {
 }
 void BrowserToolbar::cancel() {
     down_ = {};
+    pendingTextDrag_ = false;
     pagePressConsumed_ = false;
     gesture_ = SelectionGesture::None;
     dragging_ = false;
@@ -1757,6 +1787,37 @@ void BrowserToolbar::scrollAddressRowIntoView(float rowTop, float rowBottom) {
                                   .contentHeight = addressPanelHeight,
                                   .viewportHeight = panel.h,
                                   .synchronousPosition = true}, true, time_);
+}
+
+bool BrowserToolbar::acceptsAddressText(Vec2 point) const {
+    if (overviewActive || distractionControlActive_ || selected < 0 || selected >= int(tabs.size())) return false;
+    return tabAt(point) == selected;
+}
+
+bool BrowserToolbar::dropAddressText(Vec2 point, const std::string& text, bool local, bool copy) {
+    if (!acceptsAddressText(point) || text.empty()) return false;
+    if (!editing_) focusAddress();
+    if (!editing_) return false;
+    const auto first = edit_.selMin(), last = edit_.selMax();
+    const auto at = std::min(edit_.text.size(), edit_.byteAtLocalX(point.x - edit_.lastTextOriginX + edit_.scrollX));
+    if (local && edit_.hasSelection() && edit_.selectedText() == text) {
+        if (!copy && at >= first && at <= last) return false;
+        // Replace a single range so Undo restores the original selection.
+        if (copy) {
+            if (!edit_.replaceRange(at, at, text, time_)) return false;
+        } else if (at < first) {
+            if (!edit_.replaceRange(at, last, text + edit_.text.substr(at, first - at), time_)) return false;
+        } else {
+            if (!edit_.replaceRange(first, at, edit_.text.substr(last, at - last) + text, time_)) return false;
+        }
+        edit_.selAnchor = at < first || copy ? at : at - text.size();
+        edit_.caret = edit_.selAnchor + text.size();
+    } else if (first == last) {
+        if (!edit_.replaceRange(at, at, text, time_)) return false;
+    } else if (!edit_.replaceRange(first, last, text, time_)) return false;
+    addressCompletion = {};
+    if (onAddressEdited) onAddressEdited(edit_.text);
+    return true;
 }
 
 void BrowserToolbar::focusAddress() {
@@ -2550,7 +2611,12 @@ bool BrowserToolbar::input(const InputEvent &e) {
         }
         if (h.part == Part::Editor) {
             addressCompletion = {};
-            edit_.handleMouseDown(e.x, e.clickCount, e.shift, time_);
+            // A press inside a selection is ambiguous until it moves or
+            // releases. Keep the selected bytes intact for the drag source.
+            const float x = e.x - edit_.lastTextOriginX + edit_.scrollX;
+            pendingTextDrag_ = onDragAddressText && e.clickCount <= 1 && !e.shift &&
+                edit_.hasSelection() && x >= edit_.xAtByte(edit_.selMin()) && x < edit_.xAtByte(edit_.selMax());
+            if (!pendingTextDrag_) edit_.handleMouseDown(e.x, e.clickCount, e.shift, time_);
         } else {
             addressCompletion = {};
             editing_ = false;
@@ -2563,6 +2629,16 @@ bool BrowserToolbar::input(const InputEvent &e) {
     }
     if (e.type == E::MouseMove) {
         if (h != down_) cancelPagePress();
+        if (down_.part == Part::Editor && pendingTextDrag_) {
+            if (std::hypot(mouse_.x - origin_.x, mouse_.y - origin_.y) < 4.f) return true;
+            const auto text = edit_.selectedText();
+            pendingTextDrag_ = false;
+            if (!text.empty() && onDragAddressText && onDragAddressText(text)) {
+                cancel(); // Native dragging consumes the release.
+                return true;
+            }
+            edit_.handleMouseDown(origin_.x, 1, false, time_);
+        }
         if (down_.part == Part::Editor) edit_.handleMouseDrag(e.x, time_);
         const bool tabPress = down_.part == Part::Tab;
         const bool tabMoved = tabPress && startsTabDrag(track_, origin_, mouse_, false, tabs.size() == 1);
@@ -2628,6 +2704,8 @@ bool BrowserToolbar::input(const InputEvent &e) {
     }
     if (e.type == E::MouseUp) {
         auto pressed = down_;
+        if (pressed.part == Part::Editor && pendingTextDrag_)
+            edit_.handleMouseDown(origin_.x, 1, false, time_);
         const bool consumed = pagePressConsumed_;
         auto gesture = gesture_;
         bool drag = dragging_;
@@ -3436,6 +3514,7 @@ static void drawReaderOutlineGlyph(const ElementContext& c, DrawList& out, Vec2 
 void BrowserToolbar::drawTab(const ElementContext &c, DrawList &out, Renderer &renderer, int i, Rect r, bool moving,
                              bool current) {
     const auto &tab = tabs[i];
+    const bool file = tab.address.starts_with("file://");
     const bool privateCurrent = privateMode && current;
     bool dark = c.darkMode;
     float over = departing_ < 0 && i == hoveredTab_ ? 1.f : 0.f;
@@ -3453,7 +3532,7 @@ void BrowserToolbar::drawTab(const ElementContext &c, DrawList &out, Renderer &r
         if (tab.favicon)
             drawToolbarArtwork(c, out, tab.favicon, icon, alpha, 0);
         else
-            putTextCmd(c, out, tab.address.empty() ? "sf:star" : "sf:globe", r.center().x, cy,
+            putTextCmd(c, out, tab.address.empty() ? "sf:star" : file ? "sf:safari" : "sf:globe", r.center().x, cy,
                        std::min(size, 13.f), regular, toolbarInk(c, .51f * alpha), 1);
         return;
     }
@@ -3525,6 +3604,15 @@ void BrowserToolbar::drawTab(const ElementContext &c, DrawList &out, Renderer &r
         layout.shared = layout.icon.x < ui.close + 8.f;
         layout.closeX = layout.shared ? layout.icon.center().x : ui.close;
     }
+    // An overflowing address starts at a fixed inset. The fitted prefix
+    // varies by a glyph as the window resizes and must not move the icon.
+    if (page && !editor && !moving && layout.label != label && r.w >= 190.f) {
+        layout.icon.x = r.x + 10.5f;
+        layout.titleX = r.x + (file ? 29.f : 31.f);
+        layout.shared = true;
+        layout.closeX = layout.icon.center().x;
+    }
+    const auto fullAddress = page && !editor && !moving ? std::move(label) : std::string{};
     label = std::move(layout.label);
     auto icon = layout.icon;
     float titleX = layout.titleX, left = layout.left, right = layout.right;
@@ -3549,7 +3637,8 @@ void BrowserToolbar::drawTab(const ElementContext &c, DrawList &out, Renderer &r
             else if (tab.favicon && !empty)
                 drawToolbarArtwork(c, out, tab.favicon, icon, 1, privateCurrent ? 1.f : 0.f);
             else
-                putTextCmd(c, out, empty ? "sf:magnifyingglass" : "sf:globe", icon.center().x, empty ? cy : cy - .5f, 13,
+                putTextCmd(c, out, empty ? "sf:magnifyingglass" : file ? "sf:safari" : "sf:globe",
+                           icon.center().x, empty ? cy : cy - .5f, 13.f,
                            regular, toolbarInk(c, privateCurrent ? .76f : .51f), 1);
         }
         if (reveal > .001f) drawTabClose(c, out, {ui.close, cy}, down_ == Hit{Part::Close, i} && hover_ == down_,
@@ -3610,9 +3699,10 @@ void BrowserToolbar::drawTab(const ElementContext &c, DrawList &out, Renderer &r
             else if (tab.favicon && !(current && start))
                 drawToolbarArtwork(c, out, tab.favicon, icon, iconAlpha, dark && current ? 1.f : 0.f);
             else
-                putTextCmd(c, out, start ? (current ? "sf:magnifyingglass" : "sf:star") : "sf:globe",
+                putTextCmd(c, out, start ? (current ? "sf:magnifyingglass" : "sf:star") : file ? "sf:safari" : "sf:globe",
                            icon.center().x + (tab.address.empty() ? 1.f : 0.f), (start && current) ? cy : cy - .5f,
-                           13, regular, toolbarInk(c, privateCurrent ? .76f * (1.f - hintAlpha) : (tab.address.empty() ? .5f : .51f * iconAlpha)), 1);
+                           13.f, regular,
+                           toolbarInk(c, privateCurrent ? .76f * (1.f - hintAlpha) : (tab.address.empty() ? .5f : .51f * iconAlpha)), 1);
         }
     }
     if (tab.readerActive) {
@@ -3630,7 +3720,10 @@ void BrowserToolbar::drawTab(const ElementContext &c, DrawList &out, Renderer &r
     }
     if (hintAlpha < 0.995f) {
         const size_t beforeTxt = out.texts.size();
-        drawTabLabel(c, out, label, titleX, cy, left, right, current);
+        if (!fullAddress.empty() && fullAddress != label)
+            drawAddressLabel(c, out, renderer, fullAddress, titleX, cy, left, right);
+        else
+            drawTabLabel(c, out, label, titleX, cy, left, right, current);
         if (current && start) styleAddressPrompt(renderer, out, beforeTxt);
         if (hintAlpha > 0.005f) {
             for (size_t ti = beforeTxt; ti < out.texts.size(); ++ti) out.texts[ti].color.w *= (1.f - hintAlpha);
@@ -3797,7 +3890,10 @@ void BrowserToolbar::drawStandaloneAddress(const ElementContext &c, DrawList &ou
     } else {
         if (hintAlpha < 0.995f) {
             const size_t beforeTxt = out.texts.size();
-            drawTabLabel(addressContext, out, label, titleX, cy, left, right, true);
+            if (page && title != label)
+                drawAddressLabel(addressContext, out, renderer, title, titleX, cy, left, right);
+            else
+                drawTabLabel(addressContext, out, label, titleX, cy, left, right, true);
             if (!page) styleAddressPrompt(renderer, out, beforeTxt);
             if (hintAlpha > 0.005f) {
                 for (size_t ti = beforeTxt; ti < out.texts.size(); ++ti) out.texts[ti].color.w *= (1.f - hintAlpha);
@@ -4078,7 +4174,18 @@ void BrowserToolbar::drawTabs(const ElementContext &c, DrawList &out, Renderer &
                     // Keep the reflection on the horizontal lips of the control pill.
                     g.blurMix = std::min(g.blurMix, .45f);
                     g.rimHighlightAmount = .26f * c.optRim;
-                    if (g.hdrDisplayHeadroom > 1.02f && g.hdrMaxHeadroom > 1.f) {
+                    if (nativeToolbarBackdrop) {
+                        // The native layer already supplies the frost. Keep
+                        // the gloss on the rim and transmit the page through
+                        // the address field on both SDR and HDR displays.
+                        g.fillColor = Vec4::hex(0xffffff, .27f);
+                        // Compensate for the recessed track without changing
+                        // contrast between the colors passing beneath it.
+                        g.faceBlack = .13f;
+                        g.faceWhite = 1.10f;
+                        g.maxLuma = 1.f;
+                        g.hdrRestingSheenOpacity = 0.f;
+                    } else if (g.hdrDisplayHeadroom > 1.02f && g.hdrMaxHeadroom > 1.f) {
                         // On a white page the PQ reference measures 214 nits across
                         // the face and 262 at both lips relative to 203-nit white.
                         g.faceWhite = 1.16f;

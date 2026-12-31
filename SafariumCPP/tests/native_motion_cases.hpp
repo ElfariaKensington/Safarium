@@ -398,18 +398,10 @@ inline int exerciseNativePageMotion(SafariumApp& app, lg::Renderer& renderer,
         departed |= full && v.fixedHeaderHeight == 0;
         DrawList frame;
         app.buildDrawList(frame, renderer);
-        const auto shot = dir / "zoom-pan.png";
-        if (!renderer.captureNextFrameToPNG(shot.string()) || !renderer.renderImmediate(frame, true))
-            return fail("Cannot render zoomed glass");
-        const auto img = loadImageFile(shot);
-        if (!img) return fail("Cannot read zoomed glass");
-        const auto px = img.pixels();
-        const auto* left = px.data() + (8 * img.width() + img.width() / 4) * 4;
-        const auto* right = left + img.width() * 2;
-        std::cout << "Zoom pan " << v.y << " header=" << v.fixedHeaderHeight << " left=" << int(left[0])
-                  << " right=" << int(right[0]) << "," << int(right[2]) << std::endl;
-        leaked |= !frame.toolbarReflections.empty() || std::none_of(frame.glassMain.begin(), frame.glassMain.end(),
-            [](const auto& g) { return g.toolbarSurface && g.refractionHeight == 0.f && g.refractionAmount == 0.f; });
+        const auto tint = macToolbarForTesting(app.nativeWindowHandleForTesting());
+        leaked |= !frame.toolbarReflections.empty() || !app.toolbar().nativeToolbarBackdrop ||
+            frame.underlayPunchoutRect.y != 0 || tint.alpha <= 0 ||
+            slot().tab->nativeTopContentInset() != Metrics::kToolbarHeight;
     }
     scroll(ScrollPhase::Ended, 0);
     if (!partial || !full || !departed || maxPan < 10) return fail("Missing diagonal reversal over the fixed bar");

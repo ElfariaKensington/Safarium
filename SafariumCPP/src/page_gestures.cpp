@@ -188,8 +188,10 @@ void SafariumApp::rememberFrame(WebTabSlot& slot) {
     if (meaningful && fitsHistoryPane(frame) && frame.revision() != slot.departingPaintRev)
         snapshots_.back().previewKey = HistoryPreviewKeys::newKey();
 #ifdef __APPLE__
-    if (auto surface = frame.nativeSurface())
+    if (auto surface = frame.nativeSurface()) {
         snapshots_.back().encoded = macNavigationData(*surface);
+        snapshots_.back().cropTopFraction = macCaptureViewport(*surface).cropTopFraction;
+    }
 #endif
     // Retain older full-resolution captures in their original encoded form
     // before evicting entries. Count both representations against the budget.
@@ -1011,7 +1013,8 @@ bool SafariumApp::drawSwipe(const ElementContext& ctx, DrawList& out, Rect pane,
             const Rect layout{live ? curBox.x : pane.x, pane.y - inset,
                               slot.lastResizeW > 0 ? float(slot.lastResizeW) : pane.w,
                               (slot.lastResizeH > 0 ? float(slot.lastResizeH) : pane.h) + inset};
-            const bool synced = slot.tab->syncNativeChildView(tabWindowHandle_, pane, layout, true, currentBg);
+            const Rect clip{pane.x, pane.y - inset, pane.w, pane.h + inset};
+            const bool synced = slot.tab->syncNativeChildView(tabWindowHandle_, clip, layout, true, currentBg);
             if (live && synced && visible.w > .5f) {
                 out.underlayPunchoutRect = visible;
                 if (v->destinationAboveCurrent) shadeUnderneath(visible);
@@ -1132,31 +1135,6 @@ void SafariumApp::pageMagnify(const InputEvent& event) {
         const bool ended = event.phase == ScrollPhase::Ended || event.phase == ScrollPhase::Cancelled;
         if (result.forwardToPage) {
             const bool overlay = slot.viewport.viewportOverlay || slot.domFixedOverlay;
-            if (event.phase == ScrollPhase::Began && ctx.nativePinchRouting && slot.frame &&
-                !overlay && !slot.readerMode && !webFullscreen_) {
-                ToolbarGlassBacking::FrameParams bp;
-                bp.slotId = slot.slotId;
-                bp.navRevision = slot.navigationRevision;
-                bp.zoomPercent = zoomPercent_;
-                bp.webR = webBounds();
-                bp.pixelScale = slot.lastResizeScale > 0 ? slot.lastResizeScale : webDeviceScale();
-                bp.overshootScale = std::min(1.f, overshoot_.value);
-                bp.underToolbar = true;
-                bp.pinching = true;
-                bp.viewport = slot.viewport;
-#ifdef __APPLE__
-                // A second gesture may arrive before the previous capture is decoded.
-                if (slot.tab->hasNativeChildView() && slot.frame.hasNativeSurface()) {
-                    const auto captured = macCaptureViewport(*slot.frame.nativeSurface());
-                    if (captured.scale > 0) {
-                        bp.viewport.x = captured.x;
-                        bp.viewport.y = captured.y;
-                        bp.viewport.scale = captured.scale;
-                    }
-                }
-#endif
-                toolbarGlassBacking_.beginPinch(slot.frame, bp);
-            }
             // Lightbox overlays, images, and overshoot-to-zoom reversals can zoom directly
             // on the compositor without stalling ~250ms for the page's main-thread wheel ACK.
             const bool direct = overlay || slot.viewport.pinchOnImage || fromOvershoot;

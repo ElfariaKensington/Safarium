@@ -4,6 +4,64 @@
 #import <AppKit/AppKit.h>
 #include <cstdio>
 
+// The offscreen test window has no system drag loop. Supply the AppKit
+// destination with a private pasteboard and the actual source fragment.
+@interface SafariumTestTextDrag : NSObject
+@property(nonatomic, strong) NSPasteboard* draggingPasteboard;
+@property(nonatomic, weak) NSWindow* draggingDestinationWindow;
+@property(nonatomic) NSPoint draggingLocation;
+@property(nonatomic) NSInteger numberOfValidItemsForDrop;
+@property(nonatomic) BOOL animatesToDestination;
+@property(nonatomic) NSDraggingFormation draggingFormation;
+@end
+@implementation SafariumTestTextDrag
+- (NSDragOperation)draggingSourceOperationMask { return NSDragOperationCopy; }
+- (NSInteger)draggingSequenceNumber { return 1; }
+- (id)draggingSource { return nil; }
+- (NSPoint)draggedImageLocation { return self.draggingLocation; }
+- (NSImage*)draggedImage { return nil; }
+@end
+
+bool dropTextInMacWebView(uintptr_t handle, const std::string& text, int x, int y) {
+    NSView* container = (__bridge NSView*)reinterpret_cast<void*>(handle);
+    if (!container.window) return false;
+    NSMutableArray<NSView*>* stack = [container.subviews mutableCopy];
+    NSView* target = nil;
+    while (stack.count) {
+        NSView* view = stack.lastObject;
+        [stack removeLastObject];
+        if (view.hidden) continue;
+        if ([view.registeredDraggedTypes containsObject:NSPasteboardTypeString] &&
+            [view respondsToSelector:@selector(performDragOperation:)]) {
+            target = view;
+            break;
+        }
+        [stack addObjectsFromArray:view.subviews];
+    }
+    if (!target) return false;
+    auto* payload = [SafariumTestTextDrag new];
+    payload.draggingDestinationWindow = container.window;
+    payload.draggingLocation = [container convertPoint:NSMakePoint(x, y) toView:nil];
+    payload.numberOfValidItemsForDrop = 1;
+    payload.draggingPasteboard = [NSPasteboard pasteboardWithUniqueName];
+    @try {
+        [payload.draggingPasteboard setString:[NSString stringWithUTF8String:text.c_str()] forType:NSPasteboardTypeString];
+        id<NSDraggingInfo> info = (id)payload;
+        [target draggingEntered:info];
+        for (int i = 0; i < 50; ++i) {
+            CFRunLoopRunInMode(kCFRunLoopDefaultMode, .01, false);
+            if ([target draggingUpdated:info] & NSDragOperationCopy) {
+                if (![target prepareForDragOperation:info]) break;
+                return [target performDragOperation:info];
+            }
+        }
+        [target draggingExited:info];
+        return false;
+    } @finally {
+        [payload.draggingPasteboard releaseGlobally];
+    }
+}
+
 // Exercise the real titlebar tracking loop without actually closing,
 // minimizing or zooming the test host.
 @interface SafariumTestButtonActions : NSObject
@@ -231,13 +289,15 @@ int exerciseMacWindowButtons(safarium::SafariumApp& app) {
                     button.action = @selector(record:);
                     const NSPoint point = NSMakePoint(lights.offsetX + lights.spacing * (i % 3) + lights.diameter * .5,
                                                       lights.offsetY + lights.diameter * .5);
-                    // NSButton tracks the release from inside mouseDown. Put
-                    // the matching release first so another app cannot split
-                    // the synthetic click by taking focus between timer ticks.
+                    // Some AppKit versions track the release inside mouseDown,
+                    // others leave it queued for the next event-loop iteration.
                     [NSApp sendEvent:mouseEvent(browser, NSEventTypeMouseMoved, point)];
                     NSEvent* press = mouseEvent(browser, NSEventTypeLeftMouseDown, point);
                     [NSApp postEvent:mouseEvent(browser, NSEventTypeLeftMouseUp, point) atStart:YES];
                     [NSApp sendEvent:press];
+                    NSEvent* release = [NSApp nextEventMatchingMask:NSEventMaskLeftMouseUp
+                        untilDate:NSDate.distantPast inMode:NSDefaultRunLoopMode dequeue:YES];
+                    if (release) [NSApp sendEvent:release];
                     button.target = target;
                     button.action = action;
                     if (actions.count != i + 1 || actions.sender != button) {
@@ -249,6 +309,91 @@ int exerciseMacWindowButtons(safarium::SafariumApp& app) {
                 return finish(nullptr);
             }
             ++phase;
+        }];
+        lg::runPlatformApp(app);
+        [timer invalidate];
+        app.closeWebTabs();
+        return result;
+    }
+}
+
+// Drive the same native window and renderer as a normal click. A focus event
+// alone cannot tell us whether AppKit has already delivered the mouse press.
+int exerciseMacActivationClicks(safarium::SafariumApp& app, const std::string& url) {
+    @autoreleasepool {
+        app.setReducedMotion(true);
+        app.settingsStore().data().tabLayout = "compact";
+        __block NSWindow* browser = nil;
+        NSWindow* peer = [[NSWindow alloc] initWithContentRect:NSMakeRect(50, 50, 150, 90)
+            styleMask:NSWindowStyleMaskTitled backing:NSBackingStoreBuffered defer:NO];
+        peer.releasedWhenClosed = NO;
+        peer.alphaValue = 0;
+        __block int phase = 0, result = 1;
+        const auto deadline = NSProcessInfo.processInfo.systemUptime + 14;
+        NSTimer* timer = [NSTimer scheduledTimerWithTimeInterval:.1 repeats:YES block:^(NSTimer* timer) {
+            auto finish = ^(const char* error) {
+                if (error) std::fprintf(stderr, "Activation click failure in phase %d: %s\n", phase, error);
+                else {
+                    std::fprintf(stderr, "Activation click checks completed\n");
+                    result = 0;
+                }
+                [timer invalidate];
+                [peer close];
+                lg::requestApplicationQuit();
+            };
+            auto click = ^(lg::Vec2 p) {
+                const NSPoint point = NSMakePoint(p.x, p.y);
+                [NSApp sendEvent:mouseEvent(browser, NSEventTypeLeftMouseDown, point)];
+                [NSApp sendEvent:mouseEvent(browser, NSEventTypeLeftMouseUp, point)];
+            };
+            auto activate = ^bool(lg::Vec2 p) {
+                [peer makeKeyAndOrderFront:nil];
+                if (browser.isKeyWindow || !peer.isKeyWindow) return false;
+                click(p);
+                return browser.isKeyWindow;
+            };
+            if (NSProcessInfo.processInfo.systemUptime > deadline) return finish("timeout");
+            if (!NSApp.active) return;
+            const auto& bar = app.toolbar();
+            if (!phase) {
+                browser = NSApp.keyWindow;
+                if (!browser || browser == peer) return;
+                app.setNativeWindowHandleForTesting(browser.windowNumber);
+                app.navigateActiveTab(url);
+                app.openBackgroundTab(url + "#other");
+                ++phase;
+                return;
+            }
+            const auto& title = bar.tabs[bar.selected].title;
+            const lg::Vec2 page{210, 180};
+            if (phase == 1 && title == "Loaded" && app.activeTabHasNativeChildView()) {
+                app.executeActiveTabJs(R"JS(
+                    for (const type of ["mousedown", "mouseup", "click"])
+                        document.addEventListener(type, () => document.title += " " + type, true);
+                    document.title = "Ready";
+                )JS");
+                ++phase;
+            } else if (phase == 2 && title == "Ready") {
+                if (!activate(page)) return finish("page click did not focus the window");
+                ++phase;
+            } else if (phase == 3) {
+                if (title != "Ready") return finish(title.c_str());
+                click(page);
+                ++phase;
+            } else if (phase == 4 && title == "Ready mousedown mouseup click") {
+                if (bar.selected != 0 || bar.tabs.size() != 2) return finish("unexpected tabs");
+                const auto tab = bar.tabRect(1).center();
+                if (!activate(tab) || bar.selected != 0) return finish("first click switched tabs");
+                click(tab);
+                if (bar.selected != 1) return finish("second click did not switch tabs");
+                ++phase;
+            } else if (phase == 5 && title == "Loaded") {
+                const auto address = bar.tabRect(bar.selected).center();
+                if (!activate(address) || bar.editing()) return finish("first click edited the address");
+                click(address);
+                if (!bar.editing()) return finish("second click did not edit the address");
+                return finish(nullptr);
+            }
         }];
         lg::runPlatformApp(app);
         [timer invalidate];

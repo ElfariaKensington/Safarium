@@ -1,4 +1,5 @@
 #pragma once
+#include "download_status.hpp"
 #include "glass_button_style.hpp"
 #include "toolbar_menu_style.hpp"
 #include <cctype>
@@ -33,6 +34,7 @@ class DownloadPopover {
         // A Chromium transfer ID is local to the originating browser
         // context. Rows in other windows retain the same owner.
         uint64_t sourceWindow = 0;
+        double bytesPerSecond = 0;
 
         float fraction() const {
             if (totalBytes > 0) return lg::clampf(float(receivedBytes) / float(totalBytes), 0.f, 1.f);
@@ -645,9 +647,16 @@ class DownloadPopover {
                         : (ctx.darkMode ? lg::Vec4::rgba(1.f, 1.f, 1.f, .78f) : theme.textSecondary);
                     std::string subText = hoverStatusForRow(i);
                     if (subText.empty()) {
-                        subText = complete(entry) ? entry.detail
-                            : (entry.canceled ? (entry.detail.empty() ? "Stopped" : entry.detail)
-                               : (entry.paused ? (entry.detail.empty() ? "Paused" : entry.detail) : entry.detail));
+                        subText = entry.detail;
+                        if (entry.canceled && subText.empty()) subText = "Stopped";
+                        else if (entry.paused && subText.empty()) subText = "Paused";
+                        if (active && entry.bytesPerSecond >= 1) {
+                            auto fits = [&](const std::string& text) {
+                                return renderer.measureTextWidth(text, 11.f, lg::FontWeight::Regular) <= textW;
+                            };
+                            if (!fits(subText))
+                                subText = compactDownloadProgress(entry.receivedBytes, entry.totalBytes, entry.bytesPerSecond, fits);
+                        }
                     }
                     std::string displayName = truncateMiddle(renderer, entry.name, textW, 13.0f, lg::FontWeight::Regular);
                     std::string displaySub = truncateTail(renderer, subText, textW, 11.0f, lg::FontWeight::Regular);
@@ -843,7 +852,8 @@ class DownloadPopover {
             const float rightInset = (hasPrimary ? kPrimaryButtonRightInset : kRevealButtonRightInset) +
                                      kButtonHitSize * 0.5f + kTextToButtonGap + 6.f;
             const float nameW = std::min(220.f, measure(entry.name, 13.f));
-            const float detailW = std::min(250.f, measure(entry.detail, 11.f));
+            // Keep controls stationary as the rate and estimate change.
+            const float detailW = inProgress(entry) ? 250.f : std::min(250.f, measure(entry.detail, 11.f));
             needed = std::max(needed, std::ceil(kTextX + std::max(nameW, detailW) + rightInset));
         }
         return lg::clampf(needed, 320.f, 396.f);

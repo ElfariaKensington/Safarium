@@ -14,6 +14,9 @@ string(REPLACE "LiquidGlass" "SafariumGlass" source_text "${source_text}")
 file(CONFIGURE OUTPUT "${_glass_dir}/CMakeLists.txt" CONTENT "@source_text@" @ONLY)
 file(GLOB _glass_files RELATIVE "${LG_SOURCE_DIR}" "${LG_SOURCE_DIR}/src/*")
 foreach(source IN LISTS _glass_files)
+    if(APPLE AND source STREQUAL "src/platform_macos.mm")
+        continue()
+    endif()
     if(NOT source MATCHES "/(control_elements|presentation)[.]inl$" AND NOT source STREQUAL "src/elements.hpp")
         configure_file("${LG_SOURCE_DIR}/${source}" "${_glass_dir}/${source}" COPYONLY)
     endif()
@@ -22,10 +25,33 @@ endforeach()
 function(safarium_glass_setting original replacement)
     string(REPLACE "${original}" "${replacement}" result "${source_text}")
     if(result STREQUAL source_text)
-        message(FATAL_ERROR "Review Safarium drag motion for the new LiquidGlassCPP revision: ${original}")
+        message(FATAL_ERROR "Review Safarium overrides for the new LiquidGlassCPP revision: ${original}")
     endif()
     set(source_text "${result}" PARENT_SCOPE)
 endfunction()
+
+if(APPLE)
+    # Let AppKit consume the activation click before Glass can track or replay it.
+    file(READ "${LG_SOURCE_DIR}/src/platform_macos.mm" source_text)
+    safarium_glass_setting([=[- (BOOL)acceptsFirstMouse:(NSEvent*)event { return YES; }]=]
+[=[- (BOOL)acceptsFirstMouse:(NSEvent*)event {
+    if (event.type != NSEventTypeLeftMouseDown || (event.modifierFlags & NSEventModifierFlagControl)) return YES;
+    if (!self.app || !self.app->windowConfig().movableByTitlebar) return NO;
+    const auto point = [self ptFromEvent:event];
+    return self.app->isEmptyTitlebar(point.x, point.y);
+}]=])
+    # When the whole application is inactive, the normal pointerDown activation
+    # path no longer runs. Bring the clicked window forward without queuing a press.
+    safarium_glass_setting([=[            } else if (event.type == NSEventTypeMouseMoved && NSEvent.pressedMouseButtons == 0) {]=]
+[=[                if (!NSApp.isActive && !overBtn && ![view acceptsFirstMouse:event]) {
+                    [NSApp activateIgnoringOtherApps:YES];
+                    [self makeKeyAndOrderFront:nil];
+                    return;
+                }
+            } else if (event.type == NSEventTypeMouseMoved && NSEvent.pressedMouseButtons == 0) {]=])
+    string(REPLACE "// Keep our click-through behavior on the actual first responder.\n" "" source_text "${source_text}")
+    file(CONFIGURE OUTPUT "${_glass_dir}/src/platform_macos.mm" CONTENT "@source_text@" @ONLY)
+endif()
 
 file(READ "${LG_SOURCE_DIR}/src/control_elements.inl" source_text)
 safarium_glass_setting("liquidPressScale = 1.2f" "liquidPressScale = 1.f")

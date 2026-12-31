@@ -5,7 +5,7 @@
 #include "welcome_cases.hpp"
 #include "sf_icons.hpp"
 #include "trackpad_replay_cases.hpp"
-#include "toolbar_rows_cases.hpp"
+#include "overlay_chrome.hpp"
 #include "default_toolbar_reflection.hpp"
 #include "video_overlay_cases.hpp"
 #include "reader_mode.hpp"
@@ -27,7 +27,6 @@
 #include "download_popover.hpp"
 #include "toolbar_menu_style.hpp"
 #include "tab_thumbnail_cache.hpp"
-#include "toolbar_glass_backing.hpp"
 #include "separate_strip.hpp"
 #include "vertical_rail.hpp"
 #include "safarium_metrics.hpp"
@@ -51,7 +50,6 @@ int main(int argc, char** argv) {
     runElasticScrollTests();
     runDistractionDustTests();
     runTrackpadReplayTests();
-    runToolbarRowsTests();
     runVideoOverlayTests();
     runPipOverlayTests();
     runPageTranslateTests();
@@ -112,42 +110,6 @@ int main(int argc, char** argv) {
         auto resize = s; resize.heightUnchanged = false;
         check(!safarium::shouldSkipStickyHeaderScrollRedraw(resize), "Viewport resize never skips scroll redraw");
     }
-#ifndef __APPLE__
-    // Metal has the equivalent native-surface case in exerciseZoomScrollFlicker.
-    for (float dpr : {1.f, 1.25f, 1.5f, 2.f}) {
-        const int w = int(320 * dpr), h = int(240 * dpr);
-        auto frame = [&](uint8_t value) {
-            std::vector<uint8_t> data(size_t(w) * h * 4, 255);
-            for (size_t i = 0; i < data.size(); i += 4) data[i] = value;
-            return Image::fromPixels(w, h, data, PixelFormat::PremultipliedRGBA8);
-        };
-        const auto before = frame(40), after = frame(200);
-        safarium::ToolbarGlassBacking backing;
-        safarium::ToolbarGlassBacking::FrameParams p;
-        p.slotId = 1;
-        p.webR = {0, 48, 320, 240};
-        p.viewport.height = p.webR.h;
-        p.pixelScale = dpr;
-        p.underToolbar = p.pinching = true;
-        backing.beginPinch(before, p);
-        p.viewport.scale = 1.5f;
-        p.viewport.y = 90;
-        DrawList output;
-        backing.updateAndDraw(after, p, output);
-        // The top of the toolbar is 48 / 1.5 CSS pixels above the viewport.
-        check(output.images.size() == 1 && std::abs(output.images[0].style.source.y - 58 * dpr) < .01f &&
-              output.images[0].image.pixels().front() == 40, "First zoom frame must sample the original page");
-        ++p.navRevision;
-        p.viewport.y = 0;
-        output.clear();
-        backing.updateAndDraw(after, p, output);
-        p.viewport.y = 40;
-        output.clear();
-        backing.updateAndDraw(after, p, output);
-        check(output.images.size() == 1 && output.images[0].image.pixels().front() == 200,
-              "A new document must not reuse the old pinch snapshot");
-    }
-#endif
     {
         auto mask = [](const char* name) {
             std::vector<uint8_t> alpha;
@@ -363,66 +325,41 @@ int main(int argc, char** argv) {
     }
     {
         using safarium::DefaultToolbarReflection;
-        // Swap the two halves without changing the strip's average color.
-        auto split = [](bool reverse) {
-            std::vector<uint8_t> pixels(32 * 16 * 4, 255);
-            for (int i = 0; i < 32 * 16; ++i) {
-                const bool blue = (i % 32 < 16) == reverse;
-                pixels[4*i + (blue ? 0 : 2)] = 0;
-                pixels[4*i + 1] = 0;
-            }
-            return Image::fromPixels(32, 16, pixels);
-        };
-        const Image initial = split(false), swapped = split(true);
         auto transition = [&](int hz) {
             DefaultToolbarReflection reflection;
-            DrawList frame;
             Vec4 top, fill;
             auto draw = [&](int tick, bool dark) {
-                frame.clear();
                 top = Vec4::hex(dark ? 0 : 0xffffff);
-                reflection.update(float(tick) / hz, top, dark ? swapped : initial,
-                                  {0, 0, 16, 8}, frame);
+                reflection.update(float(tick) / hz, top);
                 fill = reflection.fill();
             };
             draw(0, false);
-            check(frame.images.empty() && top.x == 1, "Default starts at the page color");
-            reflection.stripChanged();
+            check(top.x == 1, "Default starts at the page color");
             draw(1, true);
             check(top.x > .8f && top.x < 1 && fill.w > .81f && fill.w < .84f,
                   "Default eases brightness and opacity together");
-            check(frame.images.size() == 1, "Default eases local reflection changes");
-            if (!frame.images.empty()) {
-                const auto px = frame.images.front().image.pixels();
-                check(px[0] > px[2] && px[2] > 0 && px[4] < px[6] && swapped.pixels()[0] == 0,
-                      "Default preserves local colors and leaves the page strip untouched");
-            }
             for (int i = 2; i <= hz/10; ++i) draw(i, true);
             const float after100ms = top.x;
-            reflection.stripChanged();
             draw(hz/10 + 1, false);
             check(std::abs(top.x - after100ms) < .2f, "Scroll reversal stays continuous");
             for (int i = hz/10 + 2; i <= hz/2; ++i) draw(i, false);
-            check(frame.images.empty() && top.x > .999f, "Default returns to the original strip at rest");
+            check(top.x > .999f, "Default returns to the original tint at rest");
             reflection.reset();
             draw(hz/2 + 1, true);
-            check(frame.images.empty() && !top.x && fill.w == .84f,
+            check(!top.x && fill.w == .84f,
                   "Returning from Glass starts fresh with the current colors");
-            reflection.stripChanged();
-            reflection.update(float(hz/2 + 2) / hz, top, {}, {0, 0, 16, 8}, frame);
-            check(!reflection.animating(), "A partial scroll strip should let the display sleep");
-            reflection.stripChanged();
+            reflection.update(float(hz/2 + 2) / hz, top);
+            check(!reflection.animating(), "A settled color should let the display sleep");
             reflection.reset();
             check(!reflection.animating(), "Switching toolbar modes should end reflection work");
             return after100ms;
         };
         // A changing video near the contrast threshold must not toggle
-        // toolbar ink or snap the color on a zoom-induced strip reset.
+        // toolbar ink or snap the color on a zoom change.
         DefaultToolbarReflection video;
-        DrawList frame;
         auto sample = [&](float time, float gray) {
             Vec4 color{gray, gray, gray, 1.f};
-            video.update(time, color, {}, {}, frame);
+            video.update(time, color);
             return color.x;
         };
         video.beginDocument(1);
@@ -651,6 +588,66 @@ int main(int argc, char** argv) {
     check(bar.displayAddress({"Start Page", {}}) == "Start Page", "Missing URL display");
     check(bar.displayAddress({"History", "safarium://history"}) == "Search or enter website name",
           "Internal address placeholder");
+    for (auto mode : {"compact", "separate", "vertical"}) {
+        BrowserToolbar field;
+        field.tabLayout = mode;
+        field.tabs = {{"Local", "file:///folder/" + std::string(180, 'x') + ".html"}};
+        field.layout(1060, 640);
+        ElementContext ctx{};
+        ctx.windowActive = true;
+        Renderer renderer;
+        auto draw = [&] {
+            for (int i = 0; i < 30; ++i) field.tick(1.f / 60);
+            DrawList frame;
+            field.draw(ctx, frame, renderer);
+            return frame;
+        };
+        const auto resting = draw();
+        float opacity = 1.f;
+        bool compass = false;
+        for (const auto& label : resting.texts) {
+            if (label.text == "sf:safari") compass = true;
+            if (!label.text.starts_with("file:///")) continue;
+            check(label.clipRect.z > 0 && label.color.w < opacity && !label.text.ends_with("…"),
+                  "An overflowing address fades within its clip without an ellipsis");
+            opacity = label.color.w;
+        }
+        check(opacity < .08f && (field.tabLayout != "compact" || compass),
+              "Long local paths fade and the compact tab uses the compass");
+        field.tabs[0].address = "https://example.test/selected";
+        field.focusAddress();
+        const auto focused = draw();
+        float x = 0;
+        for (const auto& label : focused.texts)
+            if (label.text == field.addressEditorText()) x = label.x + 18;
+        check(x > 18, "The editor draws a selected address");
+        std::string dragged;
+        field.onDragAddressText = [&](const std::string& text) { dragged = text; return true; };
+        auto mouse = [&](auto type, float delta) {
+            auto event = InputEvent::signal(type);
+            event.x = x + delta;
+            event.y = field.tabRect(0).center().y;
+            event.clickCount = 1;
+            field.input(event);
+        };
+        mouse(InputEvent::MouseDown, 0);
+        mouse(InputEvent::MouseMove, 2);
+        check(field.addressHasSelection() && dragged.empty(), "Small motion preserves the pending selection");
+        mouse(InputEvent::MouseMove, 12);
+        check(dragged == field.tabs[0].address && field.addressHasSelection(),
+              "Dragging selected text exports the full selection without editing the address");
+        mouse(InputEvent::MouseDown, 0);
+        mouse(InputEvent::MouseUp, 0);
+        check(!field.addressHasSelection() && field.addressCaretByte() > 0, "A click still places the caret");
+        field.setAddressCompletion("prefix café", 7);
+        draw();
+        const auto left = Vec2{field.tabRect(0).x + 2, field.tabRect(0).center().y};
+        check(field.dropAddressText(left, "café", true, false) && field.addressEditorText() == "caféprefix ",
+              "A local move preserves UTF-8 characters");
+        draw();
+        check(field.dropAddressText(left, "café", true, true) && field.addressEditorText() == "cafécaféprefix ",
+              "Option copies selected text");
+    }
     for (auto mode : {"compact", "separate", "vertical"}) {
         BrowserToolbar chrome;
         safarium::ToolbarCustomizationStore store(false, false);
@@ -1856,6 +1853,23 @@ int main(int argc, char** argv) {
             ElementContext dark{};
             dark.vpW = 800; dark.vpH = 600; dark.darkMode = true;
             Renderer renderer;
+            check(safarium::downloadProgress(115200000, 5120000000LL, 9900000) ==
+                      "115.2 MB of 5.1 GB (9.9 MB/sec) — 8 minutes remaining",
+                  "Downloads scale large files and round the estimate to minutes");
+            check(safarium::downloadProgress(1024000, -1, 200000) == "1 MB (200 KB/sec)" &&
+                  safarium::downloadProgress(0, 1000000, 0) == "0 B of 1 MB",
+                  "Unknown sizes and unmeasured rates omit the estimate");
+            check(safarium::downloadETA(59.6, false) == "1 minute" &&
+                  safarium::downloadETA(3599, false) == "1 hour" &&
+                  safarium::downloadETA(3660, true) == "1 hr 1 min",
+                  "Download estimates carry rounded units across boundaries");
+            auto narrowStatus = [](size_t limit) {
+                return safarium::compactDownloadProgress(115200000, 5120000000LL, 9900000,
+                    [=](const std::string& text) { return text.size() <= limit; });
+            };
+            check(narrowStatus(50) == "115.2 MB of 5.1 GB (9.9 MB/s) — 8 min left" &&
+                  narrowStatus(35) == "115.2 MB of 5.1 GB — 8 min left" && narrowStatus(12) == "8 min left",
+                  "Narrow download rows retain the estimate before dropping progress");
             DownloadPopover downloads;
             downloads.entries.resize(5);
             downloads.entries[0].name = "Archive.zip";
@@ -3521,6 +3535,21 @@ int main(int argc, char** argv) {
                         check(sdrTab && defaultTab && sdrTab->rimHighlightAmount == defaultTab->rimHighlightAmount &&
                               sdrTab->hdrMaxHeadroom == 1.f && sdrTab->hdrRestingExposure == 1.f,
                               "Light active tab retains the bevel with no HDR headroom");
+
+                        // Native glass is already composited behind Metal.
+                        // On HDR, a white body sheen can flatten all detail
+                        // even if the command has a translucent fill.
+                        hdrBar.nativeToolbarBackdrop = true;
+                        for (auto material : {sdr, defCtx}) {
+                            DrawList live;
+                            hdrBar.draw(material, live, dummy);
+                            const auto* lens = findActiveTabCmd(live);
+                            check(lens && lens->hdrRestingSheenOpacity == 0.f &&
+                                  lens->rimHighlightAmount > 0.f &&
+                                  (lens->faceWhite - lens->faceBlack) * (1.f - lens->fillColor.w) >= .65f,
+                                  "Live address field transmits the native inset on SDR and HDR");
+                        }
+                        hdrBar.nativeToolbarBackdrop = false;
 
                         // Glass (Refractive) Mode on HDR display
                         ElementContext glassCtx = defCtx;

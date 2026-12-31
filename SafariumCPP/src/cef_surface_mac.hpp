@@ -50,24 +50,6 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
-// Reusable IOSurface-backed RGBA8 Metal texture ring for dynamic scroll strips.
-// Avoids per-frame MTLTexture allocation and CPU texture compression in ImageCache.
-class MacRGBAStripPool {
-public:
-    MacRGBAStripPool();
-    ~MacRGBAStripPool();
-    MacRGBAStripPool(const MacRGBAStripPool&) = delete;
-    MacRGBAStripPool& operator=(const MacRGBAStripPool&) = delete;
-
-    std::shared_ptr<lg::NativeImageSurface> upload(int width, int height,
-                                                   const uint8_t* rgba, size_t stride);
-    void clear();
-
-private:
-    struct Impl;
-    std::unique_ptr<Impl> impl_;
-};
-
 // Returns true when macOS accelerated IOSurface paint should be enabled.
 bool useMacAcceleratedPaint();
 std::shared_ptr<const std::vector<uint8_t>> macNavigationData(const lg::NativeImageSurface& surface);
@@ -91,6 +73,7 @@ bool decodeMacEncodedImageToBGRA(const uint8_t* bytes,
 uintptr_t createMacNativeTabContainer(int widthPt, int heightPt);
 void destroyMacNativeTabContainer(uintptr_t containerHandle);
 void* macNativeTabContainerNSView(uintptr_t containerHandle);
+bool macHasWebSelection(uintptr_t containerHandle);
 void attachMacNativeTabContainerForInit(uintptr_t containerHandle, uintptr_t hostWindowNumber, int widthPt, int heightPt);
 class WebTab;
 void setMacNativeTabWebFocus(uintptr_t handle, bool focused);
@@ -189,8 +172,16 @@ void macShowColorsPanel();
 bool macTextMenuPref(int kind);
 bool macToggleTextMenuPref(int kind);
 bool macStartFileDragSession(uintptr_t hostWindowNumber, const std::vector<std::string>& filePaths);
+lg::Image macTextDragPreview(uintptr_t hostWindowNumber, const std::string& text);
 
 #ifdef SAFARIUM_HEADLESS_TESTS
+struct MacTestToolbar {
+    float r = 0, g = 0, b = 0, alpha = 0;
+    bool blurred = false;
+    float blurRadius = 0;
+    bool animating = false;
+};
+MacTestToolbar macToolbarForTesting(uintptr_t windowNumber);
 bool macUnderlayMatchesPageForTesting(uintptr_t windowNumber);
 uintptr_t visibleMacPreviewForTesting(uintptr_t windowNumber, lg::Rect& box, bool* dark = nullptr);
 int runMacWindowTest(const std::function<int()>& test);

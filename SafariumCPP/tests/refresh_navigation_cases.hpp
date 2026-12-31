@@ -214,13 +214,14 @@ inline int exerciseRefreshNavigation(SafariumApp& app, const std::filesystem::pa
     app.executeActiveTabJs("startVideo()");
     if (!wait([&](const auto& frame) { return playing(frame, "playing-again", 2); }))
         return fail("Replacement player did not appear");
-    click(origin + 200);
+    const float contentTop = origin + slot().tab->nativeTopContentInset();
+    click(contentTop + 200);
     if (!wait([&](const auto&) { return slot().pageTitle == "click-1-0"; }))
         return fail("Click did not reach video");
     scroll(ScrollPhase::Began, 64);
-    auto offset = draw().underlayPunchoutRect.y - origin;
+    auto offset = draw().underlayPunchoutRect.y - contentTop;
     if (offset < 40) return fail("Missing partial pull");
-    click(origin + 200 + offset);
+    click(contentTop + 200 + offset);
     if (!wait([&](const auto&) { return slot().pageTitle.starts_with("click-2-"); }) ||
         (slot().pageTitle != "click-2-0" && slot().pageTitle != "click-2-1"))
         return fail("Click missed displaced content");
@@ -295,7 +296,7 @@ inline int exerciseRefreshFade(SafariumApp& app, lg::Renderer& renderer,
                slot().pageBackground.w && slot().pageBackground.x < .25f && vivid(slot().frame);
     };
     if (!wait(darkReady)) return fail("Dark page missing");
-    const auto origin = draw().underlayPunchoutRect.y;
+    const auto origin = draw().underlayPunchoutRect.y + slot().tab->nativeTopContentInset();
     auto gapHeight = [&](const DrawList& frame) {
         for (const auto& im : frame.images) {
             if (im.style.layer != ImageLayer::Backdrop || im.image.width() != 96 ||

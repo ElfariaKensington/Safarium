@@ -8,9 +8,8 @@
 #include "site_permission.hpp"
 #include "browser_toolbar.hpp"
 #include "site_favicon.hpp"
-#include "toolbar_rows.hpp"
 #include "sticky_scroll_opt.hpp"
-#include "toolbar_glass_backing.hpp"
+#include "overlay_chrome.hpp"
 #include "default_toolbar_reflection.hpp"
 #include "separate_strip.hpp"
 #include "vertical_rail.hpp"
@@ -139,6 +138,7 @@ struct WebTabSlot {
     lg::Vec4 domFixedHeaderColor{};
     bool domFixedOverlay = false;
     bool hasFullWidthOpaqueStickyHeader = false;
+    bool extendsTopColor = false;
     bool stickyHeaderSettled = false;
     float pendingSettleSnapshotAt = 0.f;
     bool hasDomEdgeColor = false;
@@ -893,6 +893,14 @@ private:
     bool pointerDown_ = false;
     GlassPress glassPress_;
     uint64_t webHoverSlot_ = 0, webLeftPressSlot_ = 0, webMiddlePressSlot_ = 0;
+#ifdef __APPLE__
+    struct SelectionPress {
+        std::chrono::steady_clock::time_point ready;
+        int x = 0, y = 0;
+        uint32_t modifiers = 0;
+    };
+    std::optional<SelectionPress> selectionPress_;
+#endif
     std::string hoveredLink_;
     TimedFloat linkOpacity_;
     void setHoveredLink(const std::string& url, bool immediate = false);
@@ -1318,6 +1326,8 @@ private:
 
     // Pointer-capture press targets (all push buttons / checkboxes / cards trigger on MouseUp inside bounds)
     uint64_t webDragSlot_ = 0;
+    bool draggingAddressText_ = false;
+    bool canDropAddressText(const lg::DragEvent&, const lg::DragData&) const;
     struct DropNavigation {
         uint64_t slot = 0;
         std::string url;
@@ -1577,24 +1587,6 @@ private:
     // Per-tab navigation history & live CEF OSR web tabs (parallel to bar_.tabs)
     std::vector<TabHistory> histories_;
     std::vector<WebTabSlot> webTabs_;
-    struct ToolbarHistory {
-        uint64_t slot = 0, navigation = 0;
-        int width = 0, height = 0, offset = 0, available = 0;
-        float x = 0, scale = 1;
-        int zoomPercent = 100;
-        int fixedHeaderPx = 0;
-        std::vector<uint8_t> rows;
-        lg::Image strip;
-#ifdef __APPLE__
-        std::shared_ptr<MacRGBAStripPool> stripPool;
-#endif
-        int fixedLeft = 0, fixedRight = 0;
-        ToolbarRows retained;
-        lg::Image headerColors;
-        std::vector<uint8_t> previousPaint;
-        uint64_t paintRevision = 0;
-        int displayedOffset = 0;
-    } toolbarHistory_;
     struct ToolbarEdgeColor {
         uint64_t slot = 0, navigation = 0;
         lg::Vec4 displayed{};
@@ -1602,9 +1594,7 @@ private:
         uint64_t lastDisplacedPaint = 0;
         float refreshDeadline = 0;
     } toolbarEdge_;
-    // Keep the color response when zoom invalidates the scanline cache.
     DefaultToolbarReflection toolbarReflection_;
-    ToolbarGlassBacking toolbarGlassBacking_;
     std::mutex pendingNewTabMu_;
     struct PageOpen { uint64_t opener; std::string url; OpenDisposition disposition; };
     std::vector<PageOpen> pendingNewTabUrls_;

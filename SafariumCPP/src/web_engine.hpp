@@ -163,7 +163,8 @@ struct WebTabCallbacks {
     std::function<void(const PageViewport&)> onViewport;
     std::function<void(float,float)> onScrollOffset;
     std::function<void(float,float,float)> onPageBackground;
-    std::function<void(bool hasFixed, float r, float g, float b, float a, bool overlay, bool fullWidthOpaqueTop)> onFixedHeaderColor;
+    std::function<void(bool hasFixed, float r, float g, float b, float a, bool overlay,
+                       bool fullWidthOpaqueTop, bool extendColor)> onFixedHeaderColor;
     std::function<void(bool hasEdge, float r, float g, float b)> onEdgeContentColor;
     std::function<void()> onNavigationReady;
     std::function<void()> onBeforeMainNavigation;

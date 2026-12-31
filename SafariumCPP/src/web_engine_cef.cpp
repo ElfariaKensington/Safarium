@@ -3577,8 +3577,8 @@ public:
 #ifdef __APPLE__
                 if (nativeContainer_ && (v.x != lastViewport_.x || v.y != lastViewport_.y)) {
                     // A large pinned player covers the whole sampling edge.
-                    // A video elsewhere in the page must not starve the rows
-                    // scrolling behind the toolbar. At zoom the mask is cached.
+                    // Ignore unrelated video elsewhere on the page. At
+                    // zoom the mask is cached.
                     const bool covered = v.scale <= 1.005f && v.fixedTopMask == ~uint64_t{0} &&
                                          v.fixedHeaderHeight <= 0;
                     if (v.pinching || (covered && hasPlayableVideo()))
@@ -3605,12 +3605,13 @@ public:
             const float a = args->GetSize() >= 5 ? channel(4) : 1.0f;
             const bool overlay = args->GetSize() >= 6 && args->GetBool(5);
             const bool fullWidthOpaque = args->GetSize() >= 7 && args->GetBool(6);
+            const bool extendColor = args->GetSize() >= 8 && args->GetBool(7);
 #if defined(__APPLE__)
             fullWidthOpaqueStickyHeader_.store(fullWidthOpaque, std::memory_order_release);
             stickyHeaderSnapshotSettled_.store(false, std::memory_order_release);
 #endif
             if (callbacks_.onFixedHeaderColor) {
-                callbacks_.onFixedHeaderColor(hasFixed, channel(1), channel(2), channel(3), a, overlay, fullWidthOpaque);
+                callbacks_.onFixedHeaderColor(hasFixed, channel(1), channel(2), channel(3), a, overlay, fullWidthOpaque, extendColor);
             }
             return true;
         }
@@ -3778,7 +3779,7 @@ public:
                 }
             }
             // CEF already reports accelerated damage in surface pixels.
-            // Scaling again skips updates inside the retained toolbar rows.
+            // Scaling again can miss changes to the page tint.
             int minDirtyPx = dirtyRects.empty() ? 0 : stats.height;
             for (const auto& dr : dirtyRects) {
                 minDirtyPx = std::min(minDirtyPx, std::max(0, dr.y));

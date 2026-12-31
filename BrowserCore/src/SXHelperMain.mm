@@ -617,6 +617,7 @@ class SXTelemetryV8Handler : public CefV8Handler {
       args->SetDouble(4, arguments.size() >= 5 ? arguments[4]->GetDoubleValue() : 1.0);
       args->SetBool(5, arguments.size() >= 6 && arguments[5]->GetBoolValue());
       args->SetBool(6, arguments.size() >= 7 && arguments[6]->GetBoolValue());
+      args->SetBool(7, arguments.size() >= 8 && arguments[7]->GetBoolValue());
       frame_->SendProcessMessage(PID_BROWSER, msg);
       return true;
     }
@@ -3306,41 +3307,6 @@ class SXHelperApp : public CefApp,
         // promotes Safarium's Liquid Glass `.sx-vp-host` wrapper into fullscreen instead of showing Chromium's gray controls.
         // Fullscreen source-rect/gate/still hooks are installed for all frames by InstallFullscreenHooksIfNeeded.
         let sxEnsureVideoFullscreenHost = null;
-        if (typeof reportDragImageInfo === 'function') {
-          window.addEventListener('dragstart', function(ev) {
-            try {
-              let img = null;
-              if (ev && typeof ev.composedPath === 'function') {
-                const path = ev.composedPath();
-                for (let i = 0; i < path.length; i++) {
-                  const node = path[i];
-                  if (node && node.tagName === 'IMG') {
-                    img = node;
-                    break;
-                  }
-                }
-              }
-              const t = ev && ev.target;
-              if (!img) {
-                if (t && t.tagName === 'IMG') {
-                  img = t;
-                } else if (t && t.querySelector) {
-                  img = t.querySelector('img') || (t.shadowRoot ? t.shadowRoot.querySelector('img') : null);
-                }
-              }
-              if (img && img.naturalWidth > 0 && img.naturalHeight > 0) {
-                const r = img.getBoundingClientRect();
-                const cs = window.getComputedStyle ? window.getComputedStyle(img) : null;
-                const fit = (cs && cs.objectFit) ? String(cs.objectFit) : 'fill';
-                if (r.width > 0 && r.height > 0) {
-                  reportDragImageInfo(img.naturalWidth, img.naturalHeight, r.width, r.height, fit);
-                  return;
-                }
-              }
-              reportDragImageInfo(0, 0, 0, 0, '');
-            } catch (_) {}
-          }, { capture: true, passive: true });
-        }
         const onScrollPhase = function() {};
         const settle = function() {};
 
@@ -3496,28 +3462,60 @@ class SXHelperApp : public CefApp,
           } catch (_) {}
         })();
 
-        // Read-only detector: checks if the webpage has an opaque fixed/sticky bar docked at y=0
-        // and reports its RGB color so Safarium can switch the toolbar gradient to that fixed bar color.
+        // Read-only detector: report the pinned color separately from its ability to
+        // occlude the page. A translucent backing can still tint the inset.
         (function installReadOnlyFixedHeaderDetector() {
           let lastKey = '';
           let lastHasFixed = false;
           let lastPageBgKey = '';
+          // A pinned navigation row can grow between scroll events. Keep the
+          // viewport metrics current even when its color stays unchanged.
+          let observedBar = null;
+          let observedPaint = null;
+          const barChanges = new MutationObserver(function() {
+            if (!document.hidden && !sxTopInset.isScrolling()) queueProbe(true);
+          });
+          const barResize = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(function() {
+            if (!observedBar || document.hidden) return;
+            const height = Math.round(observedBar.getBoundingClientRect().height);
+            if (height > 0 && height === cachedFixedHeaderH) return;
+            fixedMaskDirty = fixedMaskForce = true;
+            emitMetrics(false, false);
+            queueProbe(true);
+          });
           let lastEdgeKey = '';
           let lastEdgeProbeAt = -Infinity;
           let lastEdgeRGB = null;
-          function notify(hasFixed, rgb, overlay = false, fullWidthOpaqueTop = false, opaqueHeight = 0) {
+          function notify(hasFixed, rgb, overlay = false, fullWidthOpaqueTop = false, opaqueHeight = 0, extendColor = false) {
             const a = (rgb && rgb.length > 3) ? rgb[3] : 1;
-            const fwKey = fullWidthOpaqueTop ? ('|fw:' + Math.round(opaqueHeight)) : '|fw:0';
+            const fwKey = '|fw:' + (fullWidthOpaqueTop ? Math.round(opaqueHeight) : 0) + ':' + extendColor;
             const key = (overlay ? 'overlay' : hasFixed && rgb ? ('1:' + rgb[0] + ',' + rgb[1] + ',' + rgb[2] + ',' + a.toFixed(2)) : '0') + fwKey;
             if (key === lastKey) return;
             lastKey = key;
             lastHasFixed = !!(hasFixed && rgb && !overlay);
             if (typeof reportFixedHeader === 'function') {
               if (hasFixed && rgb) {
-                reportFixedHeader(true, rgb[0] / 255, rgb[1] / 255, rgb[2] / 255, a, false, !!fullWidthOpaqueTop);
+                reportFixedHeader(true, rgb[0] / 255, rgb[1] / 255, rgb[2] / 255, a, false, !!fullWidthOpaqueTop, extendColor);
               } else {
-                reportFixedHeader(false, 0, 0, 0, 0, overlay, !!fullWidthOpaqueTop);
+                reportFixedHeader(false, 0, 0, 0, 0, overlay, !!fullWidthOpaqueTop, extendColor);
               }
+            }
+          }
+
+          function observeLiveBar(node, paint = null) {
+            // Keep watching a connected row and its backing through
+            // display:none. Either can come back at the same scroll offset.
+            if (!node && observedBar?.isConnected) return;
+            if (observedBar === node && observedPaint === paint) return;
+            barChanges.disconnect();
+            barResize?.disconnect();
+            observedBar = node;
+            observedPaint = paint;
+            if (node) {
+              const options = { childList: true, attributeFilter: ['class', 'style', 'hidden'] };
+              barChanges.observe(node, options);
+              if (paint && paint !== node) barChanges.observe(paint, options);
+              barResize?.observe(node, { box: 'border-box' });
             }
           }
 
@@ -3571,33 +3569,6 @@ class SXHelperApp : public CefApp,
             return true;
           }
 
-          function isEffectivelyVisible(el, vw, barTop) {
-            let cur = el;
-            let hops = 0;
-            while (cur && cur.nodeType === 1 && cur !== document.documentElement && hops < 16) {
-              let cs;
-              try { cs = window.getComputedStyle(cur); } catch (_) { return false; }
-              if (!hasUnclippedVisualBox(cs)) return false;
-              if (cur !== el) {
-                if (cs.overflowY === 'hidden' || cs.overflowY === 'clip') {
-                  const ar = cur.getBoundingClientRect();
-                  if (ar.height < 24 || ar.bottom <= barTop + 24 || ar.top > barTop + 2) {
-                    return false;
-                  }
-                }
-                if (cs.overflowX === 'hidden' || cs.overflowX === 'clip') {
-                  const ar = cur.getBoundingClientRect();
-                  if (ar.left > 2 || ar.right < vw - 2) {
-                    return false;
-                  }
-                }
-              }
-              cur = cur.parentElement || (cur.getRootNode && cur.getRootNode().host) || null;
-              hops++;
-            }
-            return true;
-          }
-
           function hasSquareTopCorners(cs) {
             if (!cs) return false;
             const tl = parseFloat(cs.borderTopLeftRadius || '0') || 0;
@@ -3621,15 +3592,11 @@ class SXHelperApp : public CefApp,
             return true;
           }
 
-          function isDockedBarRect(rect, vw, vh, barTop) {
-            if (!rect) return false;
-            const maxBarH = Math.min(136, Math.max(64, vh * 0.25));
-            return rect.width >= vw * 0.60 && rect.left <= vw * 0.5 && rect.right >= vw * 0.5 &&
-                   rect.height >= 26 &&
-                   rect.height <= maxBarH &&
-                   rect.top <= barTop + 1.5 &&
-                   rect.top >= barTop - 2.0 &&
-                   rect.bottom >= barTop + 26;
+          // Use the painted box crossing the top midpoint. Narrow search
+          // fields, badges and thin progress bars do not own the inset.
+          function crossesTopEdge(rect, vw, barTop) {
+            return rect.width >= .9 * (vw - 8) && rect.left <= vw / 2 && rect.right >= vw / 2 &&
+                   rect.height > 10 && rect.top <= barTop + 4 && rect.bottom > barTop + 4;
           }
 
           function isActuallyStickyToViewportTop(node, rect, vw, vh, barTop) {
@@ -3697,59 +3664,6 @@ class SXHelperApp : public CefApp,
             return true;
           }
 
-          function extractOpaqueColorDeep(el, vw, barTop, depth) {
-            if (!el || depth > 5) return null;
-            let cs;
-            try { cs = window.getComputedStyle(el); } catch (_) { return null; }
-            if (!hasUnclippedVisualBox(cs) || !hasSquareTopCorners(cs)) return null;
-            const checkStyle = function(st) {
-              if (!st || !hasFullEdgeBackgroundBox(st)) return null;
-              if (st.backgroundImage && st.backgroundImage !== 'none') return null;
-              const bf = (st.backdropFilter && st.backdropFilter !== 'none') ||
-                         (st.webkitBackdropFilter && st.webkitBackdropFilter !== 'none');
-              const rgba = parseBgRGBA(st.backgroundColor);
-              if (rgba && bf && rgba[3] >= 0.72) {
-                // Mark backdrop-filter bars with alpha <= 0.94 so native preserves translucent compositing
-                // and never pixel-vetoes them when colorful content scrolls behind the frosted header.
-                return [rgba[0], rgba[1], rgba[2], Math.min(rgba[3], 0.94)];
-              }
-              if (rgba && rgba[3] >= 0.90) return rgba;
-              return null;
-            };
-            const selfHit = checkStyle(cs);
-            if (selfHit) return selfHit;
-            try {
-              const beforeSt = window.getComputedStyle(el, '::before');
-              if (isFullWidthBackdropPseudo(beforeSt, vw)) {
-                const beforeHit = checkStyle(beforeSt);
-                if (beforeHit) return beforeHit;
-              }
-              const afterSt = window.getComputedStyle(el, '::after');
-              if (isFullWidthBackdropPseudo(afterSt, vw)) {
-                const afterHit = checkStyle(afterSt);
-                if (afterHit) return afterHit;
-              }
-            } catch (_) {}
-            const scanKids = function(list) {
-              if (!list) return null;
-              for (let i = 0; i < list.length && i < 16; i++) {
-                const k = list[i];
-                if (!k || k.nodeType !== 1) continue;
-                let kcs;
-                try { kcs = window.getComputedStyle(k); } catch (_) { kcs = null; }
-                const isContents = kcs && kcs.display === 'contents';
-                if (!isContents) {
-                  const kr = k.getBoundingClientRect();
-                  if (kr.left > 1.5 || kr.right < vw - 1.5 || kr.height < 24 || kr.top > barTop + 1.5 || kr.bottom < barTop + 26) continue;
-                }
-                const found = extractOpaqueColorDeep(k, vw, barTop, depth + 1);
-                if (found) return found;
-              }
-              return null;
-            };
-            return scanKids(el.children) || (el.shadowRoot ? scanKids(el.shadowRoot.children) : null);
-          }
-
           function isOpaqueGradientImage(bgImg) {
             if (!bgImg || bgImg === 'none') return false;
             if (!/^(?:repeating-)?(?:linear|radial|conic)-gradient\(/i.test(bgImg.trim())) return false;
@@ -3769,97 +3683,93 @@ class SXHelperApp : public CefApp,
             return true;
           }
 
-          function hasOpaqueFullWidthFillDeep(el, vw, barTop, depth) {
-            if (!el || depth > 5) return false;
-            let cs;
-            try { cs = window.getComputedStyle(el); } catch (_) { return false; }
-            if (!hasUnclippedVisualBox(cs) || !hasSquareTopCorners(cs)) return false;
-            if (parseFloat(cs.opacity || '1') < 0.98) return false;
-            const checkOpaqueStyle = function(st) {
-              if (!st || !hasFullEdgeBackgroundBox(st)) return false;
-              const bf = (st.backdropFilter && st.backdropFilter !== 'none') ||
-                         (st.webkitBackdropFilter && st.webkitBackdropFilter !== 'none');
-              const rgba = parseBgRGBA(st.backgroundColor);
-              if (rgba && bf && rgba[3] >= 0.72) return true;
-              if (bf) return false;
-              if (rgba && rgba[3] >= 0.98) return true;
-              if (isOpaqueGradientImage(st.backgroundImage)) return true;
-              return false;
-            };
-            if (checkOpaqueStyle(cs)) return true;
-            try {
-              const beforeSt = window.getComputedStyle(el, '::before');
-              if (isFullWidthBackdropPseudo(beforeSt, vw) && checkOpaqueStyle(beforeSt)) return true;
-              const afterSt = window.getComputedStyle(el, '::after');
-              if (isFullWidthBackdropPseudo(afterSt, vw) && checkOpaqueStyle(afterSt)) return true;
-            } catch (_) {}
-            const scanKids = function(list) {
-              if (!list) return false;
-              for (let i = 0; i < list.length && i < 16; i++) {
-                const k = list[i];
-                if (!k || k.nodeType !== 1) continue;
-                let kcs;
-                try { kcs = window.getComputedStyle(k); } catch (_) { kcs = null; }
-                const isContents = kcs && kcs.display === 'contents';
-                if (!isContents) {
-                  const kr = k.getBoundingClientRect();
-                  if (kr.left > 1.5 || kr.right < vw - 1.5 || kr.height < 24 || kr.top > barTop + 1.5 || kr.bottom < barTop + 26) continue;
-                }
-                if (hasOpaqueFullWidthFillDeep(k, vw, barTop, depth + 1)) return true;
+          // The color extended above a page and the page's ability to
+          // occlude scroll updates are independent. In particular a frosted
+          // layer can supply a solid inset while remaining translucent below.
+          function edgePaint(el, vw, barTop, depth = 0) {
+            if (!el || depth > 5) return null;
+            const cs = getComputedStyle(el);
+            if (!hasUnclippedVisualBox(cs)) return null;
+            const rect = el.getBoundingClientRect();
+            const covers = rect.left <= 1.5 && rect.right >= vw - 1.5 &&
+                rect.top <= barTop + 1.5 && rect.bottom >= barTop + 26 &&
+                parseFloat(cs.opacity) >= .98 && hasSquareTopCorners(cs);
+            function paint(style) {
+              if (!hasFullEdgeBackgroundBox(style)) return null;
+              if (style.backgroundImage !== 'none') {
+                // Without a uniform color, extend the page canvas. Never
+                // sample a moving video through a patterned layer.
+                return isOpaqueGradientImage(style.backgroundImage) ? { source: el, rgb: null, opaque: covers } : null;
               }
-              return false;
-            };
-            return scanKids(el.children) || (el.shadowRoot ? scanKids(el.shadowRoot.children) : false);
+              const rgb = parseBgRGBA(style.backgroundColor);
+              if (!rgb || rgb[3] < .1) return null;
+              const opaque = covers && rgb[3] >= .98;
+              // Resolve lighter washes against the page in the browser.
+              // A dense background is extended at its own color.
+              if (rgb[3] >= .75) rgb[3] = 1;
+              return { source: el, rgb, opaque };
+            }
+            const own = paint(cs);
+            if (own) return own;
+            for (const pseudo of ['::before', '::after']) {
+              const style = getComputedStyle(el, pseudo);
+              if (!isFullWidthBackdropPseudo(style, vw)) continue;
+              const result = paint(style);
+              if (result) return result;
+            }
+            // A transparent fixed container often positions a separate
+            // background behind its controls, including in a shadow tree.
+            for (const list of [el.children, el.shadowRoot?.children]) {
+              if (!list) continue;
+              for (let i = 0; i < list.length && i < 16; ++i) {
+                const child = list[i];
+                if (!crossesTopEdge(child.getBoundingClientRect(), vw, barTop) &&
+                    getComputedStyle(child).display !== 'contents') continue;
+                const result = edgePaint(child, vw, barTop, depth + 1);
+                if (result) return result;
+              }
+            }
+            return null;
           }
 
-          function isQualifyingFixedBar(node, vw, vh, barTop, surface) {
-            if (!node || node === document.body || node === document.documentElement) return null;
-            const tag = node.tagName;
-            if (tag === 'THEAD' || tag === 'TR' || tag === 'TH' || tag === 'TD') return null;
-            const rect = node.getBoundingClientRect();
-            // A viewport-sized lightbox occupies the inset viewport but leaves
-            // the scrolled document behind the toolbar. Reuse this geometry
-            // and sample the painted scrim instead of its CSS background.
-            if (rect.width >= vw - 2 && Math.abs(rect.top - barTop) <= 2 &&
-                rect.bottom >= vh - 2 && window.scrollY > 0) {
-              const style = getComputedStyle(node);
-              if ((style.position === 'fixed' || tag === 'DIALOG') &&
-                  (tag === 'DIALOG' || node.getAttribute('aria-modal') === 'true' ||
-                   node.getAttribute('role') === 'dialog' || style.backdropFilter !== 'none' ||
-                   (parseBgRGBA(style.backgroundColor) || [])[3] > 0.1)) surface.overlay = true;
-              return null;
+          function topSurface(stack, vw, vh, barTop) {
+            const seen = new Set();
+            for (const hit of stack) {
+              for (let node = hit; node && node !== document.body && node !== document.documentElement;
+                   node = sxComposedParent(node)) {
+                if (seen.has(node)) break;
+                seen.add(node);
+                const rect = node.getBoundingClientRect();
+                if (!crossesTopEdge(rect, vw, barTop)) continue;
+                const cs = getComputedStyle(node);
+                const sticky = cs.position === 'sticky';
+                if (!sticky && cs.position !== 'fixed' && node.tagName !== 'DIALOG') continue;
+                if (rect.bottom >= vh - 2) {
+                  if (!sticky && window.scrollY > 0 && (node.tagName === 'DIALOG' ||
+                      node.getAttribute('aria-modal') === 'true' || node.getAttribute('role') === 'dialog' ||
+                      cs.backdropFilter !== 'none' || (parseBgRGBA(cs.backgroundColor) || [])[3] > .1))
+                    return { overlay: true };
+                  continue;
+                }
+                if (rect.height >= vh * .9 || rect.top < barTop - 2) continue;
+                if (sticky && (cs.top === 'auto' || Math.abs(parseFloat(cs.top) - barTop) > 2 ||
+                    !isActuallyStickyToViewportTop(node, rect, vw, vh, barTop))) continue;
+                // Hit testing already accounts for clipping. An overflow
+                // ancestor with zero height need not clip a fixed descendant.
+                const paint = edgePaint(node, vw, barTop);
+                if (paint) return { node, sticky, height: rect.height, ...paint };
+              }
+              // Do not look through a foreground image or an opaque drawer
+              // to discover an unrelated fixed bar lower in the stack.
+              const r = hit.getBoundingClientRect();
+              if (r.width >= 24 && r.height >= 12 && r.top <= barTop + 2 &&
+                  r.left <= vw / 2 && r.right >= vw / 2 && !hit.shadowRoot) {
+                const style = getComputedStyle(hit);
+                if (EDGE_MEDIA_TAGS[hit.tagName] || (parseBgRGBA(style.backgroundColor) || [])[3] >= .45 ||
+                    style.backgroundImage !== 'none') break;
+              }
             }
-            if (!isDockedBarRect(rect, vw, vh, barTop)) return null;
-            const inset = rect.left > 1.5 || rect.right < vw - 1.5;
-            let cs;
-            try { cs = window.getComputedStyle(node); } catch (_) { return null; }
-            if (!cs || (cs.position !== 'fixed' && cs.position !== 'sticky')) return null;
-            if (cs.position === 'sticky') {
-              if (!cs.top || cs.top === 'auto') return null;
-              const stickyTop = parseFloat(cs.top);
-              if (isNaN(stickyTop) || stickyTop > barTop + 1.5 || stickyTop < -2) return null;
-              if (!isActuallyStickyToViewportTop(node, rect, vw, vh, barTop)) return null;
-            }
-            if (!isEffectivelyVisible(node, vw, barTop)) return null;
-            if (inset) {
-              // A sticky navigation row can span the main column while a
-              // sidebar occupies the rest. Require its own opaque paint.
-              if (cs.position !== 'sticky' || cs.backgroundImage !== 'none' ||
-                  !hasFullEdgeBackgroundBox(cs) || parseFloat(cs.opacity) < 0.99 ||
-                  Math.max(parseFloat(cs.borderTopLeftRadius), parseFloat(cs.borderTopRightRadius)) > 8 ||
-                  !(node.matches('nav,header,[role="navigation"],[role="tablist"]') ||
-                    node.querySelector('nav,[role="navigation"],[role="tablist"]'))) return null;
-              const rgba = parseBgRGBA(cs.backgroundColor);
-              if (!rgba || rgba[3] < 0.99) return null;
-              surface.columnNode = node;
-              surface.columnRect = rect;
-              return rgba;
-            }
-            if (!inset && hasOpaqueFullWidthFillDeep(node, vw, barTop, 0)) {
-              surface.fullWidthOpaqueNodes.add(node);
-              surface.fullWidthOpaqueHeight = Math.max(surface.fullWidthOpaqueHeight, rect.height);
-            }
-            return extractOpaqueColorDeep(node, vw, barTop, 0);
+            return {};
           }
 
           function colorDiffMax(a, b) {
@@ -3879,8 +3789,17 @@ class SXHelperApp : public CefApp,
               if (node === document.documentElement || node === document.body) {
                 let cs;
                 try { cs = window.getComputedStyle(node); } catch (_) { return null; }
-                if (!cs || (cs.backgroundImage && cs.backgroundImage !== 'none')) return null;
+                if (!cs) return null;
                 const bg = parseBgRGBA(cs.backgroundColor);
+                if (cs.backgroundImage && cs.backgroundImage !== 'none') {
+                  // At the document origin a translucent canvas gradient ends at
+                  // the inset. Extend only the solid paint beneath it. An image
+                  // or an opaque gradient can be a full-bleed hero.
+                  const image = cs.backgroundImage;
+                  if (window.scrollY > .5 || !bg || bg[3] < .99 ||
+                      !image.includes('gradient(') || image.includes('url(') ||
+                      isOpaqueGradientImage(image)) return null;
+                }
                 if (bg) return bg[3] >= 0.99 ? bg : null;
                 if (node === document.documentElement) return canvasRGB;
                 node = node.parentElement;
@@ -3916,26 +3835,43 @@ class SXHelperApp : public CefApp,
             return moving && left && colorDiffMax(left, right) <= 6 ? left : null;
           }
 
-          function hasConflictingTopChildPaint(topEl, barNode, barRGB, vw, barTop) {
-            let cur = topEl;
-            let hops = 0;
-            while (cur && cur !== barNode && cur !== document.body && cur !== document.documentElement && hops < 10) {
-              const r = cur.getBoundingClientRect();
-              if (r.top <= barTop + 4 && r.width >= vw * 0.14 && r.height >= 16) {
-                const tag = cur.tagName;
-                if (tag === 'IMG' || tag === 'VIDEO' || tag === 'CANVAS') return true;
-                let cs;
-                try { cs = window.getComputedStyle(cur); } catch (_) { cs = null; }
-                if (cs) {
-                  if (cs.backgroundImage && cs.backgroundImage !== 'none') return true;
-                  const bg = parseBgRGBA(cs.backgroundColor);
-                  if (bg && bg[3] >= 0.85 && colorDiffMax(bg, barRGB) > 18) return true;
-                }
-              }
-              cur = cur.parentElement || (cur.getRootNode && cur.getRootNode().host) || null;
-              hops++;
+          // A wheel gesture scrolls the document under the existing inset.
+          // Hold the sampled color while its owning box survives. Replacing
+          // the box releases that color, even if the new CSS looks identical.
+          // A scripted jump can sample a new header. If there is no new
+          // color, a faded or translated box still owns its previous fill.
+          let sampledBar = null;
+          let sampledColor = null;
+          let lastScrollInput = -Infinity;
+          let userScrolled = false;
+          window.addEventListener('wheel', function(event) {
+            if (event.isTrusted && !event.ctrlKey && event.deltaY) lastScrollInput = performance.now();
+          }, { passive: true, capture: true });
+          window.addEventListener('keydown', function(event) {
+            if (event.isTrusted && ['ArrowDown', 'ArrowUp', 'PageDown', 'PageUp', 'Home', 'End', ' '].includes(event.key))
+              lastScrollInput = performance.now();
+          }, { passive: true, capture: true });
+
+          function insetSurface(current, outsideViewport) {
+            if (current.overlay || outsideViewport) return current;
+            const atOrigin = window.scrollY <= .5;
+            if (atOrigin) {
+              if (userScrolled) lastScrollInput = -Infinity;
+              userScrolled = false;
             }
-            return false;
+            const node = sampledBar?.deref();
+            if (!userScrolled && (atOrigin || current.node || !node)) {
+              if (node !== current.node) sampledBar = current.node ? new WeakRef(current.node) : null;
+              sampledColor = current.rgb;
+              return current;
+            }
+            if (!node?.isConnected || (node !== current.node &&
+                (!node.getClientRects().length || getComputedStyle(node).visibility !== 'visible'))) {
+              sampledBar = null;
+              sampledColor = null;
+              return {};
+            }
+            return { node, rgb: sampledColor };
           }
 
           function headerOutsideViewport() {
@@ -3945,11 +3881,9 @@ class SXHelperApp : public CefApp,
 
           function probeFixedHeader(fastLightDomOnly) {
             try {
-              if (!document.body || !document.elementsFromPoint) {
-                notify(false, null);
-                return;
-              }
-              if (document.fullscreenElement || document.webkitFullscreenElement) {
+              if (!document.body || !document.elementsFromPoint ||
+                  document.fullscreenElement || document.webkitFullscreenElement) {
+                observeLiveBar(null);
                 notify(false, null);
                 return;
               }
@@ -3961,14 +3895,7 @@ class SXHelperApp : public CefApp,
               // from the toolbar, so treating it as a docked header produced a hard unfeathered edge.
               // Clear fixedHeader, but keep DOM edge + canvas background probing active in visual-viewport coords.
               const outsideViewport = headerOutsideViewport();
-              let matchedRGB = null;
-              // Probe center first so pages without a full-width docked bar bail after 1 hit-test instead of hitting
-              // nested left/right shadow-DOM sidebars first.
-              const probeXs = fastLightDomOnly ? [vw * 0.50, vw * 0.04, vw * 0.96] : [vw * 0.50, vw * 0.22, vw * 0.78, vw * 0.02, vw * 0.98];
-              // Probe strictly along the bar's top seam (`+2..+6px`) so interior controls like YouTube's
-              // Search input (`top = barTop + 8px`) never trigger false occlusion against sibling `#frosted-glass`.
-              const probeYs = fastLightDomOnly ? [barTop + 4] : [barTop + 2, barTop + 6];
-              const maxShadowDepth = fastLightDomOnly ? 0 : 2;
+              const maxShadowDepth = fastLightDomOnly && !observedBar?.getRootNode().host ? 0 : 2;
 
               // A shadow root's elementsFromPoint also returns the outer tree's elements (its own host and every
               // other host above it), so without the visited set each host's shadow root was hit-tested again from
@@ -3990,112 +3917,15 @@ class SXHelperApp : public CefApp,
                 }
               };
 
-              // Probe a 5x2 grid across the top edge and verify:
-              // 1. No opaque non-descendant surface (e.g. sidebar, drawer, modal, hero) occludes the bar.
-              // 2. No wide child inside the bar overpaints the top edge with media, gradients, or a different color.
-              // 3. The bar and any exposed column margins agree across the seam.
-              // A full-width bar and its ancestors appear at every probe point.
-              // Reuse their layout/style result for this pass only.
-              const surface = { overlay: false, fullWidthOpaqueNodes: new Set(), fullWidthOpaqueHeight: 0 };
-              let column = null;
-              const barColors = new Map();
-              const probeMatches = [];
-              let failed = outsideViewport;
-              let fullWidthOpaqueFailed = outsideViewport;
-              for (let yi = 0; yi < probeYs.length && (!failed || !fullWidthOpaqueFailed); yi++) {
-                for (let xi = 0; xi < probeXs.length && (!failed || !fullWidthOpaqueFailed); xi++) {
-                  const stack = [];
-                  collectStack(document, probeXs[xi], probeYs[yi], 0, stack, new Set());
-                  let hitRGB = null;
-                  let hitFullWidthOpaque = false;
-                  const seen = new Set();
-                  for (let j = 0; j < stack.length && j < 40; j++) {
-                    const topEl = stack[j];
-                    if (!topEl || topEl === document.body || topEl === document.documentElement) continue;
-                    let node = topEl;
-                    let foundBar = null;
-                    let foundRGB = null;
-                    let foundFullWidthOpaque = false;
-                    for (let hop = 0; hop < 16 && node && node !== document.body && node !== document.documentElement; hop++) {
-                      if (!seen.has(node)) {
-                        seen.add(node);
-                        if (!barColors.has(node)) barColors.set(node, isQualifyingFixedBar(node, vw, vh, barTop, surface));
-                        const rgba = barColors.get(node);
-                        if (surface.fullWidthOpaqueNodes.has(node)) foundFullWidthOpaque = true;
-                        if (rgba) {
-                          foundBar = node;
-                          foundRGB = rgba;
-                          break;
-                        }
-                        if (foundFullWidthOpaque) break;
-                      }
-                      node = node.parentElement || (node.getRootNode && node.getRootNode().host) || null;
-                    }
-                    if (foundFullWidthOpaque) hitFullWidthOpaque = true;
-                    if (foundBar && foundRGB) {
-                      if (hasConflictingTopChildPaint(topEl, foundBar, foundRGB, vw, barTop)) {
-                        break;
-                      }
-                      if (!xi && !yi && surface.columnNode === foundBar) column = surface.columnRect;
-                      hitRGB = foundRGB;
-                      break;
-                    }
-                    if (foundFullWidthOpaque) break;
-                    // Front-to-back occlusion guard: only an opaque non-bar surface actually touching the bar's
-                    // top seam (`tr.top <= barTop + 2`) occludes the top edge; interior header controls sit lower.
-                    const tr = topEl.getBoundingClientRect();
-                    // Offscreen drawers can still hit via a shadow or an
-                    // overflowing child. Their fill ends at the actual box.
-                    if (probeXs[xi] < tr.left || probeXs[xi] >= tr.right ||
-                        probeYs[yi] < tr.top || probeYs[yi] >= tr.bottom) continue;
-                    if (tr.width >= 24 && tr.height >= 12 && tr.top <= barTop + 2) {
-                      const tag = topEl.tagName;
-                      if (tag === 'IMG' || tag === 'VIDEO' || tag === 'CANVAS') {
-                        break;
-                      }
-                      let tcs;
-                      try { tcs = window.getComputedStyle(topEl); } catch (_) { tcs = null; }
-                      if (tcs) {
-                        const tbg = parseBgRGBA(tcs.backgroundColor);
-                        if ((tbg && tbg[3] >= 0.45) || (tcs.backgroundImage && tcs.backgroundImage !== 'none')) {
-                          break;
-                        }
-                      }
-                    }
-                  }
-                  // Only fill gaps outside the center navigation row. A
-                  // contrasting sidebar or media must veto the transition.
-                  if (!hitRGB && column && (probeXs[xi] < column.left || probeXs[xi] >= column.right)) {
-                    hitRGB = solidColorBehindPoint(probeXs[xi], probeYs[yi], null);
-                  }
-                  if (!hitFullWidthOpaque) fullWidthOpaqueFailed = true;
-                  if (!hitRGB) {
-                    failed = true;
-                  } else if (!failed) {
-                    probeMatches.push(hitRGB);
-                  }
-                }
-              }
-
-              if (!failed && probeMatches.length === probeXs.length * probeYs.length) {
-                const ref = column ? probeMatches[0] : probeMatches[2];
-                let consistent = true;
-                for (let i = 0; i < probeMatches.length; i++) {
-                  if (colorDiffMax(probeMatches[i], ref) > 10) {
-                    consistent = false;
-                    break;
-                  }
-                }
-                if (consistent) {
-                  matchedRGB = ref;
-                }
-              }
-
-              const overlay = surface.overlay;
-              if (overlay) matchedRGB = null;
-              const fullWidthOpaqueTop = !outsideViewport && !overlay && !fullWidthOpaqueFailed && surface.fullWidthOpaqueHeight >= 26;
+              const stack = [];
+              if (!outsideViewport) collectStack(document, vw / 2, barTop + 4, 0, stack, new Set());
+              const surface = topSurface(stack, vw, vh, barTop);
+              const overlay = !!surface.overlay;
+              const inset = insetSurface(surface, outsideViewport);
+              const matchedRGB = inset.rgb;
+              observeLiveBar(surface.node || null, surface.source);
               const wasDocked = lastHasFixed;
-              notify(!!matchedRGB, matchedRGB, overlay, fullWidthOpaqueTop, surface.fullWidthOpaqueHeight);
+              notify(!!matchedRGB, matchedRGB, overlay, !!surface.opaque, surface.height, !!inset.node);
 
               // Docking stays responsive, but avoid three more hit tests and a
               // toolbar repaint for each passing card. Refresh immediately on
@@ -4162,7 +3992,7 @@ class SXHelperApp : public CefApp,
           let lastDpr = window.devicePixelRatio || 1;
           let resizeProbePending = false;
           // Scroll, visualViewport and resize can fire in the same frame.
-          // Keep one scheduled pass, and only descend into shadow roots at rest.
+          // Keep one scheduled pass. Discover new shadow roots at rest.
           let fullProbePending = false;
           function syncDevicePixelRatio() {
             const dpr = window.devicePixelRatio || 1;
@@ -4221,6 +4051,7 @@ class SXHelperApp : public CefApp,
           function scheduleScrollProbe() {
             sxTopInset.noteScroll();
             lastMovement = performance.now();
+            if (lastMovement - lastScrollInput < 350) userScrolled = true;
             // A new gesture can arrive after the idle timeout but before paint.
             if (!resizeProbePending) fullProbePending = false;
             // Viewport resize schedules the immediate return-to-1x check.
@@ -4397,6 +4228,29 @@ class SXHelperApp : public CefApp,
         (function installNativeMacWebElements() {
           const proto = (window.location && window.location.protocol) || '';
           if (proto === 'devtools:' || proto === 'chrome:' || proto === 'chrome-extension:') return;
+
+          // Blink's default image drag stretches the source bitmap to the element box.
+          // Snapshot the connected element so object-fit and object-position survive.
+          // Capture runs before page handlers, which can still supply their own preview.
+          window.addEventListener('dragstart', function(event) {
+            if (!event.isTrusted || !event.dataTransfer) return;
+            const img = event.composedPath()[0];
+            if (!(img instanceof HTMLImageElement) || !img.isConnected ||
+                !img.naturalWidth || !img.naturalHeight) return;
+            const fit = getComputedStyle(img).objectFit;
+            if (fit === 'fill') return;
+            const box = img.getBoundingClientRect();
+            if (box.width <= 0 || box.height <= 0) return;
+            try {
+              event.dataTransfer.setDragImage(img, Math.round(event.clientX - box.left),
+                                                   Math.round(event.clientY - box.top));
+              // The AppKit fallback must not resize an already fitted snapshot.
+              if (typeof reportDragImageInfo === 'function') reportDragImageInfo(0, 0, 0, 0, '');
+            } catch (_) {
+              if (typeof reportDragImageInfo === 'function')
+                reportDragImageInfo(img.naturalWidth, img.naturalHeight, box.width, box.height, fit);
+            }
+          }, { capture: true, passive: true });
 
           // Safari opens the calendar from the segmented field itself, without a separate calendar glyph.
           // Keep Blink's native picker, value validation and keyboard editing; respect site click cancellation.

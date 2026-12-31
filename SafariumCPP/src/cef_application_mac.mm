@@ -590,17 +590,16 @@ static CGImageRef sxMakeBlurMaskImage(double h, double solidEnd, double fadeEnd)
         if ([_backdropLayer respondsToSelector:NSSelectorFromString(@"setReducesCaptureBitDepth:")]) {
             [_backdropLayer setValue:@NO forKey:@"reducesCaptureBitDepth"];
         }
-        // Calibrated directly against native Safari TripAdvisor + Reddit screen recordings:
-        // 18pt Gaussian blur + 1.65 colorSaturate + 81% light / 84% dark veil reproduces exact RGB.
         NSObject* blur = sxMakeCAFilter(@"gaussianBlur");
         if (blur) {
-            [blur setValue:@18.0 forKey:@"inputRadius"];
+            // A 6 pt radius gives a roughly 15 pt 10–90% edge transition.
+            [blur setValue:@6.0 forKey:@"inputRadius"];
             [blur setValue:@YES forKey:@"inputNormalizeEdges"];
             [filters addObject:blur];
         }
         NSObject* sat = sxMakeCAFilter(@"colorSaturate");
         if (sat) {
-            [sat setValue:@1.65 forKey:@"inputAmount"];
+            [sat setValue:@1.38 forKey:@"inputAmount"];
             [filters addObject:sat];
         }
         if ([_backdropLayer respondsToSelector:NSSelectorFromString(@"setScale:")]) {
@@ -723,10 +722,19 @@ static CGImageRef sxMakeBlurMaskImage(double h, double solidEnd, double fadeEnd)
     }
     if (!visualChanged && !wasHidden) return;
 
-    // The page switches atomically. A running tint animation belongs to the outgoing tab.
-    if (tabChanged) {
+    // Changing the filter and fading the tint independently exposes sharp
+    // page text until the tint reaches full opacity. Switch the material in
+    // one transaction, retaining color animation within the same material.
+    const auto opaque = [](bool overlay, bool refractive, bool fixed, bool rest) {
+        return overlay || (!refractive && (fixed || rest));
+    };
+    const bool solid = opaque(p.overlayOpaque, p.refractive, p.hasFixedHeader, p.atRest);
+    const bool materialChanged = solid != opaque(_lastOverlayOpaque, _lastRefractive, _lastHasFixed, _lastAtRest);
+    if (tabChanged || materialChanged) {
         [_tintLayer removeAnimationForKey:@"colors"];
         [_tintLayer removeAnimationForKey:@"locations"];
+    }
+    if (tabChanged) {
         [_liquidGlassLightView.layer removeAnimationForKey:@"opacity"];
         [_liquidGlassDarkView.layer removeAnimationForKey:@"opacity"];
     }
@@ -797,26 +805,18 @@ static CGImageRef sxMakeBlurMaskImage(double h, double solidEnd, double fadeEnd)
             }
         }
     } else {
-        // Match Safari 27: exact opaque fill on any docked full-width fixed/sticky header
-        // (including frosted headers like YouTube) or at scrollY=0, and 84% page-canvas
-        // frosted veil over the live blurred scrolling web view otherwise.
-        const bool exactSolid = p.hasFixedHeader || p.atRest;
+        // The native inset carries the moving document above pinned
+        // rows unless a distinct site masthead owns the toolbar tint.
         const float tr = p.r;
         const float tg = p.g;
         const float tb = p.b;
-        const float ta = exactSolid ? 1.0f : 0.84f;
+        const float ta = solid ? 1.0f : 0.84f;
         for (int i = 0; i < 12; ++i) {
             [locs addObject:@((double)i / 11.0)];
             [cols addObject:makeSRGB(tr, tg, tb, ta)];
         }
     }
 
-    if (_backdropLayer) {
-        [CATransaction begin];
-        [CATransaction setDisableActions:YES];
-        _backdropLayer.hidden = p.overlayOpaque || (!p.refractive && (p.hasFixedHeader || p.atRest));
-        [CATransaction commit];
-    }
     if (_fallbackEffectView) {
         _fallbackEffectView.appearance = [NSAppearance appearanceNamed:p.darkMode ? NSAppearanceNameDarkAqua : NSAppearanceNameAqua];
         _fallbackEffectView.alphaValue = (p.refractive || p.overlayOpaque) ? 0.0 : 1.0;
@@ -837,12 +837,13 @@ static CGImageRef sxMakeBlurMaskImage(double h, double solidEnd, double fadeEnd)
     }
 
     [CATransaction begin];
-    if (animate) {
+    if (animate && !materialChanged) {
         [CATransaction setAnimationDuration:(_lastHasFixed != p.hasFixedHeader || _lastOverlayOpaque != p.overlayOpaque) ? 0.12 : 0.18];
         [CATransaction setAnimationTimingFunction:[CAMediaTimingFunction functionWithControlPoints:0.25f:0.1f:0.25f:1.0f]];
     } else {
         [CATransaction setDisableActions:YES];
     }
+    _backdropLayer.hidden = solid;
     _tintLayer.opacity = 1.0f;
     _tintLayer.locations = locs;
     _tintLayer.colors = cols;
@@ -2394,138 +2395,6 @@ std::shared_ptr<lg::NativeImageSurface> CefMacSurfacePool::decodeEncodedImageToS
     }
 }
 
-namespace {
-class MacRGBAStripFrame final : public lg::NativeImageSurface {
-public:
-    IOSurfaceRef surface = nullptr;
-    id<MTLTexture> texture = nil;
-    int width = 0;
-    int height = 0;
-    size_t bytesPerRow = 0;
-
-    MacRGBAStripFrame(IOSurfaceRef surf, id<MTLTexture> tex, int w, int h, size_t bpr)
-        : surface(surf), texture(tex), width(w), height(h), bytesPerRow(bpr) {
-        if (surface) CFRetain(surface);
-        if (texture) [texture retain];
-    }
-    ~MacRGBAStripFrame() override {
-        if (texture) [texture release];
-        if (surface) CFRelease(surface);
-    }
-    void* metalTexture() const override { return (__bridge void*)texture; }
-    void* nativeHandle() const override { return surface; }
-    bool serializedOnRendererQueue() const override { return true; }
-    bool readTopRowsRGBA(int maxRows, std::vector<uint8_t>& outRgba) const override {
-        if (!surface || width <= 0 || height <= 0 || maxRows <= 0) return false;
-        const int rows = std::min(maxRows, height);
-        const size_t dstRow = size_t(width) * 4u;
-        outRgba.resize(dstRow * size_t(rows));
-        if (IOSurfaceLock(surface, kIOSurfaceLockReadOnly, nullptr) != kIOReturnSuccess) return false;
-        const auto* base = static_cast<const uint8_t*>(IOSurfaceGetBaseAddress(surface));
-        const size_t srcStride = IOSurfaceGetBytesPerRow(surface);
-        const bool valid = (base != nullptr && srcStride >= dstRow);
-        if (valid) {
-            if (srcStride == dstRow) {
-                std::memcpy(outRgba.data(), base, dstRow * size_t(rows));
-            } else {
-                for (int y = 0; y < rows; ++y)
-                    std::memcpy(outRgba.data() + size_t(y) * dstRow, base + size_t(y) * srcStride, dstRow);
-            }
-        }
-        IOSurfaceUnlock(surface, kIOSurfaceLockReadOnly, nullptr);
-        return valid;
-    }
-    bool readPixelsRGBA(std::vector<uint8_t>& outRgba) const override {
-        return readTopRowsRGBA(height, outRgba);
-    }
-};
-} // namespace
-
-struct MacRGBAStripPool::Impl {
-    std::vector<std::shared_ptr<MacRGBAStripFrame>> slots;
-    size_t cursor = 0;
-    int width = 0;
-    int height = 0;
-};
-
-MacRGBAStripPool::MacRGBAStripPool() : impl_(std::make_unique<Impl>()) {}
-MacRGBAStripPool::~MacRGBAStripPool() = default;
-
-void MacRGBAStripPool::clear() {
-    impl_->slots.clear();
-    impl_->cursor = 0;
-    impl_->width = 0;
-    impl_->height = 0;
-}
-
-std::shared_ptr<lg::NativeImageSurface> MacRGBAStripPool::upload(
-    int width, int height, const uint8_t* rgba, size_t stride) {
-    if (width <= 0 || height <= 0 || !rgba || stride < size_t(width) * 4u) return nullptr;
-    id<MTLDevice> dev = (__bridge id<MTLDevice>)lg::sharedMetalDeviceHandle();
-    if (!dev) return nullptr;
-    @autoreleasepool {
-        if (impl_->width != width || impl_->height != height) {
-            impl_->slots.clear();
-            impl_->cursor = 0;
-            impl_->width = width;
-            impl_->height = height;
-        }
-        std::shared_ptr<MacRGBAStripFrame> dst;
-        for (size_t i = 0; i < impl_->slots.size(); ++i) {
-            const size_t idx = (impl_->cursor + i) % impl_->slots.size();
-            auto& slot = impl_->slots[idx];
-            if (slot && slot.use_count() == 1 && !IOSurfaceIsInUse(slot->surface)) {
-                dst = slot;
-                impl_->cursor = (idx + 1) % impl_->slots.size();
-                break;
-            }
-        }
-        if (!dst) {
-            const size_t bpr = ((size_t(width) * 4u) + 63u) & ~size_t(63u);
-            NSDictionary* props = @{
-                (id)kIOSurfaceWidth: @(width),
-                (id)kIOSurfaceHeight: @(height),
-                (id)kIOSurfaceBytesPerElement: @4,
-                (id)kIOSurfaceBytesPerRow: @(bpr),
-                (id)kIOSurfacePixelFormat: @((uint32_t)'RGBA')
-            };
-            IOSurfaceRef owned = IOSurfaceCreate((__bridge CFDictionaryRef)props);
-            if (!owned) return nullptr;
-            MTLTextureDescriptor* dd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
-                                                                                          width:static_cast<NSUInteger>(width)
-                                                                                         height:static_cast<NSUInteger>(height)
-                                                                                      mipmapped:NO];
-            dd.usage = MTLTextureUsageShaderRead;
-            id<MTLTexture> tex = [dev newTextureWithDescriptor:dd iosurface:owned plane:0];
-            if (!tex) {
-                CFRelease(owned);
-                return nullptr;
-            }
-            dst = std::make_shared<MacRGBAStripFrame>(owned, tex, width, height, bpr);
-            [tex release];
-            CFRelease(owned);
-            if (impl_->slots.size() < 3) {
-                impl_->slots.push_back(dst);
-                impl_->cursor = impl_->slots.size() % 3;
-            }
-        }
-        if (IOSurfaceLock(dst->surface, 0, nullptr) != kIOReturnSuccess) return nullptr;
-        auto* dstBase = static_cast<uint8_t*>(IOSurfaceGetBaseAddress(dst->surface));
-        const size_t dstBpr = IOSurfaceGetBytesPerRow(dst->surface);
-        const size_t rowBytes = size_t(width) * 4u;
-        if (dstBase && dstBpr >= rowBytes) {
-            if (dstBpr == stride && stride == rowBytes) {
-                std::memcpy(dstBase, rgba, rowBytes * size_t(height));
-            } else {
-                for (int y = 0; y < height; ++y)
-                    std::memcpy(dstBase + size_t(y) * dstBpr, rgba + size_t(y) * stride, rowBytes);
-            }
-        }
-        IOSurfaceUnlock(dst->surface, 0, nullptr);
-        return dst;
-    }
-}
-
 bool useMacAcceleratedPaint() {
     static const bool enabled = [] {
         const char* env = std::getenv("SAFARIUM_DISABLE_ACCEL_PAINT");
@@ -2704,6 +2573,15 @@ void* macNativeTabContainerNSView(uintptr_t containerHandle) {
     return reinterpret_cast<void*>(containerHandle);
 }
 
+bool macHasWebSelection(uintptr_t containerHandle) {
+    if (!containerHandle || !NSThread.isMainThread) return false;
+    auto* container = reinterpret_cast<SXNativeTabContainerView*>(containerHandle);
+    id<NSTextInputClient> widget = (id)[container currentRenderWidgetView];
+    if (![widget respondsToSelector:@selector(selectedRange)]) return false;
+    const auto range = widget.selectedRange;
+    return range.location != NSNotFound && range.length != 0;
+}
+
 // The remote Chromium layer can clear a frame before Metal presents its
 // opaque cover. Pin the same outgoing IOSurface in the child's own layer
 // tree for that handoff. The shell owns the image until it clears the hold.
@@ -2832,11 +2710,11 @@ static SXNativeToolbarBackdropView* ensureToolbarBackdropForWindow(NSWindow* win
 }
 
 bool macSupportsNativeTopContentInset() {
-    static const bool enabled = [] {
-        const char* v = std::getenv("SAFARIUM_EXPERIMENTAL_NATIVE_INSET");
-        return v && v[0] == '1';
-    }();
-    return enabled;
+    // Chromium is loaded after application construction. An early probe
+    // must not permanently select the fallback for a patched framework.
+    const SEL inset = @selector(setSafariumTopContentInset:);
+    return [NSClassFromString(@"WebContentsViewCocoa") instancesRespondToSelector:inset] ||
+           [NSClassFromString(@"RenderWidgetHostViewCocoa") instancesRespondToSelector:inset];
 }
 
 void setMacNativeTabTopInset(uintptr_t containerHandle, int topInsetPt) {
@@ -3252,6 +3130,26 @@ bool buildMacCefKeyboardEvent(int windowsVk, uint32_t charCode, uint32_t cefMods
 }
 
 #ifdef SAFARIUM_HEADLESS_TESTS
+// The Metal render target is transparent over live web content. Inspect
+// the actual native tint layer and backdrop in the offscreen test window.
+MacTestToolbar macToolbarForTesting(uintptr_t windowNumber) {
+    NSView* root = [NSApp windowWithWindowNumber:static_cast<NSInteger>(windowNumber)].contentView;
+    for (NSView* child in root.subviews) {
+        if (![child isKindOfClass:[SXNativeToolbarBackdropView class]] || child.hidden) continue;
+        auto* view = static_cast<SXNativeToolbarBackdropView*>(child);
+        CAGradientLayer* tint = view.tintLayer;
+        CGColorRef color = (CGColorRef)tint.colors.firstObject;
+        if (!color) return {};
+        auto* rgb = [[NSColor colorWithCGColor:color] colorUsingColorSpace:[NSColorSpace sRGBColorSpace]];
+        id filter = view.backdropLayer.filters.firstObject;
+        const float radius = filter && !view.lastRefractive ? [[filter valueForKey:@"inputRadius"] floatValue] : 0.f;
+        return {float(rgb.redComponent), float(rgb.greenComponent), float(rgb.blueComponent),
+                float(rgb.alphaComponent), view.backdropLayer && !view.backdropLayer.hidden &&
+                view.backdropLayer.filters.count > 0, radius, [tint animationForKey:@"colors"] != nil};
+    }
+    return {};
+}
+
 bool macUnderlayMatchesPageForTesting(uintptr_t windowNumber) {
     NSView* root = [NSApp windowWithWindowNumber:static_cast<NSInteger>(windowNumber)].contentView;
     for (NSView* underlay in root.subviews) {
@@ -5524,6 +5422,34 @@ sourceOperationMaskForDraggingContext:(NSDraggingContext)context {
 @end
 
 namespace safarium {
+
+lg::Image macTextDragPreview(uintptr_t hostWindowNumber, const std::string& text) {
+    @autoreleasepool {
+        NSString* title = [NSString stringWithUTF8String:text.c_str()];
+        if (!title.length) return {};
+        const CGFloat scale = std::max<CGFloat>(1, findWindowByNumber(hostWindowNumber).backingScaleFactor);
+        auto* style = [[[NSMutableParagraphStyle alloc] init] autorelease];
+        style.lineBreakMode = NSLineBreakByTruncatingTail;
+        NSDictionary* attrs = @{ NSFontAttributeName: [NSFont systemFontOfSize:13],
+                                 NSForegroundColorAttributeName: NSColor.labelColor,
+                                 NSParagraphStyleAttributeName: style };
+        const NSSize size = NSMakeSize(std::min<CGFloat>(320, std::ceil([title sizeWithAttributes:attrs].width) + 14), 24);
+        const int w = int(size.width * scale), h = int(size.height * scale);
+        auto* rep = [[[NSBitmapImageRep alloc] initWithBitmapDataPlanes:nullptr pixelsWide:w pixelsHigh:h
+            bitsPerSample:8 samplesPerPixel:4 hasAlpha:YES isPlanar:NO colorSpaceName:NSDeviceRGBColorSpace
+            bytesPerRow:4*w bitsPerPixel:32] autorelease];
+        if (!rep.bitmapData) return {};
+        rep.size = size;
+        [NSGraphicsContext saveGraphicsState];
+        NSGraphicsContext.currentContext = [NSGraphicsContext graphicsContextWithBitmapImageRep:rep];
+        [[NSColor.controlBackgroundColor colorWithAlphaComponent:.94] setFill];
+        [[NSBezierPath bezierPathWithRoundedRect:NSMakeRect(0, 0, size.width, size.height) xRadius:5 yRadius:5] fill];
+        [title drawInRect:NSMakeRect(7, 3, size.width - 14, 18) withAttributes:attrs];
+        [NSGraphicsContext restoreGraphicsState];
+        return lg::Image::fromPixels(w, h, std::vector<uint8_t>(rep.bitmapData, rep.bitmapData + w*h*4),
+                                     lg::PixelFormat::PremultipliedRGBA8);
+    }
+}
 
 bool macStartFileDragSession(uintptr_t hostWindowNumber, const std::vector<std::string>& paths) {
     @autoreleasepool {

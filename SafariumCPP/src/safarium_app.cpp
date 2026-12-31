@@ -170,63 +170,53 @@ uint64_t slotTopEdgeKey(const SafariumApp* app, uint64_t slotId, uint64_t navRev
     return (reinterpret_cast<uintptr_t>(app) * 11400714819323198485ull) ^ (slotId << 16) ^ (navRevision & 0xFFFFull);
 }
 
+// The renderer tracks the owner of the top color. Scroll occlusion and
+// a coincidental match with the page background do not determine ownership.
+bool liveToolbarCanvas(const WebTabSlot& slot) {
+    return slot.viewport.y > .5f && slot.pageBackground.w > 0.f && !slot.extendsTopColor;
+}
+
+// Both scroll callbacks can report the first movement.
+bool toolbarBoundaryChanged(const WebTabSlot& slot, float y) {
+    return (slot.viewport.y <= .5f) != (y <= .5f);
+}
+
 // Sample below the first few points where pages draw thin loading strips.
 constexpr int toolbarSampleInset = 8;
 Vec4 webTopEdgeColor(const Image& frame, Vec4 background, float pull = 0.f,
                      int dirtyMinY = 0, uint64_t slotKey = 0,
                      bool allowCachedDuringGesture = false,
-                     std::span<const uint8_t> preReadRgba = {}) {
+                     bool preferCanvas = false, bool atOrigin = false) {
     if (pull >= toolbarRevealDistance) return background;
     if (!frame || frame.width() <= 0 || frame.height() <= 0) return background;
     const int width = frame.width();
     const int height = std::min(frame.height(), 12);
-    const size_t neededBytes = size_t(width) * size_t(height) * 4u;
     static thread_local uint64_t cachedColorRevision = 0;
     static thread_local uint64_t cachedColorSlotKey = 0;
     static thread_local int cachedColorW = 0, cachedColorH = 0;
     static thread_local Vec4 cachedColorBg{};
     static thread_local Vec4 cachedSampledColor{};
+    static thread_local bool cachedPreferCanvas = false, cachedOrigin = false;
     const auto frameRev = paintRevision(frame);
     const bool bgSame = std::fabs(background.x - cachedColorBg.x) < 0.001f &&
                         std::fabs(background.y - cachedColorBg.y) < 0.001f &&
                         std::fabs(background.z - cachedColorBg.z) < 0.001f &&
                         std::fabs(background.w - cachedColorBg.w) < 0.001f;
-    if (preReadRgba.empty() && frameRev != 0 && slotKey != 0 &&
-        frameRev == cachedColorRevision && slotKey == cachedColorSlotKey &&
+    // Only retain the resolved color. The toolbar never paints sampled
+    // pixels back into the page or keeps a copy across scroll positions.
+    if (frameRev != 0 && cachedColorRevision != 0 && slotKey != 0 && slotKey == cachedColorSlotKey &&
         width == cachedColorW && height == cachedColorH && bgSame &&
-        (allowCachedDuringGesture || dirtyMinY >= height || !frame.hasNativeSurface() || frameRev == cachedColorRevision)) {
+        preferCanvas == cachedPreferCanvas && atOrigin == cachedOrigin &&
+        (frameRev == cachedColorRevision || allowCachedDuringGesture || dirtyMinY >= height)) {
         const float t = clampf(pull / toolbarRevealDistance, 0.f, 1.f);
         const float reveal = t * t * (3.f - 2.f * t);
         return lerpVec4(cachedSampledColor, background, reveal);
     }
-    static thread_local std::vector<uint8_t> topRows;
+    std::vector<uint8_t> topRows;
     std::span<const uint8_t> pixels;
-    if (preReadRgba.size() >= neededBytes) {
-        pixels = preReadRgba;
-    } else if (frame.hasNativeSurface() || frame.hasNativeBGRAStorage()) {
-        static thread_local uint64_t sampledRevision = 0;
-        static thread_local uint64_t sampledSlotKey = 0;
-        static thread_local int sampledWidth = 0;
-        static thread_local int sampledHeight = 0;
-        const auto revision = paintRevision(frame);
-        const bool sameSlotAndSize = slotKey != 0 && slotKey == sampledSlotKey &&
-                                     width == sampledWidth && height == sampledHeight &&
-                                     topRows.size() >= size_t(width) * size_t(height) * 4u;
-        const bool topClean = sameSlotAndSize && sampledRevision != 0 && dirtyMinY >= height;
-        if (allowCachedDuringGesture && sameSlotAndSize && sampledRevision != 0) {
-            pixels = topRows;
-        } else if (!sameSlotAndSize || !revision || (revision != sampledRevision && !topClean)) {
-            sampledRevision = 0;
-            if (!frame.readTopRowsRGBA(height, topRows)) return background;
-            sampledRevision = revision;
-            sampledSlotKey = slotKey;
-            sampledWidth = width;
-            sampledHeight = height;
-            pixels = topRows;
-        } else {
-            if (topClean) sampledRevision = revision;
-            pixels = topRows;
-        }
+    if (frame.hasNativeSurface() || frame.hasNativeBGRAStorage()) {
+        if (!frame.readTopRowsRGBA(height, topRows)) return background;
+        pixels = topRows;
     } else {
         pixels = frame.pixels();
     }
@@ -235,6 +225,7 @@ Vec4 webTopEdgeColor(const Image& frame, Vec4 background, float pull = 0.f,
     constexpr int rows = 4;
     float sR[columns * rows], sG[columns * rows], sB[columns * rows];
     int count = 0;
+    int canvasRows[columns]{};
     Vec4 allSum{};
     float allChromaSq = 0.f;
     const int firstRow = height >= toolbarSampleInset + rows ? toolbarSampleInset : 0;
@@ -248,6 +239,9 @@ Vec4 webTopEdgeColor(const Image& frame, Vec4 background, float pull = 0.f,
             const float red = clampf((pixels[i] / 255.f) / a, 0.f, 1.f);
             const float green = clampf((pixels[i + 1] / 255.f) / a, 0.f, 1.f);
             const float blue = clampf((pixels[i + 2] / 255.f) / a, 0.f, 1.f);
+            if (preferCanvas && std::max({std::abs(red - background.x), std::abs(green - background.y),
+                                          std::abs(blue - background.z)}) <= 3.f / 255.f)
+                ++canvasRows[x];
             sR[count] = red;
             sG[count] = green;
             sB[count] = blue;
@@ -295,12 +289,23 @@ Vec4 webTopEdgeColor(const Image& frame, Vec4 background, float pull = 0.f,
     };
     Vec4 sampled = tintSample(allSum, allChromaSq, .012f);
     const float majority = clampf((float(inCount) / count - .48f) / .16f, 0.f, 1.f);
-    if (majority > 0.f) {
+    if (atOrigin) {
+        sampled = Vec4::rgba(allSum.x / count, allSum.y / count, allSum.z / count, 1.f);
+    } else if (majority > 0.f) {
         inSum.w = float(inCount);
         sampled = lerpVec4(sampled, tintSample(inSum, inChromaSq, .030f),
                           majority * majority * (3.f - 2.f * majority));
     }
-    if (preReadRgba.empty() && frameRev != 0 && slotKey != 0) {
+    // A wide card can win the median even when the page canvas is visible
+    // beside it. Only count columns that match on every scanline so a thin
+    // rule can't wash out a full-width color band as it crosses the seam.
+    if (preferCanvas) {
+        const auto coverage = std::count(std::begin(canvasRows), std::end(canvasRows), rows);
+        sampled = lerpVec4(sampled, background, clampf((coverage - 1.f) * .5f, 0.f, 1.f));
+    }
+    if (frameRev != 0 && slotKey != 0) {
+        cachedPreferCanvas = preferCanvas;
+        cachedOrigin = atOrigin;
         cachedColorRevision = frameRev;
         cachedColorSlotKey = slotKey;
         cachedColorW = width;
@@ -311,269 +316,6 @@ Vec4 webTopEdgeColor(const Image& frame, Vec4 background, float pull = 0.f,
     const float t = clampf(pull / toolbarRevealDistance, 0.f, 1.f);
     const float reveal = t * t * (3.f - 2.f * t);
     return lerpVec4(sampled, background, reveal);
-}
-
-// At the document origin, sample below thin loading strips but above the
-// header's navigation labels and search fields.
-// Keep a small color profile instead of extending individual glyph pixels.
-Vec4 documentTopColors(const uint8_t* page, int width, int rows, Vec4 canvas,
-                       float pull, Image& colors) {
-    constexpr int columns = 96, levels = 4;
-    const float t = clampf(pull / toolbarRevealDistance, 0.f, 1.f);
-    const float reveal = t * t * (3.f - 2.f * t);
-    Vec4 samples[columns]{};
-    Vec4 sum{};
-    for (int x = 0; x < columns; ++x) {
-        // The median of five samples rejects narrow strokes and borders.
-        uint8_t channels[3][5];
-        for (int i = 0; i < 5; ++i) {
-            const int sx = ((10*x + 2*i + 1) * width) / (10 * columns);
-            const int sy = std::min(rows - 1, toolbarSampleInset + i);
-            const auto* pixel = page + (size_t(sy) * width + sx) * 4;
-            const float a = pixel[3] / 255.f;
-            const float base[3] = {canvas.x * 255.f, canvas.y * 255.f, canvas.z * 255.f};
-            for (int c = 0; c < 3; ++c) {
-                const float comp = pixel[c] + base[c] * (1.f - a);
-                channels[c][i] = uint8_t(std::clamp(comp + .5f, 0.f, 255.f));
-            }
-        }
-        for (auto& channel : channels) std::sort(channel, channel + 5);
-        const Vec4 color = Vec4::rgba(channels[0][2]/255.f, channels[1][2]/255.f, channels[2][2]/255.f, 1.f);
-        samples[x] = lerpVec4(color, canvas, reveal);
-        sum.x += samples[x].x;
-        sum.y += samples[x].y;
-        sum.z += samples[x].z;
-    }
-    // Diffuse horizontally towards the top of the glass. The last level
-    // stays aligned with the page. Linear sampling fills the space between.
-    uint8_t rgba[levels * columns * 4];
-    for (int y = 0; y < levels; ++y) {
-        const int radius = levels - y - 1;
-        for (int x = 0; x < columns; ++x) {
-            Vec4 local{};
-            for (int i = -radius; i <= radius; ++i) {
-                const auto& v = samples[std::clamp(x+i, 0, columns-1)];
-                local.x += v.x;
-                local.y += v.y;
-                local.z += v.z;
-            }
-            const float scale = 255.f / (2*radius + 1);
-            auto* dst = rgba + (y*columns + x)*4;
-            dst[0] = uint8_t(local.x * scale + .5f);
-            dst[1] = uint8_t(local.y * scale + .5f);
-            dst[2] = uint8_t(local.z * scale + .5f);
-            dst[3] = 255;
-        }
-    }
-    if (!colors) colors = Image::fromPixels(columns, levels, rgba, PixelFormat::PremultipliedRGBA8);
-    else if (std::memcmp(colors.pixels().data(), rgba, sizeof rgba) != 0)
-        colors.update(rgba, PixelFormat::PremultipliedRGBA8);
-    return Vec4::rgba(sum.x / columns, sum.y / columns, sum.z / columns, 1.f);
-}
-
-// Scroll telemetry may lead or trail the corresponding paint. A flat
-// background or a repaint is not evidence of motion.
-std::optional<int> paintedScrollDelta(const uint8_t* previous, const uint8_t* current,
-                                      int width, int ahead, int left, int right,
-                                      int offset, int reported, bool jpeg) {
-    const size_t stride = size_t(width) * 4;
-    const size_t bytes = size_t(width - left - right) * 4;
-    auto matches = [&](int dy) {
-        const int overlap = ahead - std::abs(dy);
-        if (dy == 0 || dy < -offset || overlap < 48) return false;
-        const auto* a = previous + std::max(0, dy) * stride + left * 4;
-        const auto* b = current + std::max(0, -dy) * stride + left * 4;
-        bool varied = false;
-        for (int i = 0; i < 8; ++i) {
-            const size_t row = ((2*i + 1) * overlap / 16) * stride;
-            if (std::memcmp(a + row, b + row, bytes)) return false;
-            if (!varied && std::memcmp(a, a + row, bytes)) varied = true;
-        }
-        if (!varied) return false;
-        if (!left && !right) return !std::memcmp(a, b, overlap * stride);
-        for (int i = 0; i < overlap; ++i)
-            if (std::memcmp(a + i * stride, b + i * stride, bytes)) return false;
-        return true;
-    };
-    // Prefer the position supplied by Chromium on repeating patterns.
-    if (matches(reported)) return reported;
-    for (int d = 1; d <= ahead / 2; ++d) {
-        if (matches(reported - d)) return reported - d;
-        if (matches(reported + d)) return reported + d;
-    }
-    // A native JPEG can be captured a few frames after the request. The
-    // same rows in two different compression blocks rarely match byte for
-    // byte. Check a bounded grid for vertically varied, near-identical rows.
-    if (!jpeg || !reported) return std::nullopt;
-    constexpr int cols = 8, rows = 16;
-    int best = 3 * rows * cols;
-    std::optional<int> result;
-    auto distance = [](const uint8_t* a, const uint8_t* b) {
-        return std::max({std::abs(a[0] - b[0]), std::abs(a[1] - b[1]), std::abs(a[2] - b[2])});
-    };
-    auto compare = [&](int dy) {
-        const int overlap = ahead - std::abs(dy);
-        if (!dy || dy < -offset || overlap < 96) return;
-        const auto* a = previous + std::max(0, dy) * stride;
-        const auto* b = current + std::max(0, -dy) * stride;
-        int error = 0, varied = 0;
-        for (int i = 0; i < rows; ++i) {
-            const size_t row = ((2 * i + 1) * overlap / (2 * rows)) * stride;
-            for (int j = 0; j < cols; ++j) {
-                const int x = (left + (2 * j + 1) * (width - left - right) / (2 * cols)) * 4;
-                error += distance(a + row + x, b + row + x);
-                if (error >= best) return;
-                if (distance(a + row + x, a + x) > 20) ++varied;
-            }
-        }
-        if (varied < rows * cols / 4) return;
-        result = dy;
-        best = error;
-    };
-    compare(reported);
-    for (int d = 1; best && d <= ahead / 4; ++d) {
-        compare(reported - d);
-        compare(reported + d);
-    }
-    return result;
-}
-
-// The CEF frame includes fixed and sticky site navigation. A vertical edge
-// that stays at the same screen position while the document moves belongs
-// to that header. Plain matching background rows alone are inconclusive.
-bool hasStationaryHeader(const uint8_t* previous, const uint8_t* current, int width,
-                         int rows, int left, int right) {
-    const size_t stride = size_t(width) * 4;
-    const int step = std::max(1, width / 256);
-    auto contrast = [](const uint8_t* a, const uint8_t* b) {
-        return std::max({std::abs(a[0] - b[0]), std::abs(a[1] - b[1]), std::abs(a[2] - b[2])});
-    };
-    // Compare two-point bands, ignoring the already identified side rails.
-    for (int y = 4; y < rows; y += 4) {
-        int stationary = 0, moving = 0;
-        for (int x = left + step / 2; x < width - right; x += step) {
-            const size_t i = y * stride + x * 4;
-            const size_t above = i - 4 * stride;
-            if (contrast(previous + i, current + i) > 12) ++moving;
-            else if (contrast(previous + above, previous + i) > 24 &&
-                     contrast(previous + above, current + above) <= 12) ++stationary;
-        }
-        if (moving >= 4 && moving > stationary) return false;
-        if (stationary >= 4) return true;
-    }
-    return false;
-}
-
-// CEF can skip the space above a jump entirely. Fill just the missing
-// part of the display strip. This result never enters the document cache.
-void extendToolbarEdge(uint8_t* strip, int width, int depth, int count,
-                       const uint8_t* page, int left, int right, Vec4 canvas, bool refractive) {
-    const int gap = depth - count;
-    const size_t stride = size_t(width) * 4;
-    auto* edge = strip + gap * stride;
-    auto sample = [&](int y) {
-        return y < count ? edge + y * stride : page + (y - count) * stride;
-    };
-    // A card starting below a continuous gutter must not bleed back up
-    // through it. Follow flat runs at the seam and check for support in
-    // the page below. An isolated horizontal rule has no such support.
-    const auto* seam = sample(0);
-    const int samples = std::min(24, gap);
-    const auto* below = sample(samples - 1);
-    constexpr int minRun = 2 * 16; // Ignore strokes narrower than 16 points.
-    std::vector<uint8_t> gutter(width);
-    for (int x = 0; x < width;) {
-        const int start = x;
-        int support = 0;
-        do {
-            if (!std::memcmp(seam + 4*x, below + 4*x, 4)) ++support;
-            ++x;
-        } while (x < width && !std::memcmp(seam + 4*start, seam + 4*x, 4));
-        if (x - start < minRun) continue;
-        // A full-width image can leave no side margins to sample.
-        const auto* p = seam + 4*start;
-        const bool onCanvas = canvas.w > 0 && std::abs(p[0] - canvas.x * 255) <= 1 &&
-                              std::abs(p[1] - canvas.y * 255) <= 1 && std::abs(p[2] - canvas.z * 255) <= 1;
-        if (onCanvas || support >= minRun)
-            std::fill(gutter.begin() + start, gutter.begin() + x, 1);
-    }
-    if (refractive) {
-        // Use the live edge as a short curved reflection. Do not bake any
-        // blur into Liquid Glass: the shader already applies the user's frost.
-        // Keep the reflection inside artwork crossing the seam. Flat gutters,
-        // fixed rails and isolated strokes should not reflect labels or icons.
-        std::vector<uint8_t> base(seam, seam + stride);
-        std::fill_n(gutter.begin(), left, 1);
-        std::fill_n(gutter.end() - right, right, 1);
-        // A label has a common background around its strokes, even when
-        // the first scanline intersects the text. Look on both sides and
-        // below it. A photo usually has no such dominant color.
-        constexpr int block = 16;
-        for (int start = left; start < width - right; start += block) {
-            const int end = std::min(start + block, width - right);
-            const int center = (start + end) / 2;
-            const uint8_t* patches[35];
-            int n = 0;
-            for (int y : {3, 7, 13, 23, 37}) {
-                const auto* row = sample(std::min(y, depth - 1));
-                for (int i = -3; i <= 3; ++i)
-                    patches[n++] = row + 4 * std::clamp(center + 10*i, left, width - right - 1);
-            }
-            auto same = [](const uint8_t* a, const uint8_t* b) {
-                return std::abs(a[0]-b[0]) <= 5 && std::abs(a[1]-b[1]) <= 5 && std::abs(a[2]-b[2]) <= 5;
-            };
-            const uint8_t* background = nullptr;
-            int support = 0;
-            for (auto* candidate : patches) {
-                int votes = 0;
-                for (auto* p : patches) votes += same(p, candidate);
-                if (votes > support) {
-                    background = candidate;
-                    support = votes;
-                }
-                if (support > n / 2) break;
-            }
-            if (support < n / 3) continue;
-            for (int x = start; x < end; ++x) {
-                if (!gutter[x]) std::memcpy(base.data() + 4*x, background, 4);
-                gutter[x] = 1;
-            }
-        }
-        for (int y = 0; y < gap; ++y) {
-            auto* dst = edge - (y + 1) * stride;
-            const auto* reflected = sample(y * 36 / (36 + y));
-            for (int x = 0; x < width; ++x)
-                std::memcpy(dst + 4*x, (gutter[x] ? base.data() : reflected) + 4*x, 4);
-        }
-        return;
-    }
-    std::memcpy(edge - stride, seam, stride);
-    for (int y = 1; y < gap; ++y) {
-        auto* dst = edge - (y + 1) * stride;
-        const auto* src = dst + stride;
-        // Soften detail that actually crosses the edge as it recedes into
-        // the glass. Keep the kernel local even with a tall favorites bar.
-        const size_t step = std::min(width / 2, 1 + y % 3) * 4;
-        std::memcpy(dst, src, step);
-        std::memcpy(dst + stride - step, src + stride - step, step);
-        for (size_t i = step; i < stride - step; ++i)
-            dst[i] = uint8_t((src[i-step] + 2*src[i] + src[i+step] + 1 + (y & 1)) / 4);
-        if (y < samples) {
-            const auto* next = sample(y);
-            const int weight = std::min(y + 1, 8);
-            // A glyph crossing the seam has background on both sides.
-            // Reject those narrow peaks while preserving an image boundary
-            // (where the center already agrees with one of its neighbors).
-            const size_t reach = 4 * std::min(width / 2, y);
-            for (size_t i = left * 4; i < stride - right * 4; ++i) {
-                if (gutter[i / 4]) continue;
-                const auto a = next[i < reach ? i : i - reach];
-                const auto b = next[i + reach < stride ? i + reach : i];
-                const int color = std::clamp(next[i], std::min(a,b), std::max(a,b));
-                dst[i] = uint8_t(((weight - 1) * dst[i] + color + weight / 2) / weight);
-            }
-        }
-    }
 }
 
 Rect lerpRect(const Rect& a, const Rect& b, float t) {
@@ -646,6 +388,9 @@ std::string SafariumApp::extractDomain(const std::string& url) {
 }
 
 ToolbarArtwork SafariumApp::makeDomainArtwork(const std::string& domain, SiteFavicon pageIcon) {
+    // Hostless addresses use the tab's scheme-specific symbol. A callback
+    // drawing a generic globe would mask it even when no favicon exists.
+    if (domain.empty() && !pageIcon) return {};
     return [this, domain, pageIcon](const ElementContext& c, DrawList& out, Rect r, float a) {
         if (auto icon = pageIcon ? pageIcon : domainFavicon(domain)) {
             icon.draw(out, r, c.darkMode && c.windowActive, 1, {}, a);
@@ -2198,6 +1943,21 @@ void SafariumApp::setupToolbar() {
     // 6. Address Bar Focus Panel (Safarium Favorites / Recently Viewed / Reading List inside BrowserToolbar's native panel!)
     bar_.addressPanelHeight = 460.0f;
     bar_.onAddressEdited = [this](const std::string& text) { updateAddressSuggestions(text); };
+    bar_.onDragAddressText = [this](const std::string& text) {
+        DragData data;
+        data.text = text;
+        data.isFragment = true;
+        Image preview;
+#ifdef __APPLE__
+        preview = macTextDragPreview(ensureOwnTabWindowHandle(), text);
+#endif
+        draggingAddressText_ = true;
+        const bool started = startDragSession(data, DragOperation::Copy, preview ? &preview : nullptr, {8, 12},
+            [this](uint32_t) { draggingAddressText_ = false; });
+        if (!started) draggingAddressText_ = false;
+        else pointerDown_ = false;
+        return started;
+    };
     // Intercept before the editor replaces the current tab's saved address.
     bar_.onAppLink = [this](const std::string& text) {
         if (text.find(':') == text.npos) return false;
@@ -2732,7 +2492,17 @@ HistoryStacks SafariumApp::persistedTabHistory(int index, HistoryPreviewKeys* pr
             if (s.slot != slot.slotId || s.saved || s.previewKey.empty() || !isThumbnailableTabUrl(s.url)) continue;
             const auto saved = [&](const auto& keys) { return std::find(keys.begin(), keys.end(), s.previewKey) != keys.end(); };
             if (!saved(previews->back) && !saved(previews->forward)) continue;
-            activeThumbnailCache().saveHistoryPreview(s.previewKey, s.url, s.image, s.encoded);
+            if (s.cropTopFraction > 0.f) {
+                // The original JPEG includes the native toolbar inset. The
+                // disk preview must stand alone after the session is restored.
+                auto page = s.image ? s.image : historyImage(s);
+                if (!page) continue;
+                if (page.hasNativeSurface())
+                    page = Image::fromPixels(page.width(), page.height(), page.pixels(), PixelFormat::PremultipliedRGBA8);
+                activeThumbnailCache().saveHistoryPreview(s.previewKey, s.url, page, {});
+            } else {
+                activeThumbnailCache().saveHistoryPreview(s.previewKey, s.url, s.image, s.encoded);
+            }
             s.saved = true;
         }
     }
@@ -3397,7 +3167,7 @@ constexpr const char* kLookUpMeasureFn =
     " let sum = 0, aSum = 0, cnt = 0;"
     " for (const st of stops) { const p = sxParseCssLuma(st); if (p) { sum += p.l; aSum += p.a; cnt++; } }"
     " return cnt > 0 ? { l: sum / cnt, a: aSum / cnt } : null; };"
-    "const sxColors = (el) => {"
+    "const sxReadColors = (el) => {"
     " if (!el || el.nodeType !== 1) return { textLuma: -1, bgLuma: -1 };"
     " const tag = el.localName;"
     " if (tag === 'img' || tag === 'picture' || tag === 'svg' || tag === 'canvas' || tag === 'video') return { textLuma: -1, bgLuma: -1 };"
@@ -3434,11 +3204,12 @@ constexpr const char* kLookUpMeasureFn =
     " for (let i = layers.length - 1; i >= 0; i--) bg = layers[i].a * layers[i].l + (1 - layers[i].a) * bg;"
     " const textL = tc ? tc.l : (bg < 0.5 ? 0.85 : 0.10);"
     " return { textLuma: textL, bgLuma: bg }; };"
-    "const sxMeasure = (r, text) => {"
-    " const b = Array.from(r.getClientRects()).find(x => x.width > 0 && x.height > 0);"
+    // Highlight colors are optional. A page may block canvas readback.
+    "const sxColors = el => { try { return sxReadColors(el); }"
+    " catch { return { textLuma: -1, bgLuma: -1 }; } };"
+    "const sxMeasure = (b, el, text) => {"
     " if (!b) return null;"
     " const v = window.visualViewport;"
-    " const el = r.startContainer && (r.startContainer.nodeType === 1 ? r.startContainer : r.startContainer.parentElement);"
     " const col = sxColors(el);"
     " return { text, left: b.left, top: b.top, width: b.width, height: b.height,"
     " textLuma: col.textLuma, bgLuma: col.bgLuma,"
@@ -3460,7 +3231,9 @@ void SafariumApp::performMacLookUpSelection(const std::string& text, float fallb
     Json args = Json::object();
     args["expression"] = Json(std::string("(() => { ") + kLookUpMeasureFn +
         " const s = getSelection(); if (!s || !s.rangeCount || s.isCollapsed) return null;"
-        " return sxMeasure(s.getRangeAt(0), ''); })()");
+        " const r = s.getRangeAt(0), n = r.startContainer;"
+        " const b = Array.from(r.getClientRects()).find(x => x.width > 0 && x.height > 0);"
+        " return sxMeasure(b, n.nodeType === 1 ? n : n.parentElement, ''); })()");
     args["returnByValue"] = Json(true);
     slot.tab->requestPageInfo("Runtime.evaluate", args,
         [this, sid, winNum, text, web, backing, fallbackX, fallbackY](Json resp) {
@@ -3516,12 +3289,15 @@ void SafariumApp::prepareMacForceLookUpAtPoint(float winX, float winY,
         " const k = (devicePixelRatio / backing) * (v ? v.scale : 1);"
         " let x = px / k + (v ? v.offsetLeft : 0), y = py / k + (v ? v.offsetTop : 0);"
         " let doc = document, ox = 0, oy = 0, el = doc.elementFromPoint(x, y);"
+        " const shadowRoots = [];"
         " for (let depth = 0; el && depth < 12; depth++) {"
-        "   if (el.shadowRoot) { const inner = el.shadowRoot.elementFromPoint(x, y); if (inner && inner !== el) { el = inner; continue; } }"
+        "   if (el.shadowRoot) { const inner = el.shadowRoot.elementFromPoint(x, y);"
+        "     shadowRoots.push(el.shadowRoot); if (inner && inner !== el) { el = inner; continue; } }"
         "   if (el.localName === 'iframe') {"
         "     try { const idoc = el.contentDocument; if (idoc) { const fr = el.getBoundingClientRect();"
-        "       const ix = x - fr.left, iy = y - fr.top; const inner = idoc.elementFromPoint(ix, iy);"
-        "       if (inner) { ox += fr.left; oy += fr.top; x = ix; y = iy; doc = idoc; el = inner; continue; } } } catch (e) {}"
+        "       const dx = fr.left + el.clientLeft, dy = fr.top + el.clientTop;"
+        "       const ix = x - dx, iy = y - dy; const inner = idoc.elementFromPoint(ix, iy);"
+        "       if (inner) { ox += dx; oy += dy; x = ix; y = iy; doc = idoc; shadowRoots.length = 0; el = inner; continue; } } } catch (e) {}"
         "   } break;"
         " }"
         " for (let n = el; n; n = n.parentElement || (n.getRootNode && n.getRootNode() instanceof ShadowRoot ? n.getRootNode().host : null)) {"
@@ -3543,18 +3319,33 @@ void SafariumApp::prepareMacForceLookUpAtPoint(float winX, float winY,
         "     dpr: devicePixelRatio, scale: v ? v.scale : 1, offsetLeft: v ? v.offsetLeft : 0, offsetTop: v ? v.offsetTop : 0 };"
         " }"
         " let node = null, off = 0;"
-        " const cp = doc.caretPositionFromPoint && doc.caretPositionFromPoint(x, y);"
+        " const cp = doc.caretPositionFromPoint && doc.caretPositionFromPoint(x, y, {shadowRoots});"
         " if (cp) { node = cp.offsetNode; off = cp.offset; }"
         " else { const cr = doc.caretRangeFromPoint && doc.caretRangeFromPoint(x, y); if (cr) { node = cr.startContainer; off = cr.startOffset; } }"
-        " if (!node || node.nodeType !== 3) return null;"
-        " const data = node.data;"
-        " const seg = Array.from(new Intl.Segmenter(undefined, {granularity: 'word'}).segment(data))"
-        "   .find(s => s.isWordLike && off >= s.index && off <= s.index + s.segment.length);"
-        " if (!seg) return null;"
-        " const r = doc.createRange(); r.setStart(node, seg.index); r.setEnd(node, seg.index + seg.segment.length);"
-        " const hit = Array.from(r.getClientRects()).some(b => x >= b.left - 1 && x <= b.right + 1 && y >= b.top - 1 && y <= b.bottom + 1);"
-        " if (!hit) return null;"
-        " const m = sxMeasure(r, seg.segment); if (m) { m.left += ox; m.top += oy; } return m;"
+        // Chromium reports a control and a value offset for native text fields.
+        // Measure the value range without moving the caret or exposing masked text.
+        " if (!node) return null;"
+        " const field = node.localName === 'textarea' || (node.localName === 'input' &&"
+        "   ['text','search','url','tel','email'].includes(node.type));"
+        " if (!field && node.nodeType !== 3) return null;"
+        " if (field && typeof node.createValueRange !== 'function') return null;"
+        " const target = field ? node : node.parentElement || el;"
+        " const mask = target && doc.defaultView.getComputedStyle(target).webkitTextSecurity;"
+        " if (mask && mask !== 'none') return null;"
+        " const data = field ? node.value : node.data;"
+        " const words = new Intl.Segmenter(undefined, {granularity: 'word'}).segment(data);"
+        " for (const pos of [off, off - 1]) {"
+        "   const seg = words.containing(pos);"
+        "   if (!seg?.isWordLike) continue;"
+        "   const end = seg.index + seg.segment.length;"
+        "   const r = field ? node.createValueRange(seg.index, end) : doc.createRange();"
+        "   if (!field) { r.setStart(node, seg.index); r.setEnd(node, end); }"
+        "   const b = Array.from(r.getClientRects()).find(b => b.width > 0 && b.height > 0 &&"
+        "     x >= b.left - 1 && x <= b.right + 1 && y >= b.top - 1 && y <= b.bottom + 1);"
+        "   if (field) r.disconnect?.();"
+        "   if (!b) continue;"
+        "   const m = sxMeasure(b, target, seg.segment); m.left += ox; m.top += oy; return m;"
+        " } return null;"
         " })(" + std::to_string(localX) + ", " + std::to_string(localY) + ", " + std::to_string(backing) + ")";
     Json args = Json::object();
     args["expression"] = Json(std::move(expr));
@@ -4862,7 +4653,8 @@ void SafariumApp::triggerWebContextMenuAction(int actionId) {
     case 123: // Search with <Engine>
         if (!webContextParams_.selectionText.empty()) {
             syncWebTabsSize();
-            const std::string searchUrl = resolveShellInput(
+            // An explicit search must treat even URL-like selections as query text.
+            const std::string searchUrl = BrowserSettingsStore::buildSearchUrl(
                 settingsStore_.data().effectiveSearchEngine(privateMode_), webContextParams_.selectionText);
             openLinkInTab(webTabs_[bar_.selected].slotId, searchUrl, true, false);
         }
@@ -5671,6 +5463,7 @@ WebTabCallbacks SafariumApp::callbacksForTab(uint64_t sid) {
         slot.domFixedHeaderColor = {};
         slot.domFixedOverlay = false;
         slot.hasFullWidthOpaqueStickyHeader = false;
+        slot.extendsTopColor = false;
         slot.stickyHeaderSettled = false;
         slot.pendingSettleSnapshotAt = 0.f;
         slot.toolbarDark.reset();
@@ -5889,11 +5682,9 @@ WebTabCallbacks SafariumApp::callbacksForTab(uint64_t sid) {
             if (documentChanged && !slot.isLoading) refreshReaderAvailability(idx, true);
             if (idx == bar_.selected) syncDistractionControls();
             std::string dom = extractDomain(newUrl);
-            if (!dom.empty()) {
-                if (dom != extractDomain(old)) slot.pageIcon = {};
-                bar_.tabs[idx].favicon = makeDomainArtwork(dom, slot.pageIcon);
-                requestDomainFavicon(newUrl, dom);
-            }
+            if (dom.empty() || dom != extractDomain(old)) slot.pageIcon = {};
+            bar_.tabs[idx].favicon = makeDomainArtwork(dom, slot.pageIcon);
+            if (!dom.empty()) requestDomainFavicon(newUrl, dom);
             wakeDisplay();
         }
     };
@@ -6085,17 +5876,17 @@ WebTabCallbacks SafariumApp::callbacksForTab(uint64_t sid) {
         if (index < 0) return;
         auto& slot = webTabs_[index];
 #ifdef __APPLE__
-        // The native child paints independently of Metal. Feed the toolbar
-        // during motion, including the last viewport update when scrolling stops.
-        // Skip per-frame snapshots and UI wakeups while a settled, opaque,
-        // full-width sticky/fixed header covers the top edge.
+        const bool boundaryChanged = toolbarBoundaryChanged(slot, view.y);
+        if (index == bar_.selected && slot.viewport.viewportOverlay != view.viewportOverlay)
+            wakeDisplay();
+        // Chromium scrolls under the native toolbar independently. Keep
+        // viewport metadata current for previews and navigation.
+        const bool headerResized = slot.viewport.fixedHeaderHeight != view.fixedHeaderHeight;
         if (index == bar_.selected && slot.tab && slot.tab->hasNativeChildView() &&
             !webFullscreen_ && !swipe_.visuals() && !slot.isLoading &&
             (slot.viewport.x != view.x || slot.viewport.y != view.y ||
-             slot.viewport.scale != view.scale || slot.viewport.height != view.height)) {
+             slot.viewport.scale != view.scale || slot.viewport.height != view.height || headerResized)) {
             const bool nativeLiveBypass = macSupportsNativeTopContentInset() && nativeLiveToolbarActive_;
-            const bool restBoundaryCrossed = nativeLiveBypass &&
-                ((slot.viewport.y <= 0.5f) != (view.y <= 0.5f));
             StickyHeaderScrollState st;
             st.hasNativeChildView = true;
             st.hasFullWidthOpaqueStickyHeader = slot.hasFullWidthOpaqueStickyHeader || nativeLiveBypass;
@@ -6110,7 +5901,7 @@ WebTabCallbacks SafariumApp::callbacksForTab(uint64_t sid) {
             st.pullRefreshActive = pullRefresh_.isActive();
             st.overshootActive = overshoot_.value < 0.999f || overshoot_.returning;
             st.scaleUnchanged = std::abs(slot.viewport.scale - view.scale) < 0.001f;
-            st.heightUnchanged = std::abs(slot.viewport.height - view.height) < 0.5f;
+            st.heightUnchanged = !headerResized && std::abs(slot.viewport.height - view.height) < 0.5f;
             st.xUnchanged = std::abs(slot.viewport.x - view.x) < 0.5f;
             if (!shouldSkipStickyHeaderScrollRedraw(st)) {
                 slot.pendingSettleSnapshotAt = 0.f;
@@ -6118,7 +5909,7 @@ WebTabCallbacks SafariumApp::callbacksForTab(uint64_t sid) {
                 wakeDisplay();
             } else {
                 if (nativeLiveBypass) slot.pendingSettleSnapshotAt = time_ + 0.18f;
-                if (restBoundaryCrossed) wakeDisplay();
+                if (nativeLiveBypass && boundaryChanged) wakeDisplay();
             }
         }
 #endif
@@ -6141,6 +5932,7 @@ WebTabCallbacks SafariumApp::callbacksForTab(uint64_t sid) {
         if (index < 0 || webTabs_[index].viewport.hasInnerMetrics) return;
         auto& slot = webTabs_[index];
         const bool xUnchanged = std::abs(slot.viewport.x - x) < 0.5f;
+        const bool boundaryChanged = toolbarBoundaryChanged(slot, y);
         slot.scrollX = slot.viewport.x = x;
         slot.viewport.y = y;
         if (index == bar_.selected) {
@@ -6163,17 +5955,19 @@ WebTabCallbacks SafariumApp::callbacksForTab(uint64_t sid) {
             st.pullRefreshActive = pullRefresh_.isActive();
             st.overshootActive = overshoot_.value < 0.999f || overshoot_.returning;
             st.xUnchanged = xUnchanged;
-            if (!shouldSkipStickyHeaderScrollRedraw(st)) wakeDisplay();
+            if ((nativeLiveBypass && boundaryChanged) || !shouldSkipStickyHeaderScrollRedraw(st)) wakeDisplay();
         }
     };
     cbs.onPageBackground = [this,sid](float r,float g,float b) {
         int index = findTabIndexBySlotId(sid);
         if (index >= 0) { webTabs_[index].pageBackground = Vec4::rgba(r,g,b,1); wakeDisplay(); }
     };
-    cbs.onFixedHeaderColor = [this, sid](bool hasFixed, float r, float g, float b, float a, bool overlay, bool fullWidthOpaqueTop) {
+    cbs.onFixedHeaderColor = [this, sid](bool hasFixed, float r, float g, float b, float a, bool overlay,
+                                       bool fullWidthOpaqueTop, bool extendColor) {
         int index = findTabIndexBySlotId(sid);
         if (index < 0 || index >= int(webTabs_.size())) return;
         auto& slot = webTabs_[index];
+        slot.extendsTopColor = extendColor;
         slot.hasDomFixedHeader = hasFixed;
         slot.domFixedHeaderColor = hasFixed ? Vec4::rgba(r, g, b, a) : Vec4{};
         slot.domFixedOverlay = overlay;
@@ -6211,13 +6005,6 @@ WebTabCallbacks SafariumApp::callbacksForTab(uint64_t sid) {
         requestDownloadPermission(sid, host, std::move(respond));
     };
     cbs.onDownloadUpdated = [this, sid](const WebDownloadUpdate& dl) {
-        auto fmtSize = [](int64_t b) -> std::string {
-            char buf[32];
-            if (b >= 1024 * 1024) std::snprintf(buf, sizeof(buf), "%.1f MB", b / (1024.0 * 1024.0));
-            else if (b >= 1024) std::snprintf(buf, sizeof(buf), "%.0f KB", b / 1024.0);
-            else std::snprintf(buf, sizeof(buf), "%lld B", (long long)b);
-            return buf;
-        };
         const double now = notificationTime();
         wakeDisplay();
         auto& track = cefDownloadTracks_[dl.id];
@@ -6260,42 +6047,11 @@ WebTabCallbacks SafariumApp::callbacksForTab(uint64_t sid) {
             track.lastSampleTime = now;
             track.lastBytes = dl.receivedBytes;
         }
-        std::string sub;
-        if (dl.complete) {
-            sub = fmtSize(dl.totalBytes > 0 ? dl.totalBytes : dl.receivedBytes);
-        } else if (dl.canceled) {
-            const std::string recv = fmtSize(dl.receivedBytes);
-            sub = dl.totalBytes > 0 ? recv + " of " + fmtSize(dl.totalBytes) : recv;
-            sub += " — " + (dl.interruption.empty() ? std::string("stopped") : dl.interruption);
-        } else if (dl.paused) {
-            const std::string recv = fmtSize(dl.receivedBytes);
-            sub = dl.totalBytes > 0 ? (recv + " of " + fmtSize(dl.totalBytes) + " — paused")
-                                    : (recv + " — paused");
-        } else {
-            sub = dl.totalBytes > 0
-                ? (fmtSize(dl.receivedBytes) + " of " + fmtSize(dl.totalBytes))
-                : fmtSize(dl.receivedBytes);
-            if (track.speedBps >= 1.0) {
-                sub += " (" + fmtSize(int64_t(track.speedBps)) + "/sec)";
-                if (dl.totalBytes > dl.receivedBytes) {
-                    const int64_t secs = std::max<int64_t>(1, int64_t((dl.totalBytes - dl.receivedBytes) / track.speedBps + 0.5));
-                    auto fmtUnit = [](int64_t n, const char* u) {
-                        return std::to_string(n) + " " + u + (n == 1 ? "" : "s");
-                    };
-                    std::string eta;
-                    if (secs >= 3600) {
-                        const int64_t h = secs / 3600, m = (secs % 3600) / 60;
-                        eta = fmtUnit(h, "hour") + (m > 0 ? (", " + fmtUnit(m, "minute")) : "");
-                    } else if (secs >= 60) {
-                        const int64_t m = secs / 60, s = secs % 60;
-                        eta = fmtUnit(m, "minute") + (s > 0 ? (", " + fmtUnit(s, "second")) : "");
-                    } else {
-                        eta = fmtUnit(secs, "second");
-                    }
-                    sub += " — " + eta + " remaining";
-                }
-            }
-        }
+        std::string sub = dl.complete
+            ? downloadSize(dl.totalBytes > 0 ? dl.totalBytes : dl.receivedBytes)
+            : downloadProgress(dl.receivedBytes, dl.totalBytes, track.speedBps);
+        if (dl.canceled) sub += " — " + (dl.interruption.empty() ? std::string("stopped") : dl.interruption);
+        else if (dl.paused) sub += " — paused";
         float prog = dl.complete ? 1.0f
             : (dl.totalBytes > 0 ? std::clamp((float)dl.receivedBytes / (float)dl.totalBytes, 0.0f, 0.99f)
                : (dl.percentComplete >= 0 ? std::clamp((float)dl.percentComplete / 100.0f, 0.0f, 0.99f) : 0.0f));
@@ -6325,6 +6081,7 @@ WebTabCallbacks SafariumApp::callbacksForTab(uint64_t sid) {
         if (entry.id != dl.id) entry.displayedProgress = -1.f;
         if (!dl.filename.empty()) entry.name = dl.filename;
         entry.detail = sub;
+        entry.bytesPerSecond = track.speedBps;
         entry.progress = prog;
         entry.sourceWindow = windowIdentity_;
         entry.id = dl.id;
@@ -6704,7 +6461,6 @@ void SafariumApp::applyZoomToActiveTab(int percent) {
         slot.overlayChrome.reset();
     }
     toolbarEdge_ = {};
-    toolbarHistory_ = {};
     zoomPercent_ = std::clamp(percent, 50, 300);
     wsZoomPopup_.setValue(zoomPercent_);
     for (auto& item : bar_.pageItems) if (item.picker) item.detail = std::to_string(zoomPercent_) + "%";
@@ -6741,7 +6497,6 @@ void SafariumApp::restoreZoomForActiveTab() {
             webTabs_[bar_.selected].overlayChrome.reset();
         }
         toolbarEdge_ = {};
-        toolbarHistory_ = {};
         wakeDisplay();
     }
     wsZoomPopup_.setValue(zoomPercent_);
@@ -10607,6 +10362,15 @@ void SafariumApp::tick(float dt) {
     }
 #ifdef __APPLE__
     trackWindowPlacement();
+    if (selectionPress_ && std::chrono::steady_clock::now() >= selectionPress_->ready) {
+        const auto press = *selectionPress_;
+        selectionPress_.reset();
+        if (press.modifiers && webLeftPressSlot_ && bar_.selected >= 0 && bar_.selected < int(webTabs_.size())) {
+            auto& slot = webTabs_[bar_.selected];
+            if (slot.tab && slot.slotId == webLeftPressSlot_)
+                slot.tab->sendMouseMove(press.x, press.y, false, press.modifiers);
+        }
+    }
 #endif
     if (welcome_ && welcome_->tick(dt, prefersReducedMotion())) releaseWelcome();
     if (!pendingRestoredWindows_.empty()) restorePendingSecondaryWindows();
@@ -11271,6 +11035,15 @@ int SafariumApp::dropTabAt(Vec2 point) const {
     return webBounds().contains(point) ? bar_.selected : -1;
 }
 
+bool SafariumApp::canDropAddressText(const DragEvent& ev, const DragData& data) const {
+    if (webFullscreen_ || ev.cmd || ev.ctrl || !(ev.allowedOps & DragOperation::Copy) ||
+        data.text.empty() || !data.filePaths.empty() || data.hasImageData ||
+        !bar_.acceptsAddressText({ev.x, ev.y})) return false;
+    // Keep link navigation on resting tabs. Plain strings are edits and
+    // need an explicit Return before a search or navigation is submitted.
+    return draggingAddressText_ || (data.url.empty() && (bar_.editing() || droppedLink(data).empty()));
+}
+
 uint32_t SafariumApp::onDragEntered(const DragEvent& ev, const DragData& data) {
     pendingDrop_ = {};
     onDragExited();
@@ -11308,6 +11081,7 @@ uint32_t SafariumApp::onDragUpdated(const DragEvent& ev, const DragData& data) {
     } else {
         onDragExited();
     }
+    if (canDropAddressText(ev, data)) return DragOperation::Copy;
     if (freshEnter || !data.filePaths.empty() || data.hasImageData || !droppedLink(data).empty())
         return (ev.allowedOps & DragOperation::Copy) ? DragOperation::Copy : ev.allowedOps;
     return DragOperation::None;
@@ -11349,6 +11123,11 @@ bool SafariumApp::onDragPerformed(const DragEvent& ev, const DragData& data) {
         }
     }
     onDragExited();
+    if (canDropAddressText(ev, data)) {
+        const bool edited = bar_.dropAddressText(pointer, data.text, draggingAddressText_, ev.alt);
+        if (edited) wakeDisplay();
+        return edited;
+    }
     const auto urls = dropOpenUrlsFromDragData(data);
     if (urls.empty()) return false;
     const bool empty = bar_.tabs.empty();
@@ -11807,6 +11586,7 @@ void SafariumApp::onInput(const InputEvent& raw) {
     if (ev.type == E::MouseDown || ev.type == E::FocusLost || ev.type == E::Cancel) {
         webLeftPressSlot_ = 0;
 #ifdef __APPLE__
+        selectionPress_.reset();
         suppressWebPointerForLookUp_ = false;
 #endif
         if (ev.type != E::MouseDown) overviewMiddleDownSlot_ = 0;
@@ -11827,6 +11607,9 @@ void SafariumApp::onInput(const InputEvent& raw) {
 #endif
     if (ev.type == E::MiddleMouseDown || ev.type == E::FocusLost || ev.type == E::Cancel) webMiddlePressSlot_ = 0;
     const uint64_t releasedLeft = ev.type == E::MouseUp ? std::exchange(webLeftPressSlot_, 0) : 0;
+#ifdef __APPLE__
+    if (ev.type == E::MouseUp) selectionPress_.reset();
+#endif
     const uint64_t releasedMiddle = ev.type == E::MiddleMouseUp ? std::exchange(webMiddlePressSlot_, 0) : 0;
     if (privateLockInput(ev)) return;
     if (welcome_ && !fileDialogSheet_.isOpen()) {
@@ -12171,6 +11954,21 @@ void SafariumApp::onInput(const InputEvent& raw) {
             const int x = int(std::round(ev.x - bounds.x));
             const int y = int(std::round(ev.y - bounds.y - (index == bar_.selected ? pullOffset : 0.f)));
             auto& tab = webTabs_[index].tab;
+#ifdef __APPLE__
+            // Blink treats even a tiny move during its macOS text-drag delay
+            // as a new selection. Coalesce only while the old selection is
+            // still present. Blink owns hit testing, drag data and cancellation.
+            if (ev.type == E::MouseMove && selectionPress_) {
+                if (std::chrono::steady_clock::now() < selectionPress_->ready &&
+                    macHasWebSelection(tab->nativeChildViewHandle())) {
+                    selectionPress_->x = x;
+                    selectionPress_->y = y;
+                    selectionPress_->modifiers = 16u | cefMods(ev);
+                    return;
+                }
+                selectionPress_.reset();
+            }
+#endif
             if (ev.type == E::MouseMove) tab->sendMouseMove(x, y, false, 16u | cefMods(ev));
             else tab->sendMouseClick(x, y, releasedMiddle ? 2 : 0, true, std::max(1, ev.clickCount), cefMods(ev));
             return;
@@ -12988,6 +12786,11 @@ void SafariumApp::onInput(const InputEvent& raw) {
 #endif
             webTab->setFocus(true);
             webTab->sendMouseClick(webX, webY, 0, false, std::max(1, ev.clickCount), cefMods(ev));
+#ifdef __APPLE__
+            if (ev.clickCount <= 1 && !ev.shift && !ev.cmd && !ev.ctrl &&
+                macHasWebSelection(webTab->nativeChildViewHandle()))
+                selectionPress_ = SelectionPress{std::chrono::steady_clock::now() + std::chrono::milliseconds(160)};
+#endif
         }
     }
 }
@@ -14545,6 +14348,7 @@ std::optional<bool> SafariumApp::fixedToolbarAppearance(const WebTabSlot& slot) 
     if (slot.viewportScale > 1.005f || pinch_.active() || slot.pinchMetricsPending || slot.viewport.pinching ||
         overshoot_.returning || slot.domFixedOverlay || slot.viewport.viewportOverlay || slot.reloadHold)
         return slot.toolbarDark;
+    if (nativeLiveToolbarActive_ && slot.viewport.y > .5f && slot.pageBackground.w > 0.f) return {};
     // Ignore moving pixels, but let controls follow a change of actual backing
     // when a header docks, undocks or gives way to the page canvas.
     if ((slot.viewport.y > 1.f || slot.viewport.x > 1.f) &&
@@ -14615,15 +14419,22 @@ void SafariumApp::drawWebView(const ElementContext& ctx, DrawList& out, std::opt
     }
 
 #ifdef __APPLE__
-    auto presentNativePage = [&](WebTab& tab, Rect clip, Rect dest, float layoutW, float layoutH,
-                                 float scale, Vec4 background, bool punchFullClip) {
-        const float left = std::max(clip.x, dest.x), top = std::max(clip.y, dest.y);
+    // The native child includes the inset even before its first preview
+    // arrives. Use the same geometry for both sides of that handoff.
+    auto presentNativePage = [&](WebTab& tab, Rect dest, float layoutW, float layoutH,
+                                 float scale, Vec4 background, bool liveToolbar, float inset, float shiftY) {
+        // During pull-to-refresh and pinch overshoot, Metal owns the gap.
+        // Clip the punchout to the moving document below its scaled inset.
+        const bool exposeInset = liveToolbar && shiftY <= .25f && scale >= .999f;
+        const Rect clip = exposeInset ? Rect{webR.x, 0.f, webR.w, webR.bottom()} : webR;
+        const float left = std::max(clip.x, dest.x);
+        const float top = std::max(clip.y, dest.y + (exposeInset ? 0.f : inset * scale));
         const Rect visible{left, top, std::max(0.f, std::min(clip.right(), dest.right()) - left),
                             std::max(0.f, std::min(clip.bottom(), dest.bottom()) - top)};
         const Rect layout{dest.x, dest.y, layoutW, layoutH};
         if (!tab.syncNativeChildView(tabWindowHandle_, clip, layout, visible.w > .5f && visible.h > .5f,
                                      background, scale)) return false;
-        out.underlayPunchoutRect = punchFullClip ? clip : visible;
+        out.underlayPunchoutRect = exposeInset && shiftY == 0.f ? clip : visible;
         return true;
     };
     auto configureLiveToolbarBackdropRects = [&](Vec4 sideColor, Vec4 bgColor) {
@@ -14632,7 +14443,10 @@ void SafariumApp::drawWebView(const ElementContext& ctx, DrawList& out, std::opt
         if (webR.x > 0.5f) {
             out.backdropRects.push_back(makeRectCmd(ctx, {0.f, 0.f, webR.x, vpH_}, 0.f, sideColor));
         }
-        if (webR.y > 0.5f && webR.w > 0.5f) {
+        // Metal samples the scene before the native punchout. Leave the
+        // inset transparent in that scene too, so the control and address
+        // lenses transmit the live backdrop instead of sampling a solid fill.
+        if (out.underlayPunchoutRect.y > .5f && webR.y > .5f && webR.w > .5f) {
             out.backdropRects.push_back(makeRectCmd(ctx, {webR.x, 0.f, webR.w, webR.y}, 0.f, sideColor));
         }
         if (webR.right() < vpW_ - 0.5f) {
@@ -14771,12 +14585,10 @@ void SafariumApp::drawWebView(const ElementContext& ctx, DrawList& out, std::opt
             const int slotDirtyMinY = (slot.tab && slot.frame.hasNativeSurface()) ? slot.tab->lastPaintDirtyMinY() : 0;
             const auto videoColor = videoToolbarColor(slot);
             Vec4 chromeColor = videoColor.value_or(pageBg);
-            bool hasDocumentChromeColor = videoColor.has_value();
-            std::span<const uint8_t> preReadTopPixels;
             const size_t chromeIndex = out.backdropRects.size();
             const bool drawChrome = !webFullscreen_ && webR.y > 1.f;
             // The exposed canvas belongs to the gap, not the toolbar. Leave
-            // both the displayed tint and the backing rows at the page edge.
+            // the displayed tint at the page edge.
             auto& edgeColor = toolbarEdge_;
             if (!drawChrome || edgeColor.slot != slot.slotId || edgeColor.navigation != slot.navigationRevision)
                 edgeColor = {slot.slotId, slot.navigationRevision};
@@ -14829,7 +14641,6 @@ void SafariumApp::drawWebView(const ElementContext& ctx, DrawList& out, std::opt
             const bool useLiveNativeToolbar = useNativeTopInset && drawChrome && !holdReloadCover &&
                 !holdOverviewExitCover && !swipe_.visuals() && !slot.failure.error() &&
                 !findBarOpen_ && !findBarHiding_ && pageBannerBounds().h <= 0.5f &&
-                !zooming &&
                 !tabOverviewOpen_ && !overviewAnimating_ && overviewCardProgress_ <= 0.002f;
 #else
             const bool holdOverviewExitCover = false;
@@ -14840,368 +14651,18 @@ void SafariumApp::drawWebView(const ElementContext& ctx, DrawList& out, std::opt
                                           exitFrame ? exitFrame : slot.frame;
             const float vpScale = slot.viewport.scale > .01f ? slot.viewport.scale : slot.viewportScale;
             bool nativeFrameScaleMismatch = false;
-            bool nativeFrameAtScale = false;
 #ifdef __APPLE__
-            CefCaptureViewport capture;
             if (nativeChild) {
-                if (auto surface = slot.frame.nativeSurface()) capture = macCaptureViewport(*surface);
-                const float delta = std::abs(capture.scale - vpScale);
-                nativeFrameScaleMismatch = capture.scale > .01f && delta > .01f;
-                nativeFrameAtScale = delta < .001f;
+                if (auto surface = slot.frame.nativeSurface()) {
+                    const auto capture = macCaptureViewport(*surface);
+                    nativeFrameScaleMismatch = capture.scale > .01f && std::abs(capture.scale - vpScale) > .01f;
+                }
             }
 #endif
-            // Both materials need actual document rows during a pinch. Native
-            // captures resume on release, sometimes after the last scale update.
             const bool changingScale = zooming || nativeFrameScaleMismatch;
             const bool magnified = vpScale > 1.005f;
-            const bool useZoomGlassBacking = !useLiveNativeToolbar && !overlayActive &&
-                !holdReloadCover && !holdOverviewExitCover && (changingScale || magnified);
-            // The last scroll update can arrive with pinch pickup. Use it to
-            // advance the retained rows until the scale actually changes.
-            const bool pickupAtSameScale = zooming && nativeFrameAtScale && slot.viewport.height > 0.f &&
-                std::abs(toolbarHistory_.scale - slot.frame.height() * vpScale / slot.viewport.height) < .001f;
-            const bool settledNativeGlass = useZoomGlassBacking && nativeFrameAtScale && (!zooming || pickupAtSameScale);
             const bool skipTopReadback = scale < .999f || overshoot_.returning || changingScale;
-            auto drawZoomGlass = [&] {
-                if (keepEdge || !underToolbar || slot.failure.error()) return;
-                ToolbarGlassBacking::FrameParams bp;
-                bp.slotId = slot.slotId;
-                bp.navRevision = slot.navigationRevision;
-                bp.zoomPercent = zoomPercent_;
-                bp.webR = webR;
-                bp.pixelScale = pixelScale;
-                bp.shiftY = shiftY;
-                bp.overshootScale = scale;
-                bp.underToolbar = true;
-                bp.pinching = changingScale;
-                bp.viewport = slot.viewport;
-                toolbarGlassBacking_.updateAndDraw(slot.frame, bp, out);
-            };
-            if (useLiveNativeToolbar || overlayActive) {
-                toolbarGlassBacking_.reset();
-                if (useLiveNativeToolbar) {
-                    toolbarHistory_ = {};
-                    toolbarReflection_.reset();
-                }
-            } else if (useZoomGlassBacking && !settledNativeGlass) {
-                drawZoomGlass();
-                // The snapshot starts at the old viewport. Keep the rows just
-                // above it in document coordinates until they leave the bar.
-                const auto& h = toolbarHistory_;
-                if (underToolbar && !keepEdge && !slot.failure.error() && h.strip &&
-                    h.slot == slot.slotId && h.navigation == slot.navigationRevision &&
-                    h.zoomPercent == zoomPercent_ && h.width == slot.frame.width() &&
-                    h.height == slot.frame.height() && h.scale > 0 && slot.viewport.height > 0) {
-                    const float pointsPerCss = webR.h * vpScale / slot.viewport.height;
-                    const float row = pointsPerCss / h.scale;
-                    const float bottom = webR.y + shiftY + (h.displayedOffset / h.scale - slot.viewport.y) * pointsPerCss;
-                    const float top = std::max(0.f, bottom - std::min(h.available, h.displayedOffset) * row);
-                    const float end = std::min(webR.y, bottom);
-                    if (end > top) {
-                        auto glass = st;
-                        glass.clipRect = {webR.x, top, webR.w, end - top};
-                        const float x = webR.x + (h.x - slot.viewport.x) * pointsPerCss;
-                        const float height = h.strip.height() * row;
-                        out.drawImage(h.strip, {x, bottom - height, h.width * row, height}, glass);
-                    }
-                }
-            } else {
-            if (!settledNativeGlass) toolbarGlassBacking_.reset();
-            bool drewRows = false;
-            auto& history = toolbarHistory_;
-            const int depth = int(std::round(webR.y * 2));
-            if (!keepEdge && !nativeOvershootActive && underToolbar && depth > 0 && (!zooming || pickupAtSameScale) &&
-                slot.frame.height() >= depth && scale == 1 && !slot.failure.error()) {
-                const int width = slot.frame.width();
-                const int height = slot.frame.height();
-                // A single CEF paint can combine several wheel events. Cover
-                // a 230-point jump plus enough overlap for motion matching.
-                const int toolbarDepth = int(2 * (Metrics::kToolbarHeight - underlap));
-                const int ahead = std::min(height, (nativeChild && magnified ? 12 : 6) * toolbarDepth);
-                const size_t stride = size_t(width) * 4;
-                const float ratio = slot.viewport.height > 0 ? height * vpScale / slot.viewport.height : 2.f;
-                const int liveOffset = int(std::round(slot.viewport.y * ratio));
-                int offset = liveOffset;
-                float headerHeight = slot.viewport.fixedHeaderHeight;
-                const bool liveScroll = nativeChild && !holdReloadCover &&
-                    (slot.viewport.fixedHeaderHeight > 1.f || !slot.hasDomFixedHeader);
-#ifdef __APPLE__
-                // The compositor can paint between the request and the live
-                // viewport update. Exclude the rows covered at either end of
-                // a zoomed pan, even when the viewport also moved sideways.
-                if (magnified && settledNativeGlass)
-                    headerHeight = std::max(headerHeight, capture.fixedHeaderHeight);
-                // Keep decoded rows at the document position that requested
-                // them. The viewport may have advanced during JPEG decoding.
-                if (liveScroll && std::abs(capture.scale - vpScale) < .001f && std::abs(capture.x - slot.viewport.x) < .5f)
-                    offset = int(std::round(capture.y * ratio));
-#endif
-                // When a wide fixed/sticky header sits at top:0 (e.g. Reddit),
-                // capture scrolling document rows right below it at their true
-                // document coordinate (offset + fixedH) so they emerge blurred
-                // behind the toolbar once they clear the fixed header, just like
-                // native Safari's topContentInset pocket.
-                const int fixedH = ((!magnified || nativeChild) && headerHeight > 1.f)
-                    ? std::clamp(int(std::ceil(headerHeight * ratio)) + 2,
-                                 0, std::max(0, height - 48))
-                    : 0;
-                const int readH = std::min(height, fixedH + ahead);
-                const int matchAhead = std::max(0, readH - fixedH);
-                const bool scaleChanged = std::abs(history.scale - ratio) > .01f;
-                const int dxPx = history.width == width ? int(std::round((slot.viewport.x - history.x) * ratio)) : 0;
-                if (history.slot != slot.slotId || history.navigation != slot.navigationRevision ||
-                    history.width != width || history.height != height || history.rows.size() != stride * depth ||
-                    scaleChanged || std::abs(dxPx) >= width / 2 || history.zoomPercent != zoomPercent_) {
-                    history = {slot.slotId, slot.navigationRevision, width, height, offset, 0,
-                               slot.viewport.x, ratio, zoomPercent_, fixedH, {}, {}};
-                    history.rows.resize(stride * depth);
-                    history.previousPaint.resize(stride * readH);
-                } else if (history.fixedHeaderPx != fixedH || history.previousPaint.size() != stride * readH) {
-                    // An expanding header can cover the cards on the very
-                    // paint that scrolls them away. Save the part we saw,
-                    // using the old header's bottom in document coordinates.
-                    if (history.paintRevision && history.fixedHeaderPx && fixedH && offset > 0) {
-                        const int first = history.offset + history.fixedHeaderPx;
-                        const int available = int(history.previousPaint.size() / stride) - history.fixedHeaderPx;
-                        const int covered = std::min(offset + fixedH - first, available);
-                        if (covered > 0)
-                            history.retained.store(first, int(std::round(history.x * ratio)), width,
-                                history.previousPaint.data() + history.fixedHeaderPx * stride, covered);
-                    }
-                    history.fixedHeaderPx = fixedH;
-                    history.previousPaint.assign(stride * readH, 0);
-                    history.paintRevision = 0;
-                }
-                // Telemetry and recoil can advance between paints. Reuse the
-                // exact scanlines but keep processing the live viewport below.
-                static thread_local std::vector<uint8_t> toolbarTopRows;
-                std::span<const uint8_t> pixels;
-                const auto revision = paintRevision(slot.frame);
-                const bool samePaint = revision && history.paintRevision == revision;
-                int pixelHeight = height;
-                const int dirtyMinY = (slot.tab && slot.frame.hasNativeSurface()) ? slot.tab->lastPaintDirtyMinY() : 0;
-                const bool topRowsClean = history.paintRevision != 0 &&
-                                          history.previousPaint.size() >= size_t(readH) * stride &&
-                                          dirtyMinY >= readH && offset == history.offset && dxPx == 0;
-                if (slot.frame.hasNativeSurface() || slot.frame.hasNativeBGRAStorage()) {
-                    pixelHeight = readH;
-                    if (samePaint || topRowsClean)
-                        pixels = history.previousPaint;
-                    else if (!slot.frame.readTopRowsRGBA(readH, toolbarTopRows))
-                        pixels = {};
-                    else
-                        pixels = toolbarTopRows;
-                } else {
-                    pixels = slot.frame.pixels();
-                }
-                if (pixels.size() >= size_t(readH) * stride && matchAhead > 0) {
-                const int x = int(std::round(slot.viewport.x * ratio));
-                const int previousX = int(std::round(history.x * ratio));
-                history.x = slot.viewport.x;
-                auto* rows = history.rows.data();
-                // CEF reports the scroll position and paints asynchronously.
-                // Align overlapping scanlines before advancing the cached strip.
-                auto* previous = history.previousPaint.data();
-                const uint8_t* prevContent = previous + size_t(fixedH) * stride;
-                const uint8_t* currContent = pixels.data() + size_t(fixedH) * stride;
-                const bool seeded = history.paintRevision != 0;
-                int delta = offset - history.offset;
-                const bool changed = seeded && !samePaint && !topRowsClean &&
-                    std::memcmp(prevContent, currContent, size_t(matchAhead) * stride) != 0;
-                bool matched = false;
-                // A fixed sidebar stays in screen coordinates. Exclude unchanged
-                // edge columns from motion matching and extend only their top
-                // background into the newly exposed rows, never their icons.
-                auto fixedEdge = [&](bool right) {
-                    int span = width / 4;
-                    for (int y = 0; y < matchAhead && span; ++y) {
-                        auto agrees = [&](int n) {
-                            const size_t at = size_t(y) * stride + (right ? width - n : 0) * 4;
-                            return std::memcmp(prevContent + at, currContent + at, n * 4) == 0;
-                        };
-                        if (agrees(span)) continue;
-                        // Prefix/suffix equality is monotonic. Find the same
-                        // eight-pixel decrement without rescanning every size.
-                        int lo = 0, hi = (span + 7) / 8;
-                        while (hi - lo > 1) {
-                            const int mid = (lo + hi) / 2;
-                            if (agrees(span - mid * 8)) hi = mid;
-                            else lo = mid;
-                        }
-                        span = std::max(0, span - 8 * hi);
-                    }
-                    // Below a pinned bar, two white margins can match while
-                    // a wide card is still hidden behind it. Only mask a rail
-                    // with stationary detail beyond the header's shadow.
-                    if (fixedH && span && matchAhead > 16) {
-                        const auto* edge = currContent + 16 * stride + (right ? width - span : 0) * 4;
-                        for (int y = 17; y < matchAhead; ++y)
-                            if (std::memcmp(edge, edge + size_t(y - 16) * stride, span * 4))
-                                return span;
-                        return 0;
-                    }
-                    return span;
-                };
-                if (changed && offset > 0) {
-                    history.fixedLeft = fixedEdge(false);
-                    history.fixedRight = fixedEdge(true);
-                }
-                const int left = history.fixedLeft, right = history.fixedRight;
-                // The native view scrolls at display cadence. Keep the capture's
-                // origin stable so the next paint still matches the right rows.
-                if (!seeded) {
-                    // Returning from zoom or resizing the fixed-header read window:
-                    // sync to the live scroll offset without discarding valid retained rows.
-                    history.offset = offset;
-                    delta = 0;
-                } else if (liveScroll && samePaint) {
-                    delta = 0;
-                } else if (offset <= 0 && history.offset > 0 && samePaint && !dxPx) {
-                    // Scroll telemetry can reach zero before the first row is
-                    // on screen. Keep the known header for this paint instead
-                    // of sampling the still-scrolled content as document row 0.
-                    delta = 0;
-                } else if (offset <= 0) {
-                    // A repaint or navigation at the top can resemble a scroll.
-                    // Seed the next comparison with this frame, without keeping
-                    // any pixels from above the document origin.
-                    if (history.offset != 0) history.retained = {};
-                    history.available = 0;
-                    history.fixedLeft = history.fixedRight = 0;
-                    history.offset = offset;
-                    delta = 0;
-                } else if (!changed) {
-                    // Advance over a solid stretch even if the paint repeats.
-                    // Stationary JPEG edges below the pinned bar can make a
-                    // blank stretch look textured. Wait only until the next
-                    // native snapshot confirms the identical content.
-                    if (!nativeChild || !fixedH || samePaint) {
-                        const auto* center = prevContent + left * 4;
-                        for (int y = 1; delta && y < matchAhead; ++y)
-                            if (std::memcmp(center, center + size_t(y) * stride, (width - left - right) * 4) != 0)
-                                delta = 0;
-                    }
-                } else if (std::abs(delta) <= matchAhead && !dxPx) {
-                    if (auto dy = paintedScrollDelta(prevContent, currContent, width, matchAhead, left, right,
-                                                     history.offset, delta, liveScroll)) {
-                        delta = *dy;
-                        matched = true;
-                    }
-                }
-                // Store only pixels that were actually painted. A jump can
-                // cross more than the overlap, leaving a gap in the index.
-                const bool pinned = delta && changed && !matched && !dxPx &&
-                    hasStationaryHeader(prevContent, currContent, width, std::min(matchAhead, depth * 2), left, right);
-                const bool stale = std::abs(delta) > matchAhead &&
-                    !history.retained.agrees(offset + fixedH, x, width, currContent, matchAhead, left, right);
-                if (pinned || stale) {
-                    history.retained = {};
-                } else if (delta > 0) {
-                    history.retained.store(history.offset + fixedH, previousX, width,
-                                           prevContent, std::min(delta, matchAhead));
-                }
-                // Do not consume a position reported ahead of its CEF paint.
-                history.offset += delta;
-                if (fixedH > 0 && !pinned && !stale && delta < 0) {
-                    // Capture rows emerging from beneath a fixed header on upward scroll
-                    // so subsequent downward scrolls stay continuous.
-                    history.retained.store(history.offset + fixedH, x, width,
-                                           currContent, std::min(-delta, matchAhead));
-                }
-                // While a JPEG is in flight, scroll through the retained rows.
-                // If the viewport passes the bottom of the captured header,
-                // index just the newly crossed part of the last visible paint.
-                int display = history.offset;
-                if (liveScroll && !dxPx && liveOffset >= 0 && liveOffset <= history.offset + readH) {
-                    const int first = history.offset + fixedH;
-                    const int start = std::max(first, history.displayedOffset);
-                    if (liveOffset > start)
-                        history.retained.store(start, x, width, currContent + size_t(start - first) * stride,
-                                               liveOffset - start);
-                    display = liveOffset;
-                }
-                const bool refresh = display != history.displayedOffset || delta || dxPx || !history.strip || !seeded;
-                history.displayedOffset = display;
-                if (refresh)
-                    history.available = history.retained.restore(display, x, width, depth, rows,
-                                                                 fixedH > 0 ? currContent : pixels.data(), left, right);
-                const int count = history.available;
-                const int visibleRows = (fixedH > 0 || magnified)
-                    ? std::clamp(count, 0, std::min(depth, display))
-                    : std::clamp(display, 0, depth);
-                if (visibleRows && (refresh || (count < visibleRows && changed))) {
-                    if (count < visibleRows)
-                        extendToolbarEdge(rows, width, depth, count, pixels.data(), left, right, slot.pageBackground,
-                                          settingsStore_.data().refractiveGlassToolbar);
-                    auto data = std::span<const uint8_t>(rows, depth * stride);
-                    bool updatedStrip = false;
-#ifdef __APPLE__
-                    if (!history.stripPool) history.stripPool = std::make_shared<MacRGBAStripPool>();
-                    if (auto surf = history.stripPool->upload(width, depth, rows, stride)) {
-                        updatedStrip = history.strip.updateNativeSurface(width, depth, std::move(surf));
-                    }
-#endif
-                    if (!updatedStrip && !history.strip.update(data, PixelFormat::PremultipliedRGBA8))
-                        history.strip = Image::fromPixels(width, depth, data, PixelFormat::PremultipliedRGBA8);
-                    if (!fixedH && !settingsStore_.data().refractiveGlassToolbar)
-                        toolbarReflection_.stripChanged();
-                }
-                if (changed || !seeded || (fixedH && !samePaint && !topRowsClean)) {
-                    if (pixels.data() == toolbarTopRows.data() && toolbarTopRows.size() == size_t(readH) * stride)
-                        history.previousPaint.swap(toolbarTopRows);
-                    else
-                        std::memcpy(previous, pixels.data(), size_t(readH) * stride);
-                }
-                history.paintRevision = revision;
-                preReadTopPixels = pixels;
-                const float rawSeam = webR.y + shiftY;
-                const float seam = nativeChild ? std::min(webR.y, rawSeam) : rawSeam;
-                const float uncovered = seam - visibleRows * .5f;
-                if (!videoColor && !magnified && !canvasVeil && uncovered > 0.f && (fixedH > 0 || count >= display)) {
-                    const auto* origin = (fixedH == 0 && visibleRows) ? rows + (depth - visibleRows) * stride : pixels.data();
-                    const int originRows = (fixedH == 0 && visibleRows) ? visibleRows : pixelHeight;
-                    chromeColor = documentTopColors(origin, width, originRows, pageBg, 0.f, history.headerColors);
-                    hasDocumentChromeColor = true;
-                    auto edge = st;
-                    edge.clipRect = {webR.x, 0.f, webR.w, uncovered};
-                    out.drawImage(history.headerColors, {webR.x, 0.f, frameWidth, uncovered}, edge);
-                }
-                if (visibleRows && shiftY <= 0 && seam > 0 &&
-                    (!settledNativeGlass || visibleRows >= std::min(depth, display))) {
-                    auto glass = st;
-                    const float visible = std::min(seam, visibleRows * .5f);
-                    glass.clipRect = {webR.x, seam - visible, webR.w, visible};
-                    out.drawImage(history.strip, {webR.x, shiftY, frameWidth, webR.y}, glass);
-                    drewRows = true;
-                }
-                }
-            } else if (keepEdge) {
-                if (history.slot == slot.slotId && history.navigation == slot.navigationRevision &&
-                    history.width > 0) {
-                    const int visibleRows = history.fixedHeaderPx > 0
-                        ? std::clamp(history.available, 0, std::min(depth, history.displayedOffset))
-                        : std::clamp(history.displayedOffset, 0, depth);
-                    const float rawSeam = webR.y;
-                    const float seam = nativeChild ? std::min(webR.y, rawSeam) : rawSeam;
-                    const float uncovered = seam - visibleRows * .5f;
-                    if (!videoColor && uncovered > 0.f && history.headerColors) {
-                        auto edge = st;
-                        edge.clipRect = {webR.x, 0.f, webR.w, uncovered};
-                        out.drawImage(history.headerColors, {webR.x, 0.f, frameWidth, uncovered}, edge);
-                    }
-                    if (visibleRows > 0 && seam > 0.f && history.strip) {
-                        auto glass = st;
-                        const float visible = std::min(seam, visibleRows * .5f);
-                        glass.clipRect = {webR.x, seam - visible, webR.w, visible};
-                        out.drawImage(history.strip, {webR.x, 0.f, frameWidth, webR.y}, glass);
-                    }
-                }
-            } else if (history.width && !keepEdge && !nativeOvershootActive) {
-                history = {};
-            }
-            if (settledNativeGlass && !drewRows) drawZoomGlass();
-            }
-            if (slot.readerMode) {
+            if (slot.readerMode || (useLiveNativeToolbar && !overlayActive && liveToolbarCanvas(slot))) {
                 chromeColor = pageBg;
             } else if (keepEdge) {
                 chromeColor = edgeColor.displayed;
@@ -15215,18 +14676,15 @@ void SafariumApp::drawWebView(const ElementContext& ctx, DrawList& out, std::opt
                         1.f);
                 } else if (canvasVeil && !videoColor) {
                     chromeColor = pageBg;
-                } else if (useLiveNativeToolbar && !videoColor) {
-                    if (slot.hasDomEdgeColor && !overlayActive) {
-                        chromeColor = slot.domEdgeColor;
-                    } else {
-                        chromeColor = webTopEdgeColor(presentedFrame, pageBg, 0.f, holdReloadCover ? 0 : slotDirtyMinY,
-                                                      slotTopEdgeKey(this, slot.slotId, slot.navigationRevision),
-                                                      skipTopReadback, preReadTopPixels);
-                    }
-                } else if (!hasDocumentChromeColor) {
+                } else if (useLiveNativeToolbar && !overlayActive && !videoColor &&
+                           slot.viewport.y <= .5f && slot.hasDomEdgeColor) {
+                    chromeColor = slot.domEdgeColor;
+                } else if (!videoColor) {
+                    const bool preferCanvas = slot.viewport.y > .5f && slot.pageBackground.w > 0.f &&
+                        !overlayActive && !settingsStore_.data().refractiveGlassToolbar;
                     chromeColor = webTopEdgeColor(presentedFrame, pageBg, 0.f, holdReloadCover ? 0 : slotDirtyMinY,
                                                   slotTopEdgeKey(this, slot.slotId, slot.navigationRevision),
-                                                  skipTopReadback, preReadTopPixels);
+                                                  skipTopReadback, preferCanvas, slot.viewport.y <= .5f && !overlayActive);
                 }
                 const safarium::OverlayChromeKeeper::Color fallbackBg = slot.pageBackground.w > 0.f
                     ? safarium::OverlayChromeKeeper::Color{slot.pageBackground.x, slot.pageBackground.y,
@@ -15241,22 +14699,13 @@ void SafariumApp::drawWebView(const ElementContext& ctx, DrawList& out, std::opt
             if (drawChrome) {
                 // Offscreen rendering uses this same fill in the exposed
                 // rubber-band gap. Keep it synchronized with the page paint.
-                // Native pages have a separate gap and async toolbar captures.
+                // Native pages have a separate gap and live backdrop.
                 const auto pageFill = chromeColor;
                 if (slot.readerMode || useLiveNativeToolbar || prefersReducedMotion()) toolbarReflection_.reset();
                 else if (!keepEdge) {
                     auto& reflection = toolbarReflection_;
                     reflection.beginDocument(slotTopEdgeKey(this, slot.slotId, slot.navigationRevision));
-                    const auto& history = toolbarHistory_;
-                    // Under pinned navigation the strip is already aligned
-                    // with the document. Ease the tint, but don't trail the
-                    // moving cards with a second, delayed copy.
-                    const bool full = !nativeOvershootActive && !history.fixedHeaderPx && !overlayActive && !useZoomGlassBacking &&
-                        !settingsStore_.data().refractiveGlassToolbar && history.strip &&
-                        history.available >= history.strip.height() &&
-                        history.displayedOffset >= history.strip.height() && scale == 1.f && !zooming;
-                    reflection.update(time_, chromeColor, full ? history.strip : Image{},
-                                      {webR.x, 0, webR.w, webR.y}, out, fixedToolbarAppearance(slot));
+                    reflection.update(time_, chromeColor, fixedToolbarAppearance(slot));
                 }
                 edgeColor.displayed = nativeChild ? chromeColor : pageFill;
                 topColor = chromeColor;
@@ -15284,35 +14733,15 @@ void SafariumApp::drawWebView(const ElementContext& ctx, DrawList& out, std::opt
                     nativeLayoutW * scale,
                     nativeLayoutH * scale
                 };
-                Rect nativeClip = useLiveNativeToolbar
-                    ? Rect{webR.x, 0.f, webR.w, webR.bottom()}
-                    : frameClip;
-                const bool clipShiftPunchout = insetF > 0.5f && (!useLiveNativeToolbar || shiftY > 0.25f || scale < 0.999f);
-                if (clipShiftPunchout) {
-                    // Keep the native underlay anchored at frameClip (y = webR.y) with opaque pageBg
-                    // so CoreAnimation vs Metal frame lag during pull-to-refresh or pinch overshoot
-                    // can never expose a transparent seam at the moving content edge.
-                    nativeClip = frameClip;
-                }
                 if (holdReloadCover || holdOverviewExitCover) {
                     // Keep the native CEF child sized and alive behind Metal while
                     // Metal covers the white reload/overview-exit flash with the last good frame.
                     const Rect layout{nativeDest.x, nativeDest.y, nativeLayoutW, nativeLayoutH};
-                    slot.tab->syncNativeChildView(tabWindowHandle_, nativeClip, layout,
-                                                  nativeClip.w > .5f && nativeClip.h > .5f, pageBg, scale);
+                    slot.tab->syncNativeChildView(tabWindowHandle_, frameClip, layout,
+                                                  frameClip.w > .5f && frameClip.h > .5f, pageBg, scale);
                 } else {
-                    punchedNative = presentNativePage(*slot.tab, nativeClip, nativeDest,
-                                                      nativeLayoutW, nativeLayoutH, scale, pageBg,
-                                                      useLiveNativeToolbar && !clipShiftPunchout);
-                    if (punchedNative && clipShiftPunchout) {
-                        const float contentLeft = std::max(frameClip.x, nativeDest.x);
-                        const float contentRight = std::min(frameClip.right(), nativeDest.right());
-                        const float contentTop = std::max(frameClip.y, nativeDest.y + insetF * scale);
-                        const float contentBottom = std::min(frameClip.bottom(), nativeDest.bottom());
-                        out.underlayPunchoutRect = {contentLeft, contentTop,
-                                                    std::max(0.f, contentRight - contentLeft),
-                                                    std::max(0.f, contentBottom - contentTop)};
-                    }
+                    punchedNative = presentNativePage(*slot.tab, nativeDest, nativeLayoutW, nativeLayoutH,
+                                                      scale, pageBg, useLiveNativeToolbar, insetF, shiftY);
                     if (punchedNative && useLiveNativeToolbar) {
                         nativeLiveToolbarActive_ = true;
                         nativeLiveToolbarOverlay_ = overlayActive;
@@ -15369,7 +14798,9 @@ void SafariumApp::drawWebView(const ElementContext& ctx, DrawList& out, std::opt
                 topColor = pageBg;
                 toolbarReflection_.reset();
             } else if (!webFullscreen_) {
-                if (const auto videoColor = videoToolbarColor(slot)) {
+                if (useNativeTopInset && !overlayActive && liveToolbarCanvas(slot)) {
+                    initChromeColor = pageBg;
+                } else if (const auto videoColor = videoToolbarColor(slot)) {
                     initChromeColor = *videoColor;
                 } else if (slot.hasDomFixedHeader) {
                     const float a = std::clamp(slot.domFixedHeaderColor.w, 0.f, 1.f);
@@ -15426,9 +14857,8 @@ void SafariumApp::drawWebView(const ElementContext& ctx, DrawList& out, std::opt
                     out.drawImage(thumb, {webR.x, webR.y + shiftY, webR.w, webR.h}, st);
                 }
             } else {
-                const bool punched = presentNativePage(*slot.tab, frameClip, frameDest,
-                                                       webR.w, nativeLayoutH, scale, pageBg,
-                                                       useLiveNativeToolbar);
+                const bool punched = presentNativePage(*slot.tab, frameDest, webR.w, nativeLayoutH,
+                                                       scale, pageBg, useLiveNativeToolbar, insetF, shiftY);
                 if (punched && useLiveNativeToolbar) {
                     nativeLiveToolbarActive_ = true;
                     nativeLiveToolbarOverlay_ = overlayActive;
@@ -17574,6 +17004,8 @@ void SafariumApp::buildDrawList(DrawList& out, Renderer& renderer) {
 #else
     const bool useNativeLiveToolbar = false;
 #endif
+    const bool liveCanvas = useNativeLiveToolbar && !nativeLiveToolbarOverlay_ &&
+        liveToolbarCanvas(webTabs_[sampleIdx]);
     bar_.nativeToolbarBackdrop = useNativeLiveToolbar;
 #ifdef __APPLE__
     if (useNativeLiveToolbar) {
@@ -17590,8 +17022,8 @@ void SafariumApp::buildDrawList(DrawList& out, Renderer& renderer) {
         params.r = topColor.x;
         params.g = topColor.y;
         params.b = topColor.z;
-        params.hasFixedHeader = !activeSlot.readerMode && (refractiveGlass
-            ? activeSlot.hasDomFixedHeader : activeSlot.hasFullWidthOpaqueStickyHeader);
+        params.hasFixedHeader = !activeSlot.readerMode && !liveCanvas && (activeSlot.extendsTopColor ||
+            (refractiveGlass ? activeSlot.hasDomFixedHeader : activeSlot.hasFullWidthOpaqueStickyHeader));
         params.fixedR = activeSlot.domFixedHeaderColor.x;
         params.fixedG = activeSlot.domFixedHeaderColor.y;
         params.fixedB = activeSlot.domFixedHeaderColor.z;
@@ -17600,7 +17032,9 @@ void SafariumApp::buildDrawList(DrawList& out, Renderer& renderer) {
         params.refractive = refractiveGlass;
         params.frost = frost;
         params.disableHDR = toolbarPrefs.disableToolbarGlassHDR;
-        params.overlayOpaque = nativeLiveToolbarOverlay_;
+        // Both materials can cover the feed without changing its native inset.
+        params.overlayOpaque = nativeLiveToolbarOverlay_ ||
+            (params.hasFixedHeader && activeSlot.extendsTopColor);
         params.reducedMotion = prefersReducedMotion();
         params.atRest = !activeSlot.readerMode && !activeSlot.hasDomFixedHeader &&
             !activeSlot.domFixedOverlay && !activeSlot.viewport.viewportOverlay &&
@@ -17645,8 +17079,6 @@ void SafariumApp::buildDrawList(DrawList& out, Renderer& renderer) {
                 const bool canvas = webSlot && !webSlot->readerMode && !webSlot->hasDomFixedHeader &&
                     !webSlot->domFixedOverlay && !webSlot->viewport.viewportOverlay &&
                     webSlot->pageBackground.w > 0.f;
-                // A uniform fill would hide the horizontal bands sampled by
-                // documentTopColors on a nonuniform page at rest.
                 if (exactOpaqueHeader || (canvas && webSlot->hasDomEdgeColor && webSlot->viewport.y <= .5f)) {
                     tint = Vec4::rgba(topColor.x, topColor.y, topColor.z, 1.0f);
                 } else if (canvas && webSlot->viewport.y > .5f) {
@@ -17678,16 +17110,17 @@ void SafariumApp::buildDrawList(DrawList& out, Renderer& renderer) {
     if (!webFullscreen_ && overviewBlend < 0.995f && !findBarOpen_ && !findBarHiding_) {
         const Rect cb = contentBounds();
         const float topBarH = toolbarBackdropBottom();
-        const WebTabSlot* webSlot = (sampleIsWeb && sampleIdx >= 0 && sampleIdx < int(webTabs_.size()))
-            ? &webTabs_[sampleIdx] : nullptr;
-        const bool seamlessWebTop = webSlot && !webSlot->readerMode &&
-            (webSlot->hasDomFixedHeader || webSlot->viewport.y <= 0.5f) &&
-            !bar_.favoritesBarVisible && stripHeight_ <= 0.5f;
-        if (topBarH > 1.f && !seamlessWebTop) {
+        if (topBarH > 1.f) {
             const float lineAlpha = (toolbarCtx.darkMode ? 0.08f : 0.10f) * (1.0f - overviewBlend);
             const Vec4 lineCol = toolbarCtx.darkMode ? Vec4::hex(0xffffff, lineAlpha)
                                                      : Vec4::hex(0x000000, lineAlpha);
-            out.uiMainRects.push_back(makeRectCmd(toolbarCtx, {cb.x, topBarH - 0.5f, cb.w, 0.5f}, 0.f, lineCol));
+            const float lineH = 1.f / std::max(1.f, webDeviceScale());
+            const float lineY = sampleIsWeb ? topBarH : topBarH - lineH;
+            // Clip the opaque interior of the primitive to a single device
+            // row. The rounded-rect shader otherwise softens both edges.
+            auto rule = makeRectCmd(toolbarCtx, {cb.x, lineY - 1.f, cb.w, lineH + 2.f}, 0.f, lineCol);
+            rule.clipRect = {cb.x, lineY, cb.w, lineH};
+            out.uiMainRects.push_back(rule);
         }
     }
     if (stripHeight_) separateStrip_.draw(toolbarCtx,out,renderer,bar_);

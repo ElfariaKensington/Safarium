@@ -20,11 +20,8 @@ struct StickyHeaderScrollState {
     bool xUnchanged = true;
 };
 
-// When a macOS native child view is scrolling underneath a settled, opaque,
-// full-width sticky/fixed header docked at the top edge, nothing behind the
-// toolbar changes visually during pure vertical scrolling. Skipping per-frame
-// background snapshots and UI redraw wakeups matches native Safari's behavior
-// while preserving immediate updates on stick/unstick transitions and gestures.
+// Chromium updates the live inset independently. A solid header also
+// needs no per-scroll redraw once its backing has settled.
 inline bool shouldSkipStickyHeaderScrollRedraw(const StickyHeaderScrollState& s) {
     return s.hasNativeChildView &&
            s.hasFullWidthOpaqueStickyHeader &&

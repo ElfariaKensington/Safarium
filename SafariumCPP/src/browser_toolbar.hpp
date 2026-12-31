@@ -155,6 +155,9 @@ class BrowserToolbar {
     std::function<void(const lg::ElementContext &, lg::DrawList &, lg::Rect)> drawAddressContent;
     std::function<void(const lg::InputEvent &, lg::Rect)> addressInput;
     std::function<void(const std::string&)> onAddressEdited;
+    std::function<bool(const std::string&)> onDragAddressText;
+    bool acceptsAddressText(lg::Vec2 point) const;
+    bool dropAddressText(lg::Vec2 point, const std::string& text, bool local, bool copy);
     std::function<bool(const std::string&)> onAppLink;
     std::function<bool(const lg::InputEvent&)> addressKey;
     bool showFullWebsiteAddress = false;
@@ -388,6 +391,7 @@ class BrowserToolbar {
     Hit down_, hover_, menuTrigger_;
     bool pagePressConsumed_ = false;
     bool active_ = true, editing_ = false, dragging_ = false;
+    bool pendingTextDrag_ = false;
     float lightGlyphs_ = 0;
     void drawWindowLights(const lg::ElementContext&, lg::DrawList&) const;
     bool recentMenu_ = false;
