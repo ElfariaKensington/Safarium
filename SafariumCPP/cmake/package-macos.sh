@@ -18,7 +18,13 @@ ditto "$root/SafariShell/Resources/Assets/Components" "$resources/Assets/Compone
 cp "$root/SafariShell/Resources/AppIcon.icns" "$shader" "$resources/"
 ln -sfn ../AppIcon.icns "$resources/Assets/AppIcon.icns"
 mkdir -p "$resources/en.lproj"
-label=$(/bin/bash "$root/SafariumCPP/cmake/mac-branding.sh" "$app/Contents/Info.plist" "$resources")
+# Remove only a previously staged stock catalog before replacing it.
+if [[ -f "$resources/Assets.car" && -f "$resources/SafariAppIcon.car" ]] &&
+   cmp -s "$resources/Assets.car" "$resources/SafariAppIcon.car"; then
+    rm -f "$resources/Assets.car"
+fi
+python3 "$root/SafariumCPP/cmake/stage-stock-safari-icon.py" "$resources"
+label=$(/bin/bash "$root/SafariumCPP/cmake/mac-branding.sh" "$app/Contents/Info.plist" "$resources" --install-catalog)
 printf '"CFBundleName" = "%s";\n' "$label" > "$resources/InfoPlist.strings"
 cp "$resources/InfoPlist.strings" "$resources/en.lproj/InfoPlist.strings"
 cp "$client" "$app/Contents/MacOS/safarium-ai"

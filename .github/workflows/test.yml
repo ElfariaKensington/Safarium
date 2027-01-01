@@ -62,6 +62,17 @@ jobs:
           python3 SafariumCPP/cmake/stage-stock-safari-icon.py "$icon_dir" --require-native
           test -s "$icon_dir/SafariAppIcon.car"
           test -s "$icon_dir/SafariAppIconName.txt"
+          cp SafariShell/Info.plist "$icon_dir/Info.plist"
+          mkdir "$icon_dir/profile"
+          export SAFARIUM_PROFILE_DIR="$icon_dir/profile"
+          bash SafariumCPP/cmake/mac-branding.sh "$icon_dir/Info.plist" "$icon_dir" --install-catalog
+          test "$(plutil -extract CFBundleIconName raw "$icon_dir/Info.plist")" = "$(cat "$icon_dir/SafariAppIconName.txt")"
+          cmp "$icon_dir/Assets.car" "$icon_dir/SafariAppIcon.car"
+          printf '{"useStockSafariAppIcon":false}\n' > "$SAFARIUM_PROFILE_DIR/settings-cpp.json"
+          bash SafariumCPP/cmake/mac-branding.sh "$icon_dir/Info.plist" "$icon_dir" --install-catalog
+          test ! -e "$icon_dir/Assets.car"
+          test "$(plutil -extract CFBundleIconFile raw "$icon_dir/Info.plist")" = AppIcon
+          if plutil -extract CFBundleIconName raw "$icon_dir/Info.plist" >/dev/null 2>&1; then exit 1; fi
           rm -rf "$icon_dir"
 
       - name: Setup Node.js

@@ -89,7 +89,11 @@ struct BrowserSettingsData {
     int opensWith = 0; // 0=All last session, 1=Non-private last session, 2=New window, 3=New private window
     int removeHistoryItems = 4; // 0=1d, 1=1w, 2=2w, 3=1m, 4=1y, 5=Manually
     int removeDownloadItems = 0; // 0=1d, 1=On quit, 2=Upon success, 3=Manually
+#ifdef __APPLE__
+    bool useStockSafariAppIcon = true;
+#else
     bool useStockSafariAppIcon = false;
+#endif
     bool useSafariAppName = false;
     std::string effectiveAppName() const { return useSafariAppName ? "Safari" : "Safarium"; }
 

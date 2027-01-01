@@ -49,7 +49,7 @@ endif()
 
 set(package_script "${CMAKE_CURRENT_LIST_DIR}/package-macos.sh")
 set_property(TARGET SafariumCPP APPEND PROPERTY LINK_DEPENDS
-    "${package_script}" "${branding_script}" "${core}/scripts/make-helper-bundles.sh"
+    "${package_script}" "${branding_script}" "${CMAKE_CURRENT_LIST_DIR}/stage-stock-safari-icon.py" "${core}/scripts/make-helper-bundles.sh"
     "${core}/../scripts/macos-signing.sh"
     "${framework}/Chromium Embedded Framework" "${SAFARIUM_SHADER_FILE}"
     "${bundle_plist}" "${shell}/Resources/AppIcon.icns" "${core}/Safarium.entitlements"

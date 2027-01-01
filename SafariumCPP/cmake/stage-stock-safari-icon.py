@@ -44,7 +44,8 @@ def rows(catalog):
 
 
 def associated(name, root):
-    return name.casefold() == root.casefold() or name.casefold().startswith(root.casefold() + "/")
+    name, root = name.casefold(), root.casefold()
+    return name == root or name.startswith(root + "/") or name.startswith(root + "_assets/")
 
 
 def rendition_ids(entries):
@@ -104,8 +105,8 @@ def stage(destination, require_native=False):
                         actual = rendition_ids(kept)
                         if actual != expected:
                             print(f"Icon candidate {name} ({len(selected)} source, {len(kept)} filtered)")
-                            print(f"Missing renditions: {list((expected - actual).items())[:15]}")
-                            print(f"Additional renditions: {list((actual - expected).items())[:15]}")
+                            print(f"Missing renditions: {list((expected - actual).items())[:5]}")
+                            print(f"Additional renditions: {list((actual - expected).items())[:5]}")
                             raise ValueError("Icon-only catalog did not preserve every selected rendition")
                         output.replace(staged)
                     marker.write_text(name + "\n", encoding="utf-8")

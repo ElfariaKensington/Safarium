@@ -1110,6 +1110,20 @@ static bool updateDockPersistentLabel(NSString* bundleID, NSString* desiredLabel
     return true;
 }
 
+// The staged stock catalog contains Safari's actual layered renditions.
+// Keep AppKit's normal application icon path when they are available, so
+// IconServices (not a flattened NSImage) applies the Dock appearance.
+static NSString* stagedStockIconName(NSBundle* bundle) {
+    NSURL* resources = bundle.resourceURL;
+    if (!resources) return nil;
+    NSURL* catalog = [resources URLByAppendingPathComponent:@"SafariAppIcon.car"];
+    if (![NSFileManager.defaultManager fileExistsAtPath:catalog.path]) return nil;
+    NSURL* marker = [resources URLByAppendingPathComponent:@"SafariAppIconName.txt"];
+    NSString* name = [NSString stringWithContentsOfURL:marker encoding:NSUTF8StringEncoding error:nil];
+    name = [name stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    return name.length ? name : nil;
+}
+
 static void syncDockBranding(NSString* name, bool stockIcon, NSData* stockICNS, NSImage* liveIcon) {
     NSBundle* bundle = NSBundle.mainBundle;
     NSString* identity = brandingIdentity(bundle);
@@ -1121,10 +1135,24 @@ static void syncDockBranding(NSString* name, bool stockIcon, NSData* stockICNS, 
     NSURL* rootStringsURL = [resourcesURL URLByAppendingPathComponent:@"InfoPlist.strings"];
     NSURL* infoStringsURL = [resourcesURL URLByAppendingPathComponent:@"en.lproj/InfoPlist.strings"];
     NSURL* stockIconURL = [resourcesURL URLByAppendingPathComponent:@"SafariAppIcon.icns"];
+    NSURL* stagedCatalogURL = [resourcesURL URLByAppendingPathComponent:@"SafariAppIcon.car"];
+    NSURL* activeCatalogURL = [resourcesURL URLByAppendingPathComponent:@"Assets.car"];
     NSURL* infoPlistURL = [contentsURL URLByAppendingPathComponent:@"Info.plist"];
 
     if (!runSigningTool(@[@"--verify", @"--strict", bundlePath])) return;
     bool changed = false;
+    NSString* nativeName = stockIcon ? stagedStockIconName(bundle) : nil;
+    NSData* stagedCatalog = [NSData dataWithContentsOfURL:stagedCatalogURL];
+    NSData* prevCatalog = [NSData dataWithContentsOfURL:activeCatalogURL];
+    NSData* prevStockICNS = [NSData dataWithContentsOfURL:stockIconURL];
+    bool catalogChanged = false;
+    if (nativeName && stagedCatalog.length && ![prevCatalog isEqual:stagedCatalog]) {
+        if (![stagedCatalog writeToURL:activeCatalogURL atomically:YES]) return;
+        catalogChanged = changed = true;
+    } else if (!stockIcon && stagedCatalog.length && [prevCatalog isEqual:stagedCatalog]) {
+        if (![fm removeItemAtURL:activeCatalogURL error:nil]) return;
+        catalogChanged = changed = true;
+    }
 
     // 1. Update both Resources/InfoPlist.strings and en.lproj/InfoPlist.strings with CFBundleName only.
     //    On macOS 27, unpinned Dock tiles resolve localizedShortNames from InfoPlist.strings
@@ -1140,14 +1168,13 @@ static void syncDockBranding(NSString* name, bool stockIcon, NSData* stockICNS, 
         if ([desiredStrings writeToURL:infoStringsURL atomically:YES]) changed = true;
     }
 
-    // 2. Write SafariAppIcon.icns when stock Safari icon is selected (distinct filename defeats IconServices cache).
-    NSString* desiredIconFile = stockIcon ? @"SafariAppIcon" : @"AppIcon";
-    if (stockIcon && stockICNS.length > 0) {
-        NSData* existingICNS = [NSData dataWithContentsOfURL:stockIconURL];
-        if (!existingICNS || ![existingICNS isEqual:stockICNS]) {
-            if ([stockICNS writeToURL:stockIconURL atomically:YES]) changed = true;
-        }
+    // The .icns is a legacy fallback only. Never overwrite the original
+    // staged Safari fallback with a rasterized live icon in native mode.
+    if (stockIcon && !nativeName && stockICNS.length > 0 &&
+        ![prevStockICNS isEqual:stockICNS]) {
+        if ([stockICNS writeToURL:stockIconURL atomically:YES]) changed = true;
     }
+    NSString* desiredIconFile = stockIcon && [fm fileExistsAtPath:stockIconURL.path] ? @"SafariAppIcon" : @"AppIcon";
 
     // 3. Sync CFBundleIconFile, CFBundleName, LSHasLocalizedDisplayName, and CFBundleLocalizations.
     //    Remove CFBundleDisplayName and CFBundleDevelopmentRegion so LaunchServices populates
@@ -1161,19 +1188,23 @@ static void syncDockBranding(NSString* name, bool stockIcon, NSData* stockICNS, 
                            error:nil];
         if (plist) {
             NSString* curIcon = plist[@"CFBundleIconFile"];
+            NSString* curNativeIcon = plist[@"CFBundleIconName"];
+            const bool nativeIconChanged = nativeName ? ![curNativeIcon isEqualToString:nativeName] : curNativeIcon != nil;
             NSString* curName = plist[@"CFBundleName"];
             NSString* curDisplay = plist[@"CFBundleDisplayName"];
             NSString* curDevRegion = plist[@"CFBundleDevelopmentRegion"];
             NSNumber* curLocalized = plist[@"LSHasLocalizedDisplayName"];
             NSArray* curLocs = plist[@"CFBundleLocalizations"];
             const bool hasEnLoc = [curLocs isKindOfClass:NSArray.class] && [curLocs containsObject:@"en"];
-            if (![curIcon isEqualToString:desiredIconFile] ||
+            if (nativeIconChanged || ![curIcon isEqualToString:desiredIconFile] ||
                 ![curName isEqualToString:@"Safarium"] ||
                 curDisplay != nil ||
                 curDevRegion != nil ||
                 !curLocalized.boolValue ||
                 !hasEnLoc) {
                 plist[@"CFBundleIconFile"] = desiredIconFile;
+                if (nativeName) plist[@"CFBundleIconName"] = nativeName;
+                else [plist removeObjectForKey:@"CFBundleIconName"];
                 plist[@"CFBundleName"] = @"Safarium";
                 [plist removeObjectForKey:@"CFBundleDisplayName"];
                 [plist removeObjectForKey:@"CFBundleDevelopmentRegion"];
@@ -1204,6 +1235,12 @@ static void syncDockBranding(NSString* name, bool stockIcon, NSData* stockICNS, 
             if (prevRootStrings) [prevRootStrings writeToURL:rootStringsURL atomically:YES];
             if (prevStrings) [prevStrings writeToURL:infoStringsURL atomically:YES];
             if (prevPlist) [prevPlist writeToURL:infoPlistURL atomically:YES];
+            if (catalogChanged) {
+                if (prevCatalog) [prevCatalog writeToURL:activeCatalogURL atomically:YES];
+                else [fm removeItemAtURL:activeCatalogURL error:nil];
+            }
+            if (prevStockICNS) [prevStockICNS writeToURL:stockIconURL atomically:YES];
+            else [fm removeItemAtURL:stockIconURL error:nil];
             runSigningTool(sign);
             NSLog(@"Could not re-sign bundle after updating Dock branding");
             return;
@@ -1223,7 +1260,8 @@ static void syncDockBranding(NSString* name, bool stockIcon, NSData* stockICNS, 
         [NSWorkspace.sharedWorkspace noteFileSystemChanged:bundlePath];
         [NSProcessInfo processInfo].processName = retainedName;
         setRunningDisplayName(retainedName);
-        if (retainedIcon) NSApp.applicationIconImage = retainedIcon;
+        NSApp.applicationIconImage = retainedIcon;
+        if (!retainedIcon) NSApp.dockTile.contentView = nil;
         [NSApp.dockTile display];
         [retainedIcon release];
         [retainedName release];
@@ -1369,9 +1407,7 @@ static NSImage* currentNowPlayingFallbackImage() {
     if (nowPlayingFallbackImage) return nowPlayingFallbackImage;
     NSImage* source = nil;
     if (nowPlayingUseStockIcon) {
-        source = (NSApp && NSApp.applicationIconImage && NSApp.applicationIconImage.isValid)
-            ? NSApp.applicationIconImage
-            : resolveStockSafariIcon();
+        source = resolveStockSafariIcon();
     } else {
         source = loadBundledSafariumIcon();
     }
@@ -1546,8 +1582,15 @@ void applyMacAppAppearance(const std::string& name, bool stockIcon) {
         [NSProcessInfo processInfo].processName = displayName;
         if (!setRunningDisplayName(displayName))
             NSLog(@"LaunchServices could not update the running application name");
-        // nil restores the signed bundle's original icon (matches Swift AppIconManager.applyCurrentPreference).
-        NSImage* icon = stockIcon ? resolveStockSafariIcon() : nil;
+        // A native catalog is used directly by the OS. A runtime image or
+        // custom Dock tile would flatten the layered icon and prevent the
+        // dark, clear, and tinted appearances from switching.
+        const char* profileDir = std::getenv("SAFARIUM_PROFILE_DIR");
+        NSString* nativeName = stockIcon ? stagedStockIconName(NSBundle.mainBundle) : nil;
+        const bool isolated = profileDir && *profileDir;
+        const bool nativeActive = nativeName &&
+            (!isolated || [[NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleIconName"] isEqual:nativeName]);
+        NSImage* icon = stockIcon && !nativeActive ? resolveStockSafariIcon() : nil;
         if (stockIcon && icon) {
             NSApp.applicationIconImage = icon;
             const NSSize tileSize = NSApp.dockTile.size;
@@ -1577,8 +1620,7 @@ void applyMacAppAppearance(const std::string& name, bool stockIcon) {
         refreshActiveNowPlayingFallbackArtwork();
         // Isolated profiles can style their own running instance, but must not
         // re-sign the shared bundle or rename the user's pinned Dock tile.
-        const char* profileDir = std::getenv("SAFARIUM_PROFILE_DIR");
-        if (profileDir && *profileDir) {
+        if (isolated) {
             [displayName release];
             return;
         }
