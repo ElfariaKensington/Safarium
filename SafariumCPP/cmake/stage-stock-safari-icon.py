@@ -100,7 +100,12 @@ def stage(destination, require_native=False):
                         tool("--preserve-assets-named", names, "--output", output, catalog)
                         tool("--validate-file", output)
                         kept = rows(output)
-                        if rendition_ids(kept) != rendition_ids(selected):
+                        expected = rendition_ids(selected)
+                        actual = rendition_ids(kept)
+                        if actual != expected:
+                            print(f"Icon candidate {name} ({len(selected)} source, {len(kept)} filtered)")
+                            print(f"Missing renditions: {list((expected - actual).items())[:15]}")
+                            print(f"Additional renditions: {list((actual - expected).items())[:15]}")
                             raise ValueError("Icon-only catalog did not preserve every selected rendition")
                         output.replace(staged)
                     marker.write_text(name + "\n", encoding="utf-8")
