@@ -195,9 +195,9 @@ set(SAFARIUM_RUNTIME_SOURCES
 if(APPLE)
     include(cmake/ExtensionConverter.cmake)
     link_safarium_converter(SafariumCPP)
-    list(APPEND SAFARIUM_RUNTIME_SOURCES src/live_text_mac.cpp)
+    list(APPEND SAFARIUM_RUNTIME_SOURCES src/live_text_mac.cpp src/mac_credential_store.mm)
     list(APPEND SAFARIUM_RUNTIME_SOURCES src/cef_application_mac.mm src/external_open_mac.mm src/site_permission_mac.mm src/extension_runtime_mac.mm src/tab_drop_window_mac.mm src/fullscreen_mac.mm src/pip_window_mac.mm src/page_translate_mac.mm src/download_dock_mac.mm src/devtools_window_mac.mm)
-    set_source_files_properties(src/site_permission_mac.mm src/external_open_mac.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+    set_source_files_properties(src/site_permission_mac.mm src/external_open_mac.mm src/mac_credential_store.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
     set_source_files_properties(src/extension_runtime_mac.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc;-Wno-deprecated-declarations;-Wno-nullability-completeness" INCLUDE_DIRECTORIES "${BROWSER_CORE}/../include")
     set_source_files_properties(src/fullscreen_mac.mm src/pip_window_mac.mm src/page_translate_mac.mm src/download_dock_mac.mm src/devtools_window_mac.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
 else()
@@ -280,6 +280,7 @@ if(WIN32)
 elseif(APPLE)
     target_link_libraries(SafariumCPP PRIVATE
         "-framework Security"
+        "-framework Foundation"
         "-framework CoreImage"
         "-framework ImageIO"
         "-framework IOSurface"
@@ -533,6 +534,11 @@ add_custom_target(preview
 
 include(CTest)
 if(BUILD_TESTING)
+    if(APPLE)
+        add_executable(SafariumMacCredentialTests tests/mac_credentials.cpp)
+        target_include_directories(SafariumMacCredentialTests PRIVATE src)
+        add_test(NAME SafariumMacCredentialTests COMMAND SafariumMacCredentialTests)
+    endif()
     add_executable(SafariumAIGateTests tests/ai_gate.cpp src/ai_gate.cpp src/ai_gate_transport.cpp)
     target_include_directories(SafariumAIGateTests PRIVATE src)
     target_link_libraries(SafariumAIGateTests PRIVATE Threads::Threads)
@@ -666,7 +672,7 @@ if(BUILD_TESTING)
                     "$<TARGET_FILE_DIR:SafariumLiveTabTests>/"
                 VERBATIM)
             target_link_libraries(SafariumLiveTabTests PRIVATE SafariumGlass SQLite3::SQLite3 "${_safarium_cef_wrapper_target}"
-                "-framework Security" "-framework CoreImage" "-framework ImageIO" "-framework IOSurface" "-framework ApplicationServices" "-weak_framework ScreenCaptureKit")
+                "-framework Security" "-framework Foundation" "-framework CoreImage" "-framework ImageIO" "-framework IOSurface" "-framework ApplicationServices" "-weak_framework ScreenCaptureKit")
             # Use Chromium's test mode so CTest owns the timeout on a busy build host.
             add_test(NAME SafariumToolbarDragTests COMMAND SafariumLiveTabTests --toolbar-drags)
             add_test(NAME SafariumSelectedTextDragTests COMMAND SafariumLiveTabTests --test-type)

@@ -91,8 +91,8 @@ jobs:
             -DCMAKE_OSX_DEPLOYMENT_TARGET=26.0 \
             -DSAFARIUM_CEF_ROOT="$PWD/build/ci-cef" \
             -DSAFARIUM_CEF_WRAPPER="$PWD/build/ci-wrapper/libcef_dll_wrapper/libcef_dll_wrapper.a"
-          cmake --build build-macos --target SafariumCPP SafariumTabTests SafariumStoreTests SafariumAIGateTests --parallel 3
-          ctest --test-dir build-macos -R "SafariumAIGateTests|SafariumStoreTests|SafariumTabTests" --output-on-failure
+          cmake --build build-macos --target SafariumCPP SafariumTabTests SafariumStoreTests SafariumAIGateTests SafariumMacCredentialTests --parallel 3
+          ctest --test-dir build-macos -R "SafariumAIGateTests|SafariumStoreTests|SafariumTabTests|SafariumMacCredentialTests" --output-on-failure
 
       - name: Verify architecture and package signed application
         run: |

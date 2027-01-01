@@ -13,7 +13,7 @@
 #include <filesystem>
 #include <random>
 #if defined(__APPLE__)
-#include <sys/stat.h>
+#include "mac_credential_store.hpp"
 #elif defined(_WIN32)
 #include <windows.h>
 #include <wincred.h>
@@ -55,9 +55,10 @@ std::string service(AIFeature feature) {
 }
 #endif
 #if defined(__APPLE__)
-std::filesystem::path credentialFilePath() {
-    const std::string p = BrowserSettingsStore::appSupportDir() + "/AICredentials.json";
-    return std::filesystem::path(std::u8string(p.begin(), p.end()));
+std::optional<mac_credentials::Paths> credentialPaths() {
+    const char* overrideDir = std::getenv("SAFARIUM_PROFILE_DIR");
+    return mac_credentials::protectedPaths(BrowserSettingsStore::appSupportDir(),
+                                          overrideDir && *overrideDir);
 }
 #elif defined(_WIN32)
 std::wstring credentialTarget(AIFeature feature,AIProvider provider) {
@@ -70,16 +71,9 @@ const SecretSchema schema={"com.safarium.provider",SECRET_SCHEMA_NONE,
 #endif
 std::optional<std::string> readCredential(AIFeature feature,AIProvider provider) {
 #if defined(__APPLE__)
-    namespace fs=std::filesystem;
-    const auto path=credentialFilePath();
-    std::error_code ec;
-    if(!fs::exists(path,ec))return std::string{};
-    const auto bytes=path.u8string();
-    Json root;
-    if(!Json::loadFile(std::string(bytes.begin(),bytes.end()),root)||!root.isObject())return std::string{};
-    const auto& group=root.get(featureName(feature));
-    if(!group.isObject())return std::string{};
-    return group.get(providerInfo(provider).id).asString();
+    const auto paths = credentialPaths();
+    if (!paths) return {};
+    return mac_credentials::read(*paths, featureName(feature), providerInfo(provider).id);
 #elif defined(_WIN32)
     PCREDENTIALW data=nullptr;
     if(!CredReadW(credentialTarget(feature,provider).c_str(),CRED_TYPE_GENERIC,0,&data))
@@ -98,28 +92,8 @@ std::optional<std::string> readCredential(AIFeature feature,AIProvider provider)
 }
 bool writeCredential(AIFeature feature,AIProvider provider,const std::string& key) {
 #if defined(__APPLE__)
-    namespace fs=std::filesystem;
-    const auto path=credentialFilePath();
-    std::error_code ec;
-    fs::create_directories(path.parent_path(),ec);
-    if(ec)return false;
-    Json root;
-    const auto pathBytes=path.u8string();
-    const std::string pathStr(pathBytes.begin(),pathBytes.end());
-    if(!fs::exists(path,ec)||!Json::loadFile(pathStr,root)||!root.isObject())root=Json::object();
-    auto& group=root[featureName(feature)];
-    if(!group.isObject())group=Json::object();
-    if(key.empty())group.oval.erase(providerInfo(provider).id);
-    else group[providerInfo(provider).id]=key;
-    auto temp=path;temp+=".tmp-"+std::to_string(std::random_device{}());
-    const auto tempBytes=temp.u8string();
-    const std::string tempStr(tempBytes.begin(),tempBytes.end());
-    if(!Json::saveFile(tempStr,root))return false;
-    ::chmod(tempStr.c_str(),0600);
-    fs::rename(temp,path,ec);
-    if(ec){fs::remove(temp,ec);return false;}
-    ::chmod(pathStr.c_str(),0600);
-    return true;
+    const auto paths = credentialPaths();
+    return paths && mac_credentials::write(*paths, featureName(feature), providerInfo(provider).id, key);
 #elif defined(_WIN32)
     auto target=credentialTarget(feature,provider);
     if(key.empty())return CredDeleteW(target.c_str(),CRED_TYPE_GENERIC,0)||GetLastError()==ERROR_NOT_FOUND;

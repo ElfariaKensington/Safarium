@@ -39,4 +39,20 @@ for bundle in "$frameworks"/Safarium\ Helper*.app; do
 done
 safarium_codesign --force --sign "$sign_id" "$app/Contents/MacOS/safarium-ai"
 safarium_codesign --force --sign "$sign_id" --entitlements "$core/Safarium.entitlements" "$app"
+# Only the main browser needs the credential container. Do not grant the
+# entitlement to renderer helpers or the AI command-line client.
+# Team-prefixed macOS groups do not need a provisioning profile.
+if [[ "$sign_id" != "-" ]]; then
+    team_id=$(/usr/bin/codesign -dv --verbose=4 "$app" 2>&1 | sed -n 's/^TeamIdentifier=//p')
+    if [[ ! "$team_id" =~ ^[A-Z0-9]{10}$ ]]; then
+        echo "Could not determine the Safarium signing team for the credential group." >&2
+        exit 1
+    fi
+    main_entitlements=$(mktemp "${TMPDIR:-/tmp}/safarium-main-entitlements.XXXXXX")
+    trap 'rm -f -- "$main_entitlements"' EXIT
+    cp "$core/Safarium.entitlements" "$main_entitlements"
+    /usr/libexec/PlistBuddy -c "Add :com.apple.security.application-groups array" "$main_entitlements"
+    /usr/libexec/PlistBuddy -c "Add :com.apple.security.application-groups:0 string ${team_id}.com.safarium.browser.credentials" "$main_entitlements"
+    safarium_codesign --force --sign "$sign_id" --entitlements "$main_entitlements" "$app"
+fi
 safarium_codesign --verify --strict --deep "$app"
