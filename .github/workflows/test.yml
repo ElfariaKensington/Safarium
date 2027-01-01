@@ -52,7 +52,7 @@ jobs:
 
       - name: Test macOS credential file isolation and migration
         run: |
-          clang++ -std=c++20 -Wall -Wextra -Werror -I SafariumCPP/src SafariumCPP/tests/mac_credentials.cpp -o /tmp/SafariumMacCredentialTests
+          clang++ -std=c++20 -Wall -Wextra -Werror -fobjc-arc -I SafariumCPP/src SafariumCPP/tests/mac_credentials.cpp SafariumCPP/src/mac_credential_store.mm -framework Foundation -framework Security -o /tmp/SafariumMacCredentialTests
           /tmp/SafariumMacCredentialTests
 
       - name: Setup Node.js

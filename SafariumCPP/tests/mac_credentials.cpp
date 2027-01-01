@@ -18,6 +18,11 @@ int main() {
         ~Cleanup() { std::error_code ec; fs::remove_all(dir, ec); }
     } cleanup{dir};
     try {
+        #if defined(__APPLE__)
+        // This standalone test is not entitled; a production path must be
+        // unavailable rather than silently falling back to the given profile.
+        check(!protectedPaths(dir.string(), true), "unentitled process fails closed");
+#endif
         const Paths p{dir / "Credentials" / "AICredentials.json", dir / "legacy.json"};
         const Paths other{dir / "Credentials" / "other-profile.json", {}};
         check(read(p, "Reader", "openAI") == "", "initial key missing");
