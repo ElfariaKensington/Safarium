@@ -1203,7 +1203,10 @@ void SafariumApp::pageMagnify(const InputEvent& event) {
         overviewAnchorDoc_ = ctx.card;
         overviewFullK_ = ctx.fullPage.w / std::max(1.f,ctx.card.w);
         if (update.opening) {
-            if (!overviewAnimating_ && !tabOverviewOpen_) clearOverviewReturnCache();
+            if (!overviewAnimating_ && !tabOverviewOpen_) {
+                clearOverviewReturnCache();
+                overviewOpenedFromBlur_ = activeTabIsStartPage() && !startWallpaper();
+            }
             tabOverviewOpen_ = true;
             ensureOverviewThumbnailsReady();
         } else if (pinchCard_ >= 0 && pinchCard_ < int(bar_.tabs.size()) && !bar_.tabs[pinchCard_].address.empty() &&

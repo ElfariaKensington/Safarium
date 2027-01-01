@@ -1027,6 +1027,11 @@ private:
     bool tabOverviewOpen_ = false;
     bool overviewAnimating_ = false;
     bool overviewWasActive_ = false;
+    bool overviewOpenedFromBlur_ = false;
+    bool overviewFirstStep_ = false;
+    lg::Rect lastUnderlayPunchoutRect_{};
+    uint32_t lastUnderlayBackdropStyle_ = 0;
+    uint32_t lastUnderlayBackdropDark_ = 0;
     uintptr_t nativePreviewWindow_ = 0;
     bool prevHadUnderlayPunchout_ = false;
     bool nativeLiveToolbarActive_ = false;

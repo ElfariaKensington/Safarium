@@ -143,14 +143,6 @@ float criticallyDampedProgress(float elapsed, float duration = 0.35f, float omeg
     return clampf(num / den, 0.0f, 1.0f);
 }
 
-float easeOverviewExp(float u) {
-    u = clampf(u, 0.0f, 1.0f);
-    constexpr float kExp = 3.8f;
-    float raw = 1.0f - std::exp(-kExp * u);
-    float norm = 1.0f - std::exp(-kExp);
-    return clampf(raw / norm, 0.0f, 1.0f);
-}
-
 Vec4 lerpVec4(const Vec4& a, const Vec4& b, float t) {
     return {lerpf(a.x, b.x, t), lerpf(a.y, b.y, t), lerpf(a.z, b.z, t), lerpf(a.w, b.w, t)};
 }
@@ -10033,6 +10025,7 @@ void SafariumApp::startOverviewTransition(bool open, bool snap, std::optional<fl
         clearOverviewReturnCache();
         overviewSearchEdit_.setText("");
         overviewScrollY_ = 0;
+        overviewOpenedFromBlur_ = activeTabIsStartPage() && !startWallpaper();
         ensureOverviewThumbnailsReady();
     }
     if (!open) overviewSearchFocused_ = false;
@@ -10079,6 +10072,8 @@ void SafariumApp::startOverviewTransition(bool open, bool snap, std::optional<fl
     const Rect target = open ? overviewAnchorDoc_ : fullPage;
     if (snap) {
         overviewAnimating_ = interactiveOverview_ = false;
+        overviewFirstStep_ = false;
+        if (!open) overviewOpenedFromBlur_ = false;
         overviewElapsed_ = overviewDuration_;
         overviewKCur_ = open ? 1.f : overviewFullK_;
         overviewStartRect_ = overviewTargetRect_ = overviewZoomRect_ = target;
@@ -10100,9 +10095,10 @@ void SafariumApp::startOverviewTransition(bool open, bool snap, std::optional<fl
     overviewKStart_ = overviewKCur_ = current.w / std::max(1.f,overviewAnchorDoc_.w);
     overviewKTarget_ = target.w / std::max(1.f,overviewAnchorDoc_.w);
     overviewCardProgress_ = clampf((overviewFullK_ - overviewKCur_) / std::max(.001f,overviewFullK_-1),0,1);
-    overviewDuration_ = velocity ? .30f : (open ? .165f : .180f);
+    overviewDuration_ = velocity ? .30f : .22f;
     overviewElapsed_ = 0;
     overviewReleaseVelocity_ = velocity;
+    overviewFirstStep_ = !transitioning && !velocity;
     overviewAnimating_ = true;
     interactiveOverview_ = false;
 }
@@ -10905,7 +10901,11 @@ void SafariumApp::tick(float dt) {
     findBarFocusAnim_.step(dt);
 
     if (overviewAnimating_ && !interactiveOverview_) {
-        overviewElapsed_ += std::clamp(dt,.001f,1.f/30);
+        const float stepDt = overviewFirstStep_
+            ? std::min(std::max(dt, .001f), 1.f / 120.f)
+            : std::clamp(dt, .001f, 1.f / 60.f);
+        overviewFirstStep_ = false;
+        overviewElapsed_ += stepDt;
         const float t = overviewElapsed_, duration = overviewDuration_;
         const bool done = t >= duration;
         float rectP;
@@ -10918,7 +10918,7 @@ void SafariumApp::tick(float dt) {
             };
             rectP = done ? 1.f : progress(t) / progress(duration);
         } else {
-            const float f = done ? 1.f : easeOverviewExp(t/duration);
+            const float f = done ? 1.f : criticallyDampedProgress(t, duration, 24.f);
             const float start = std::max(.2f,overviewKStart_), target = std::max(.2f,overviewKTarget_);
             const float current = std::exp(std::log(start)+(std::log(target)-std::log(start))*f);
             rectP = !done && std::abs(target-start)>.01f ? (current-start)/(target-start) : f;
@@ -10928,6 +10928,8 @@ void SafariumApp::tick(float dt) {
         overviewCardProgress_ = clampf((overviewFullK_-overviewKCur_)/std::max(.001f,overviewFullK_-1),0,1);
         if (done) {
             overviewAnimating_ = false;
+            overviewFirstStep_ = false;
+            if (!tabOverviewOpen_) overviewOpenedFromBlur_ = false;
             pinchCard_ = -1;
             overviewKCur_ = overviewKTarget_;
             overviewZoomRect_ = overviewTargetRect_;
@@ -13952,7 +13954,12 @@ void SafariumApp::drawBackdrop(const ElementContext& ctx, DrawList& out, Rendere
     out.backdrop.sidebarWidth = currentSidebarVisibleW();
 
     const bool overview = tabOverviewOpen_ || overviewAnimating_ || overviewCardProgress_ > 0.002f;
-    const bool showStartBackground = overview || activeTabIsStartPage() ||
+    const int ovSampleIdx = (overviewAnimating_ && pinchCard_ >= 0 && pinchCard_ < int(bar_.tabs.size()))
+        ? pinchCard_ : bar_.selected;
+    const bool ovSampleIsStart = ovSampleIdx >= 0 && ovSampleIdx < int(bar_.tabs.size()) &&
+        bar_.tabs[ovSampleIdx].address.empty();
+    const bool overviewNeedsBlur = overview && (ovSampleIsStart || overviewOpenedFromBlur_);
+    const bool showStartBackground = overviewNeedsBlur || activeTabIsStartPage() ||
         (bar_.selected >= 0 && bar_.selected < int(webTabs_.size()) &&
          webTabs_[bar_.selected].shellCover == WebTabSlot::ShellCover::start);
     const auto wallpaper = showStartBackground ? startWallpaper() : Image{};
@@ -15946,13 +15953,22 @@ void SafariumApp::drawTabOverview(const ElementContext& ctx, DrawList& out, Rend
     float bgAlpha = clampf(p * 3.0f, 0.0f, 1.0f);
     Vec4 ovBg = lerpVec4(Vec4::rgba(0.894f, 0.894f, 0.894f, bgAlpha),
                          Vec4::rgba(0.110f, 0.110f, 0.118f, bgAlpha), dm);
-    // Tint the live backdrop. A solid overview canvas would hide it even with blur enabled.
-    const bool liveBlur = out.backdrop.style == uint32_t(BackdropStyle::BehindWindowBlur);
-    const float tint = ctx.darkMode ? .90f : .48f;
-    ovBg.w = tint * p;
+    // Keep opaque Safari Tab Overview backdrop (#E4E4E4 light / #1C1C1E dark) on web
+    // pages to avoid behind-window blur whitening and window-opacity transition stalls;
+    // preserve translucent blur tinting when transitioning to/from the Start Page.
+    const bool keepWebUnderlay = overviewAnimating_ && tabOverviewOpen_ && !overviewOpenedFromBlur_ &&
+        lastUnderlayPunchoutRect_.w > 0.f && lastUnderlayPunchoutRect_.h > 0.f;
+    const bool liveBlur = !keepWebUnderlay && out.backdrop.style == uint32_t(BackdropStyle::BehindWindowBlur);
+    const float blurTint = overviewOpenedFromBlur_ ? (ctx.darkMode ? .90f : .48f) : 1.0f;
+    const int zoomIdx = (overviewAnimating_ && pinchCard_ >= 0 && pinchCard_ < int(bar_.tabs.size()))
+        ? pinchCard_ : bar_.selected;
+    const bool zoomIsStart = zoomIdx >= 0 && zoomIdx < int(bar_.tabs.size()) && bar_.tabs[zoomIdx].address.empty();
+    ovBg.w = liveBlur ? (zoomIsStart ? blurTint * p : blurTint) : 1.0f;
     // The Swift overview has a separate toolbar backdrop. Painting it in
     // the main UI layer covers the glass surfaces while leaving their icons.
-    out.backdropRects.push_back(makeRectCmd(ctx, {cb.x, 0.f, cb.w, pageTop()}, 0.f, ovBg));
+    if (liveBlur) {
+        out.backdropRects.push_back(makeRectCmd(ctx, {cb.x, 0.f, cb.w, pageTop()}, 0.f, ovBg));
+    }
     out.uiMainRects.push_back(makeRectCmd(ctx, {cb.x, pageTop(), cb.w, vpH_ - pageTop()}, 0.f, ovBg));
 
     float kCur = overviewAnimating_ ? overviewKCur_ : 1.0f;
@@ -16735,6 +16751,10 @@ void SafariumApp::buildDrawList(DrawList& out, Renderer& renderer) {
         bool& prevPunchout;
         uintptr_t previousPreview;
         uintptr_t& currentPreview;
+        Rect& lastPunchout;
+        uint32_t& lastBackdropStyle;
+        uint32_t& lastBackdropDark;
+        bool inOverview;
         ~ScopedMacUnderlaySync() {
             // Also retire the view on frames that skip drawing the toolbar entirely.
             if (previousPreview && previousPreview != currentPreview)
@@ -16744,12 +16764,20 @@ void SafariumApp::buildDrawList(DrawList& out, Renderer& renderer) {
                 hideMacNativeWebUnderlay(winHandle);
             }
             prevPunchout = hasPunchout;
+            if (!inOverview) {
+                lastPunchout = hasPunchout ? dl.underlayPunchoutRect : Rect{};
+                lastBackdropStyle = hasPunchout ? dl.backdrop.style : 0u;
+                lastBackdropDark = hasPunchout ? dl.backdrop.darkMode : 0u;
+            }
         }
     };
     const bool inOverviewNow = tabOverviewOpen_ || overviewAnimating_ || overviewCardProgress_ > 0.002f;
     if (inOverviewNow && !overviewWasActive_) {
         overviewExitCoverFrames_ = 0;
-        if (prevHadUnderlayPunchout_) overviewEnterUnderlayHoldFrames_ = 2;
+        // Opaque web-tab Tab Overview covers the window in Metal on frame 0 and
+        // commits atomically inside LiquidGlass's presentsWithTransaction sync;
+        // holding the underlay an extra frame causes a visible double-image + extra hitch.
+        overviewEnterUnderlayHoldFrames_ = 0;
     } else if (!inOverviewNow && overviewWasActive_) {
         overviewEnterUnderlayHoldFrames_ = 0;
         overviewExitCoverFrames_ = 3;
@@ -16773,7 +16801,8 @@ void SafariumApp::buildDrawList(DrawList& out, Renderer& renderer) {
     ScopedMacUnderlaySync macUnderlayGuard{
         out,
         (auxiliaryWindow_ != AuxiliaryWindow::None || keepPageBehindCover || holdOverviewUnderlay) ? 0 : tabWindowHandle_,
-        prevHadUnderlayPunchout_, std::exchange(nativePreviewWindow_, 0), nativePreviewWindow_};
+        prevHadUnderlayPunchout_, std::exchange(nativePreviewWindow_, 0), nativePreviewWindow_,
+        lastUnderlayPunchoutRect_, lastUnderlayBackdropStyle_, lastUnderlayBackdropDark_, inOverviewNow};
 #endif
     if ((overviewReturn_.slot || overviewReturnSnapshotSlotId_) &&
         !tabOverviewOpen_ && !overviewAnimating_ && overviewExitCoverFrames_ == 0) {
@@ -16995,11 +17024,33 @@ void SafariumApp::buildDrawList(DrawList& out, Renderer& renderer) {
         ? Vec4::rgba(0.110f, 0.110f, 0.118f, 1.0f)
         : Vec4::rgba(0.894f, 0.894f, 0.894f, 1.0f);
 
+    bool keepWebUnderlay = false;
     if (tabOverviewOpen_ || overviewAnimating_ || overviewCardProgress_ > 0.002f) {
-        // Retain the page color near the live viewport, then expose the backdrop
-        // under the overview toolbar as the card shrinks.
-        if (!webFullscreen_ && !sampleIsStart && overviewBlend < 1.f) {
-            const Rect cb = contentBounds();
+        out.backdrop.darkMode = overviewDark ? 1u : 0u;
+        keepWebUnderlay = overviewAnimating_ && tabOverviewOpen_ && !overviewOpenedFromBlur_ &&
+            !sampleIsStart && prevHadUnderlayPunchout_ &&
+            lastUnderlayPunchoutRect_.w > 0.f && lastUnderlayPunchoutRect_.h > 0.f;
+        const bool liveBlur = !keepWebUnderlay && out.backdrop.style == uint32_t(BackdropStyle::BehindWindowBlur);
+        const Rect cb = contentBounds();
+        if (keepWebUnderlay) {
+            // Keep the presented backdrop style, dark flag, and underlay punchout rect
+            // unchanged while opening Tab Overview so CAMetalLayer stays in async 120Hz
+            // presentation without a ~40-60ms Core Animation swapchain stall.
+            // drawTabOverview covers pageTop..vpH opaquely in uiMainRects, and an opaque
+            // toolbar surface below covers 0..pageTop; the underlay hides once settled.
+            out.underlayPunchoutRect = lastUnderlayPunchoutRect_;
+            out.backdrop.style = lastUnderlayBackdropStyle_;
+            out.backdrop.darkMode = lastUnderlayBackdropDark_;
+            const Vec4 topFill = (!webFullscreen_ && overviewBlend < 1.f)
+                ? lerpVec4(rawPageTop, ovBase, overviewBlend)
+                : ovBase;
+            out.backdropRects.push_back(makeRectCmd(ctx, {cb.x, 0.f, cb.w, pageTop()}, 0.f, topFill));
+        } else if (!liveBlur) {
+            const Vec4 topFill = (!webFullscreen_ && !sampleIsStart && overviewBlend < 1.f)
+                ? lerpVec4(rawPageTop, ovBase, overviewBlend)
+                : ovBase;
+            out.backdropRects.push_back(makeRectCmd(ctx, {cb.x, 0.f, cb.w, pageTop()}, 0.f, topFill));
+        } else if (!webFullscreen_ && !sampleIsStart && overviewBlend < 1.f) {
             auto pageColor = rawPageTop;
             pageColor.w *= 1.f - overviewBlend;
             out.backdropRects.push_back(makeRectCmd(ctx, {cb.x, 0.f, cb.w, pageTop()}, 0.f, pageColor));
@@ -17159,7 +17210,14 @@ void SafariumApp::buildDrawList(DrawList& out, Renderer& renderer) {
         hideMacNativeToolbarBackdrop(tabWindowHandle_);
     }
 #endif
-    if (!useNativeLiveToolbar && !webFullscreen_ && overviewBlend < 0.995f) {
+    if (keepWebUnderlay && !webFullscreen_) {
+        const Rect cb = contentBounds();
+        const Vec4 topFill = overviewBlend < 1.f ? lerpVec4(rawPageTop, ovBase, overviewBlend) : ovBase;
+        drawToolbarBackdrop(toolbarCtx, out, {cb.x, 0.f, cb.w, pageTop()}, false, 0.f, topFill, 1.0f,
+                            ToolbarReflection::Disabled);
+        if (rail.w > 0)
+            drawToolbarBackdrop(toolbarCtx, out, rail, false, 0.f, topFill, 1.0f, ToolbarReflection::Disabled);
+    } else if (!useNativeLiveToolbar && !webFullscreen_ && overviewBlend < 0.995f) {
         const Rect cb = contentBounds();
         const float topBarH = toolbarBackdropBottom();
         auto drawChrome = [&](Vec4 tint, float opacity) {

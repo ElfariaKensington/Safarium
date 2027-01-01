@@ -5093,11 +5093,23 @@ static bool exerciseParityRegressions() {
                 if (prev <= .1f) return (std::cerr << "Missing Tab Overview tint\n", 1);
                 app.setTabOverviewOpen(false, true);
                 app.selectTab(1);
-                app.setTabOverviewOpen(true, true);
-                app.tick(1.f / 120.f);
-                prev = overviewTint();
-                if (prev <= 0.f || prev >= 1.f)
-                    return (std::cerr << "Overview from web tab lost live backdrop\n", 1);
+                // Web-tab Tab Overview keeps an opaque backdrop (no behind-window blur
+                // whitening or window-opacity flip stall) during animated open and settled grid.
+                app.setTabOverviewOpen(true, false);
+                for (int frame = 0; frame < 30; ++frame) {
+                    app.tick(1.f / 120.f);
+                    DrawList dl;
+                    app.buildDrawList(dl, renderer);
+                    if (dl.backdrop.style == uint32_t(lg::BackdropStyle::BehindWindowBlur))
+                        return (std::cerr << "Web-tab Tab Overview unexpectedly enabled behind-window blur\n", 1);
+                    float ovAlpha = 0.f;
+                    for (const auto& rc : dl.uiMainRects)
+                        if (rc.w >= 1199.f && rc.h >= 650.f) ovAlpha = rc.fillColor.w;
+                    if (ovAlpha < 0.995f)
+                        return (std::cerr << "Web-tab Tab Overview backdrop whitened/faded during transition: "
+                                          << ovAlpha << "\n", 1);
+                }
+                prev = 1.f;
                 // Click Start Page card (slot 0 in grid):
                 InputEvent cardDown = InputEvent::signal(InputEvent::MouseDown);
                 cardDown.x = 260.f; cardDown.y = 180.f;
