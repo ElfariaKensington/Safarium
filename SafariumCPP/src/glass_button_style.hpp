@@ -1,5 +1,6 @@
 #pragma once
 #include "elements.hpp"
+#include <algorithm>
 #include <vector>
 
 namespace safarium {
@@ -320,48 +321,84 @@ inline void drawGlassButtonFace(const lg::ElementContext& ctx, lg::DrawList& out
     }
 }
 
-// The lifted glass has its own refraction, but its tint comes from the
-// resting tab. Keep any existing private-window or custom tint on landing.
+// Resolve the crystal-glass wash color for a lifted/reordering tab.
+// Matches macOS 27.3 Safari: low-opacity translucent fill (~0.36 light, ~0.28 dark)
+// so underlying tab icons and text refract visibly through the lifted lens.
+inline lg::Vec4 draggedTabWashColor(const lg::ElementContext& ctx, lg::Vec4 restingColor, float amount = 1.f) {
+    lg::Vec4 base = restingColor;
+    if (ctx.darkMode) {
+        if (base.w <= 0.f) {
+            base = lg::Vec4::hex(0x2c2c2e, 1.f);
+        } else {
+            const float luma = 0.2126f * base.x + 0.7152f * base.y + 0.0722f * base.z;
+            if (luma > 0.45f) {
+                if (base.w < 0.45f) {
+                    const auto charcoal = lg::Vec4::hex(0x17191a);
+                    const float a = lg::clampf(base.w, 0.f, 1.f);
+                    base.x = lg::lerpf(charcoal.x, base.x, a);
+                    base.y = lg::lerpf(charcoal.y, base.y, a);
+                    base.z = lg::lerpf(charcoal.z, base.z, a);
+                } else {
+                    base = lg::Vec4::hex(0x2c2c2e, 1.f);
+                }
+            }
+        }
+        base.w = 0.28f * lg::clampf(amount, 0.f, 1.f);
+        return base;
+    }
+    if (base.w <= 0.f) {
+        base = lg::Vec4::hex(0xffffff, 1.f);
+    } else {
+        // Keep light neutral tabs crisp luminous white while preserving subtle
+        // color hints on chromatic or private-tinted tabs.
+        const float chroma = std::max({base.x, base.y, base.z}) - std::min({base.x, base.y, base.z});
+        if (chroma < 0.08f) base = lg::Vec4::hex(0xffffff, 1.f);
+    }
+    base.w = 0.36f * lg::clampf(amount, 0.f, 1.f);
+    return base;
+}
+
+// Smoothly blend the landing tab pill back into its resting glass material.
 inline void tintDraggedTab(const lg::ElementContext& ctx, lg::GlassCmdGPU& glass, float amount,
                            lg::Vec4 restingColor) {
     if (amount <= 0.f) return;
-    if (restingColor.w <= 0.f) restingColor = glass.fillColor;
-    if (ctx.darkMode) {
-        // Dark-mode webpage pills and fallback glass buttons use high-RGB, low-alpha
-        // lifts (e.g. #d1d1cb @ 0.16 or #ffffff @ 0.095) over a dark base, and a
-        // stale light-tab color can arrive when dragging an inactive dark tab.
-        // Never allow a light/white tint on a dark-mode tab.
-        const float luma = 0.2126f * restingColor.x + 0.7152f * restingColor.y + 0.0722f * restingColor.z;
-        if (luma > 0.45f) {
-            if (restingColor.w < 0.45f) {
-                const auto base = lg::Vec4::hex(0x17191a);
-                const float a = lg::clampf(restingColor.w, 0.f, 1.f);
-                restingColor.x = lg::lerpf(base.x, restingColor.x, a);
-                restingColor.y = lg::lerpf(base.y, restingColor.y, a);
-                restingColor.z = lg::lerpf(base.z, restingColor.z, a);
-            } else {
-                restingColor = lg::Vec4::hex(0x3a3a3e, .28f);
-            }
-        }
-    }
-    const float alpha = .85f * amount;
-    restingColor.w = glass.tintColor.w + (1.f - glass.tintColor.w) * alpha;
-    glass.tintColor = restingColor;
+    auto wash = draggedTabWashColor(ctx, restingColor, amount);
+    wash.w = glass.tintColor.w + (1.f - glass.tintColor.w) * wash.w;
+    glass.tintColor = wash;
 }
 
-// Horizontal tabs sample the neighboring artwork through the lifted glass.
-// Soften that backdrop while keeping the lifted label sharp above it.
+// Match live macOS 27.3 Safari dragged-tab Liquid Glass:
+// Crystal LensKnob optical path with 360-degree meniscus edge refraction,
+// Cauchy RGB spectral dispersion, subtle ~1.5pt softness, luminous translucent
+// wash (~0.36 light / ~0.28 dark), crisp specular rim, and soft elevation shadow.
 inline void drawReorderingTabGlass(const lg::ElementContext& ctx, lg::DrawList& out, lg::Rect card,
                                    float tintAmount = 0.f, lg::Vec4 restingColor = {}) {
     if (card.w <= 0 || card.h <= 0) return;
-    drawGlassButtonFace(ctx, out, card, {}, true);
-    auto& glass = out.glassOverlay.back();
-    tintDraggedTab(ctx, glass, tintAmount, restingColor);
-    // Crossfade the button's white fill into the tint instead of stacking both.
-    glass.fillColor.w *= 1.f - tintAmount;
-    glass.refractionAmount = 26.f * ctx.optRefract;
-    glass.refractionHeight = .5f * card.h * ctx.optBevel;
-    glass.blurMix = lg::clampf(lg::lerpf(.14f, .43f, tintAmount) * ctx.optBlur, 0.f, 1.f);
+    const float lift = lg::clampf(tintAmount, 0.f, 1.f);
+    const float radius = card.h * 0.5f;
+    auto glass = lg::makeGlassCmd(ctx, card, radius, lg::GlassVariant::LensKnob);
+    // Use uniform 360-degree perimeter meniscus refraction (top, bottom, left, right caps)
+    // so icons and text behind the dragged pill wrap into both horizontal rims and side caps.
+    glass.lensContentScale = 0.f;
+    glass.lensAxisScale = 0.f;
+    const float ramp = lg::lerpf(0.65f, 1.f, lift);
+    glass.refractionAmount = 14.5f * ramp * ctx.optRefract;
+    glass.refractionHeight = 7.0f * ctx.optBevel;
+    glass.blurMix = 0.f;
+    glass.lensSoftness = 1.55f * ctx.optBlur;
+    glass.dispersion = 0.9f * ramp;
+    glass.saturation = ctx.darkMode ? 1.12f : 1.06f;
+    glass.rimHighlightAmount = (ctx.darkMode ? 0.48f : 0.44f) * ctx.optRim;
+    glass.shadowOffsetY = 2.5f * ramp;
+    glass.shadowBlur = 6.5f * ramp;
+    glass.shadowAlpha = (ctx.darkMode ? 0.30f : 0.028f) * ramp * ctx.optShadow;
+    glass.fillColor = draggedTabWashColor(ctx, restingColor, lg::lerpf(0.80f, 1.f, lift));
+    glass.tintColor = {};
+    glass.hoverAmount = 0.f;
+    glass.pressAmount = 0.f;
+    glass.hdrHoverShine = 0.f;
+    glass.hdrPressShine = 0.f;
+    out.glassOverlay.push_back(glass);
 }
 
 inline void drawGlassCapsuleButton(const lg::ElementContext& ctx, lg::DrawList& out, lg::Rect r,

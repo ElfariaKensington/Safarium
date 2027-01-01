@@ -3560,13 +3560,20 @@ class SXHelperApp : public CefApp,
           function hasUnclippedVisualBox(cs) {
             if (!cs) return false;
             if (cs.display === 'none' || cs.visibility === 'hidden' || cs.visibility === 'collapse') return false;
-            if (parseFloat(cs.opacity || '1') < 0.85) return false;
+            if (parseFloat(cs.opacity || '1') < 0.5) return false;
             if (cs.clipPath && cs.clipPath !== 'none') return false;
             if ((cs.maskImage && cs.maskImage !== 'none') || (cs.webkitMaskImage && cs.webkitMaskImage !== 'none')) return false;
             if (cs.clip && cs.clip !== 'auto') return false;
             if (cs.mixBlendMode && cs.mixBlendMode !== 'normal') return false;
-            if (cs.filter && /opacity\s*\(\s*0(?:\.[0-7]\d*)?\s*\)/i.test(cs.filter)) return false;
+            if (cs.filter && /opacity\s*\(\s*0(?:\.[0-4]\d*)?\s*\)/i.test(cs.filter)) return false;
             return true;
+          }
+
+          function hasBackdropFilter(cs) {
+            if (!cs) return false;
+            const bf = cs.backdropFilter;
+            const wbf = cs.webkitBackdropFilter;
+            return (!!bf && bf !== 'none') || (!!wbf && wbf !== 'none');
           }
 
           function hasSquareTopCorners(cs) {
@@ -3596,7 +3603,7 @@ class SXHelperApp : public CefApp,
           // fields, badges and thin progress bars do not own the inset.
           function crossesTopEdge(rect, vw, barTop) {
             return rect.width >= .9 * (vw - 8) && rect.left <= vw / 2 && rect.right >= vw / 2 &&
-                   rect.height > 10 && rect.top <= barTop + 4 && rect.bottom > barTop + 4;
+                   rect.height >= 8 && rect.top <= barTop + 3 && rect.bottom > barTop + 4;
           }
 
           function isActuallyStickyToViewportTop(node, rect, vw, vh, barTop) {
@@ -3683,21 +3690,73 @@ class SXHelperApp : public CefApp,
             return true;
           }
 
-          // The color extended above a page and the page's ability to
-          // occlude scroll updates are independent. In particular a frosted
-          // layer can supply a solid inset while remaining translucent below.
+          // Extract the top-edge color of a uniform vertical linear-gradient
+          // (Safari tints vertical gradients like linear-gradient(180deg, #a, #b)
+          // to their top stop, while rejecting horizontal/angled/radial gradients).
+          function verticalGradientTopRGB(bgImg) {
+            if (!bgImg || bgImg === 'none') return null;
+            const s = bgImg.trim();
+            if (!/^linear-gradient\(/i.test(s) || !s.endsWith(')')) return null;
+            // Reject multiple comma-separated background layers.
+            let depth = 0;
+            for (let i = 0; i < s.length; ++i) {
+              const ch = s[i];
+              if (ch === '(') depth++;
+              else if (ch === ')') depth--;
+              else if (ch === ',' && depth === 0) return null;
+            }
+            const inner = s.slice(s.indexOf('(') + 1, -1).trim();
+            const parts = [];
+            let cur = '';
+            depth = 0;
+            for (let i = 0; i < inner.length; ++i) {
+              const ch = inner[i];
+              if (ch === '(') depth++;
+              else if (ch === ')') depth--;
+              if (ch === ',' && depth === 0) { parts.push(cur.trim()); cur = ''; }
+              else cur += ch;
+            }
+            if (cur.trim()) parts.push(cur.trim());
+            if (parts.length < 2) return null;
+            let stopIdx = 0;
+            const first = parts[0].toLowerCase();
+            if (first.startsWith('to ') || /^-?[\d.]+(?:deg|grad|rad|turn)$/.test(first)) {
+              if (first !== 'to bottom' && first !== '180deg' && first !== '0.5turn' && first !== '200grad') return null;
+              stopIdx = 1;
+            }
+            if (stopIdx >= parts.length) return null;
+            // Strip trailing stop position (e.g. "0%" or "10px").
+            let colorToken = parts[stopIdx].trim();
+            if (/\btransparent\b/i.test(colorToken)) return null;
+            const parenEnd = colorToken.lastIndexOf(')');
+            if (parenEnd >= 0) colorToken = colorToken.slice(0, parenEnd + 1);
+            else colorToken = colorToken.split(/\s+/)[0];
+            return parseBgRGBA(colorToken);
+          }
+
+          // Match WebKit LocalFrameView::fixedContainerEdges / PageColorSampler:
+          // any backdrop-filter (even with opaque background) treats the bar as
+          // non-uniform and falls back to the page background.
           function edgePaint(el, vw, barTop, depth = 0) {
             if (!el || depth > 5) return null;
             const cs = getComputedStyle(el);
             if (!hasUnclippedVisualBox(cs)) return null;
+            if (hasBackdropFilter(cs)) return null;
             const rect = el.getBoundingClientRect();
             const covers = rect.left <= 1.5 && rect.right >= vw - 1.5 &&
                 rect.top <= barTop + 1.5 && rect.bottom >= barTop + 26 &&
                 parseFloat(cs.opacity) >= .98 && hasSquareTopCorners(cs);
             function paint(style) {
+              if (hasBackdropFilter(style)) return null;
               if (!hasFullEdgeBackgroundBox(style)) return null;
               if (style.backgroundImage !== 'none') {
-                // Without a uniform color, extend the page canvas. Never
+                const topRgb = verticalGradientTopRGB(style.backgroundImage);
+                if (topRgb && topRgb[3] >= .1) {
+                  const opaque = covers && isOpaqueGradientImage(style.backgroundImage);
+                  if (topRgb[3] >= .75) topRgb[3] = 1;
+                  return { source: el, rgb: topRgb, opaque };
+                }
+                // Without a uniform top edge, extend the page canvas. Never
                 // sample a moving video through a patterned layer.
                 return isOpaqueGradientImage(style.backgroundImage) ? { source: el, rgb: null, opaque: covers } : null;
               }
@@ -3959,9 +4018,11 @@ class SXHelperApp : public CefApp,
                 if (!bgRGB) {
                   let csRoot = null;
                   try { csRoot = document.documentElement ? window.getComputedStyle(document.documentElement) : null; } catch (_) {}
-                  const isDarkScheme = csRoot && typeof csRoot.colorScheme === 'string' &&
-                      csRoot.colorScheme.indexOf('dark') !== -1 && csRoot.colorScheme.indexOf('light') === -1;
-                  bgRGB = isDarkScheme ? [18, 18, 18, 1] : [255, 255, 255, 1];
+                  const scheme = (csRoot && typeof csRoot.colorScheme === 'string') ? csRoot.colorScheme : '';
+                  const darkOnly = scheme.indexOf('dark') !== -1 && scheme.indexOf('light') === -1;
+                  const darkPref = scheme.indexOf('dark') !== -1 && window.matchMedia &&
+                      window.matchMedia('(prefers-color-scheme: dark)').matches;
+                  bgRGB = (darkOnly || darkPref) ? [18, 18, 18, 1] : [255, 255, 255, 1];
                 }
                 if (bgRGB) {
                   const bgKey = bgRGB[0] + ',' + bgRGB[1] + ',' + bgRGB[2];

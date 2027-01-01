@@ -1764,6 +1764,8 @@ private:
     void drawBackdrop(const lg::ElementContext& ctx, lg::DrawList& out, lg::Renderer& renderer);
     void drawStartPage(const lg::ElementContext& ctx, lg::DrawList& out, lg::Renderer& renderer, const lg::ThemeColors& tc, float startReveal);
     void drawHistoryPage(const lg::ElementContext& ctx, lg::DrawList& out, lg::Renderer& renderer, const lg::ThemeColors& tc);
+    lg::Vec4 systemAccentColor() const;
+    safarium::ToolbarTintDecision resolveWebToolbarTint(const WebTabSlot& slot, lg::Vec4 fallbackBg) const;
     std::optional<bool> fixedToolbarAppearance(const WebTabSlot& slot) const;
     void drawWebView(const lg::ElementContext& ctx, lg::DrawList& out, std::optional<lg::Vec4>& topColor);
     void drawSidebar(const lg::ElementContext& ctx, lg::DrawList& out, lg::Renderer& renderer, const lg::ThemeColors& tc);

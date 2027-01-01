@@ -1,6 +1,7 @@
 #pragma once
 
 #include "renderer.hpp"
+#include "toolbar_tint.hpp"
 #include <algorithm>
 #include <cmath>
 #include <optional>
@@ -74,13 +75,10 @@ public:
         const float decay = snap ? 0.f : std::exp(-deltaTime / tau);
         // Video and text crossing the top edge often straddle the ink
         // threshold. Require a small change past it before switching back.
-        auto linear = [](float v) {
-            return v <= .04045f ? v / 12.92f : std::pow((v + .055f) / 1.055f, 2.4f);
-        };
         auto useDarkAppearance = [&](Color value) {
             if (fixedAppearance) return *fixedAppearance;
-            const float luma = .2126f * linear(value.x) + .7152f * linear(value.y) + .0722f * linear(value.z);
-            return luma < (snap ? .18f : dark_ ? .22f : .145f);
+            const float threshold = snap ? .50f : (dark_ ? .55f : .45f);
+            return toolbarUsesDarkAppearance(value, threshold);
         };
         const Color fill = tint(top, useDarkAppearance(top));
 

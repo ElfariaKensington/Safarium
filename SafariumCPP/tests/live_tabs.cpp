@@ -5804,6 +5804,45 @@ html, body { margin: 0; padding: 0; background: #ffffff; font-family: system-ui,
     return rc == 0;
 }
 
+static int exerciseDraggedTabGlass(SafariumApp& app, Renderer& renderer, const fs::path& outDir) {
+    fs::create_directories(outDir);
+    auto captureScene = [&](bool dark, const char* name) {
+        DrawList dl;
+        ElementContext ctx{};
+        ctx.vpW = 1200.f;
+        ctx.vpH = 800.f;
+        ctx.darkMode = dark;
+        ctx.windowActive = true;
+        ctx.displayHeadroom = 1.f;
+        // Toolbar background + Safari compact tab track
+        const Vec4 bg = dark ? Vec4::hex(0x0f0f0f, 1.f) : Vec4::hex(0xffffff, 1.f);
+        dl.backdropRects.push_back(makeRectCmd(ctx, {0, 0, 1200, 800}, 0, bg));
+        // Blue navbar strip below toolbar (y=52..108) matching ipsw.me
+        dl.backdropRects.push_back(makeRectCmd(ctx, {0, 52, 1200, 56}, 0, Vec4::hex(0x0077f0, 1.f)));
+        const lg::Rect track{220, 8, 560, 36};
+        const Vec4 trackBg = dark ? Vec4::hex(0x28282a, 1.f) : Vec4::hex(0xe8e8e8, 1.f);
+        dl.uiMainRects.push_back(makeRectCmd(ctx, track, 18.f, trackBg));
+        // Neighbor tab (YouTube Music) with bright red circle icon + white play dot + title
+        const float cy = track.center().y;
+        dl.uiMainRects.push_back(makeRectCmd(ctx, {555, cy - 8.f, 16, 16}, 8.f, Vec4::hex(0xff0033, 1.f)));
+        dl.uiMainRects.push_back(makeRectCmd(ctx, {560.5f, cy - 3.f, 6, 6}, 3.f, Vec4::hex(0xffffff, 1.f)));
+        putTextCmd(ctx, dl, "YouTube Music", 577, cy - 0.5f, 13.f, FontWeight::Regular,
+                   dark ? Vec4::hex(0xffffff, .92f) : Vec4::hex(0x1d1d1f, .92f), 0, 1);
+        // Dragged ipsw.me tab card overlapping the YouTube Music icon and "You"
+        const lg::Rect card{330, 10.5f, 260, 31.f};
+        safarium::drawReorderingTabGlass(ctx, dl, card, 1.f,
+                                         dark ? Vec4::hex(0x2c2c2e, 1.f) : Vec4::hex(0xffffff, 1.f));
+        // Sharp lifted tab contents (blue icon + "ipsw.me" + reload icon) in overlay tier
+        dl.uiOverlayRects.push_back(makeRectCmd(ctx, {428, cy - 6.f, 10, 12}, 2.f, Vec4::hex(0x007aff, 1.f)));
+        putTextCmd(ctx, dl, "ipsw.me", 445, cy - 0.5f, 13.f, FontWeight::Regular,
+                   dark ? Vec4::hex(0xffffff, .96f) : Vec4::hex(0x1d1d1f, .96f), 0, 2);
+        const auto p = outDir / name;
+        return renderer.captureNextFrameToPNG(p.string()) && renderer.renderImmediate(dl, true);
+    };
+    if (!captureScene(false, "drag_light.png") || !captureScene(true, "drag_dark.png")) return 1;
+    return 0;
+}
+
 static int exerciseGlassReflection(SafariumApp& app, const fs::path& page, Renderer& renderer, const fs::path& shotDir) {
     fs::create_directories(shotDir);
     auto fail = [](const char* msg) { std::cerr << "[GlassReflTest] FAIL: " << msg << '\n'; return 1; };
@@ -8172,14 +8211,16 @@ body{margin:0;height:3000px;background:white}
 nav{position:sticky;top:0;margin-top:600px}
 </style><div class="hero"></div><nav></nav>)HTML";
             app.navigateActiveTab("file://" + article.string());
-            if (!until("ToolbarArticle") || !waitToolbarPolarity(true, "article-origin.png"))
-                return fail("Article did not start with a dark masthead");
+            // Match Safari 27.3: static non-fixed top banners never tint the toolbar;
+            // the toolbar matches the white body canvas until the sticky nav docks.
+            if (!until("ToolbarArticle") || !waitToolbarPolarity(false, "article-origin.png"))
+                return fail("Static dark masthead unexpectedly tinted the white-body toolbar");
             app.executeActiveTabJs("scrollTo(0,360)");
             if (!waitToolbarPolarity(false, "article-body.png"))
-                return fail("Toolbar kept light controls over a white article");
+                return fail("Toolbar kept dark controls over a white article");
             app.executeActiveTabJs("scrollTo(0,960)");
             if (!waitToolbarPolarity(true, "article-nav.png"))
-                return fail("Toolbar kept dark controls over a pinned dark navigation bar");
+                return fail("Toolbar kept light controls over a pinned dark navigation bar");
             if (nativeTint().blurred || nativeTint().alpha < .99f)
                 return fail("A distinct pinned masthead exposed the scrolling canvas");
             // On a scripted reversal, WebKit keeps the previous dark fill
@@ -8194,53 +8235,59 @@ nav{position:sticky;top:0;margin-top:600px}
             if (!waitToolbarPolarity(false, "article-removed.png") || !nativeTint().blurred)
                 return fail("Removing the navigation did not expose the white article");
             app.executeActiveTabJs("scrollTo(0,0)");
-            if (!waitToolbarPolarity(true, "article-return.png"))
-                return fail("Toolbar did not restore the masthead colors at the top");
+            if (!waitToolbarPolarity(false, "article-return.png"))
+                return fail("Toolbar did not stay on white body canvas over static masthead at origin");
 
-            // A photo-like edge has no solid DOM color. Let a white article
-            // capture arrive before flinging back past the top of the page.
-            app.executeActiveTabJs("document.querySelector('.hero').style.background="
-                                   "'linear-gradient(90deg,#102030,#304050)'");
-            const auto& articleSlot = app.activeWebSlotForTesting();
-            for (int i = 0; i < 100; ++i) {
-                draw();
-                if (!articleSlot.hasDomEdgeColor && !articleSlot.hasDomFixedHeader &&
-                    chrome.x < .2f && chrome.z > .22f && articleSlot.darkPage) break;
-                if (i == 99) return fail("Missing sampled masthead before overscroll");
-            }
-            app.executeActiveTabJs("scrollTo(0,360)");
-            if (!waitToolbarPolarity(false, "article-canvas.png"))
-                return fail("Missing article canvas before overscroll");
-            // Change the offscreen image. A permanently frozen tint would
-            // survive the bounce but miss the new blue channel at rest.
-            app.executeActiveTabJs("document.querySelector('.hero').style.background="
-                                   "'linear-gradient(90deg,#103060,#305080)'");
-            for (int i = 0; i < 100; ++i) {
-                draw();
-                auto surface = articleSlot.frame.nativeSurface();
-                if (surface && macCaptureViewport(*surface).y > 300) break;
-                if (i == 99) return fail("Missing scrolled article capture");
-            }
-            gesture(InputEvent::Scroll, ScrollPhase::Began, 0, 40);
-            gesture(InputEvent::Scroll, ScrollPhase::Changed, 0, 180);
-            gesture(InputEvent::Scroll, ScrollPhase::Ended, 0);
-            gesture(InputEvent::Scroll, ScrollPhase::MomentumBegan, 0, 240);
-            for (int i = 0; i < 90; ++i) {
-                if (i < 6) gesture(InputEvent::Scroll, ScrollPhase::MomentumChanged, 0, 42);
-                else if (i == 6) gesture(InputEvent::Scroll, ScrollPhase::MomentumEnded, 0);
-                else draw();
-                if (articleSlot.viewport.y > .5f) {
-                    if (i > 20) return fail("Momentum did not reach the masthead");
-                    continue;
+            // Safari 27.3 live DOM tinting & ink polarity matrix:
+            // - Accent-colliding #0077f0 fixed bar (ipsw.me) falls back to white body with black ink.
+            // - Non-colliding #0066cc and #00a854 fixed bars tint with white ink (sRGB luma <= 0.50).
+            // - Light chromatic #f57c00 fixed bar tints with black ink (sRGB luma > 0.50).
+            // - backdrop-filter on a fixed bar suppresses tinting and keeps body canvas.
+            // - Horizontal gradient suppresses tinting; vertical gradient tints to top stop.
+            struct SafariTintCase {
+                const char* tag;
+                const char* navCss;
+                bool expectDark;
+                int minR, maxR, minB, maxB;
+            };
+            constexpr SafariTintCase safariCases[] = {
+                {"ipsw-blue",   "background:#0077f0",                                    false, 240, 255, 240, 255},
+                {"med-blue",    "background:#0066cc",                                    true,    0,  20, 180, 220},
+                {"green-bar",   "background:#00a854",                                    true,    0,  20,  65, 105},
+                {"orange-bar",  "background:#f57c00",                                    false, 220, 255,   0,  25},
+                {"backdrop-bf", "background:rgba(18,52,86,.9);backdrop-filter:blur(24px)", false, 240, 255, 240, 255},
+                {"v-gradient",  "background:linear-gradient(180deg,#123456,#0a1f33)",    true,   10,  35,  70, 105},
+                {"h-gradient",  "background:linear-gradient(90deg,#0066cc,#e02424)",     false, 240, 255, 240, 255},
+            };
+            const auto safariPage = dir / "safari_tint_cases.html";
+            std::ofstream(safariPage) << R"HTML(<!doctype html><title>SafariTint</title>
+<style>body{margin:0;height:2000px;background:#fff}nav{position:fixed;inset:0 0 auto;height:56px}</style><nav></nav>)HTML";
+            app.navigateActiveTab("file://" + safariPage.string());
+            if (!until("SafariTint")) return fail("SafariTint page did not load");
+            for (const auto& tc : safariCases) {
+                app.executeActiveTabJs(std::string("(()=>{const n=document.querySelector('nav');const next=n.cloneNode(false);next.style.cssText='") +
+                                       tc.navCss + "';n.replaceWith(next);})()");
+                bool matched = false;
+                for (int i = 0; i < 120; ++i) {
+                    drawFrame();
+                    const auto tint = nativeTint();
+                    const int r = int(std::lround(tint.r * 255.f));
+                    const int b = int(std::lround(tint.b * 255.f));
+                    if (app.activeWebSlotForTesting().darkPage == tc.expectDark &&
+                        r >= tc.minR && r <= tc.maxR && b >= tc.minB && b <= tc.maxB) {
+                        matched = true;
+                        break;
+                    }
                 }
-                if (!articleSlot.darkPage || chrome.x > .25f || chrome.z < .2f) {
-                    std::cerr << "Frame " << i << " tint=" << chrome.x << "," << chrome.y << "," << chrome.z
-                              << " edge=" << articleSlot.hasDomEdgeColor << " dark=" << articleSlot.darkPage << '\n';
-                    return fail("Overscroll replaced the sampled masthead with the article canvas");
+                if (!matched) {
+                    const auto tint = nativeTint();
+                    std::cerr << "SafariTint mismatch tag=" << tc.tag
+                              << " dark=" << app.activeWebSlotForTesting().darkPage
+                              << " expectDark=" << tc.expectDark
+                              << " rgb=(" << int(tint.r * 255) << "," << int(tint.g * 255) << "," << int(tint.b * 255) << ")\n";
+                    return fail("Live Safari toolbar tint rule failed");
                 }
             }
-            if (chrome.z < .36f)
-                return fail("Toolbar ignored a new masthead after overscroll");
 
             const auto respPage = dir / "r4_native_responsive.html";
             std::ofstream(respPage) << R"HTML(<!doctype html><title>ZoomRespNative</title>
@@ -8294,9 +8341,9 @@ header{position:fixed;inset:0 0 auto;height:56px;background:#ffffff}
             // A moving two-color band distinguishes real page rows from a single sampled tint.
             const auto bandPage = dir / "r4_pinch_bands.html";
             std::ofstream(bandPage) << R"HTML(<!doctype html><title>PinchBands</title>
-<style>*{margin:0;padding:0}html,body{background:#111;height:3000px}
-body{background:linear-gradient(to right,#ad1010 50%,#1010ad 50%)}.top{height:96px;background:white}
-.dark{background:linear-gradient(to right,#ffbaba 50%,#babaff 50%)}.dark .top{background:#111}</style>
+<style>*{margin:0;padding:0}html,body{height:3000px}
+body{background-color:white;background-image:linear-gradient(to right,#ad1010 50%,#1010ad 50%)}.top{height:96px;background:white}
+.dark{background-color:#111;background-image:linear-gradient(to right,#ffbaba 50%,#babaff 50%)}.dark .top{background:#111}</style>
 <div class="top"></div>)HTML";
             app.navigateActiveTab("file://" + bandPage.string());
             if (!until("PinchBands")) return fail("pinch bands page did not load");
@@ -8532,7 +8579,7 @@ body{background:linear-gradient(to right,#ad1010 50%,#1010ad 50%)}.top{height:96
             let mast = document.querySelector('header');
             mast.style.cssText='position:fixed;inset:0 0 auto;height:56px;background:transparent;z-index:2';
             const backing = document.createElement('div');
-            backing.style.cssText='position:absolute;inset:0;background:rgba(255,255,255,.9);backdrop-filter:blur(48px)';
+            backing.style.cssText='position:absolute;inset:0;background:rgba(255,255,255,.9)';
             mast.append(backing);
             mast.insertAdjacentHTML('beforeend','<div style="position:relative;height:100%"><input style="margin-top:8px"></div>');
             scrollTo(0,260);
@@ -8550,7 +8597,7 @@ body{background:linear-gradient(to right,#ad1010 50%,#1010ad 50%)}.top{height:96
                     (sibling ? tint.r < .1f : tint.r > .98f);
                 settled = matches ? settled + 1 : 0;
             }
-            if (settled < 20) return fail("Separate frosted video header exposed the scrolling player");
+            if (settled < 20) return fail("Separate translucent video header exposed the scrolling player");
             if (!macWatchingNativePaintsForTesting(*slot.tab))
                 return fail("Translucent video header did not resume compositor updates");
             if (sibling) break;
@@ -8569,7 +8616,8 @@ body{background:linear-gradient(to right,#ad1010 50%,#1010ad 50%)}.top{height:96
                 {"width:75%;margin:auto", false},
                 {"border-radius:15px", true},
                 {"top:12px", false},
-                {"background:rgba(18,52,86,.9);backdrop-filter:blur(48px)", true},
+                {"background:rgba(18,52,86,.9)", true},
+                {"background:rgba(18,52,86,.9);backdrop-filter:blur(48px)", false},
                 {"display:none", false},
                 {"display:block", true},
             };
@@ -13775,6 +13823,8 @@ int main(int argc, char** argv) {
             if (native) return exerciseNativeGestures(app, renderer, dir);
             if (std::getenv("SAFARIUM_TEST_TRANSITIONS")) return exercisePageTransitions(app, renderer, dir);
             if (devToolsOnly) return exerciseDevTools(app, page, renderer);
+            if (const char* dragDir = std::getenv("SAFARIUM_TEST_DRAG_GLASS_DIR"))
+                return exerciseDraggedTabGlass(app, renderer, dragDir);
             if (const char* glassDir = std::getenv("SAFARIUM_TEST_GLASS_REFLECTION_DIR"))
                 return exerciseGlassReflection(app, page, renderer, glassDir);
             if (const char* zoomDir = std::getenv("SAFARIUM_TEST_ZOOM_SCROLL_DIR"))

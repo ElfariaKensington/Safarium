@@ -366,7 +366,7 @@ int main(int argc, char** argv) {
         sample(0, .6f);
         for (int i = 1; i <= 40; ++i) {
             video.beginDocument(1);
-            sample(i * .05f, i % 2 ? .44f : .49f);
+            sample(i * .05f, i % 2 ? .47f : .52f);
             check(!video.dark() && video.fill().w < .82f, "Small video luminance changes preserve toolbar contrast");
         }
         check(sample(3.f, 0.f) > .25f, "A paint arriving after idle still fades");
@@ -377,6 +377,82 @@ int main(int argc, char** argv) {
         const float at60 = transition(60), at120 = transition(120);
         check(at60 > .1f && at60 < .3f && std::abs(at60 - at120) < .0001f,
               "Default reflection timing is independent of display refresh rate");
+
+        // Safari 27.3 toolbar ink polarity & accent-collision tint rules.
+        using safarium::toolbarUsesDarkAppearance;
+        using safarium::toolbarTintCollidesWithAccent;
+        using safarium::resolveSafariToolbarTint;
+        using safarium::ToolbarTintInput;
+        for (uint32_t darkHex : {0x787878u, 0x0077f0u, 0x0066ccu, 0x00a854u, 0xe02424u, 0x7700f0u, 0x1d1d1fu})
+            check(toolbarUsesDarkAppearance(Vec4::hex(darkHex)), "Dark/mid-chroma toolbar color uses white ink");
+        for (uint32_t lightHex : {0x828282u, 0x3399ffu, 0x55aaffu, 0xff6600u, 0xf57c00u, 0xffd400u, 0xf5f5f7u, 0xffffffu})
+            check(!toolbarUsesDarkAppearance(Vec4::hex(lightHex)), "Light toolbar color uses black ink");
+
+        const Vec4 blueAccent = Vec4::hex(0x007aff);
+        for (uint32_t dropHex : {0x007affu, 0x0088ffu, 0x0077f0u, 0x0070eeu, 0x006ce0u,
+                                 0x1a73e8u, 0x0099ffu, 0x00aaffu, 0x00bbffu, 0x3399ffu, 0x4499ffu})
+            check(toolbarTintCollidesWithAccent(Vec4::hex(dropHex), blueAccent),
+                  "Safari suppresses tints colliding with macOS Blue accent");
+        for (uint32_t keepHex : {0x0066ccu, 0x55aaffu, 0x66a3ffu, 0x0055aau, 0x003399u, 0x00b8d4u,
+                                 0x008080u, 0x7700f0u, 0xff0000u, 0x00a854u, 0xff6600u, 0x808080u})
+            check(!toolbarTintCollidesWithAccent(Vec4::hex(keepHex), blueAccent),
+                  "Safari keeps non-colliding toolbar tints");
+        check(!toolbarTintCollidesWithAccent(Vec4::hex(0x0077f0), Vec4::hex(0x8e8e93)),
+              "Graphite system accent does not suppress chromatic tints");
+
+        // ipsw.me: fixed #0077f0 navbar on white body drops to white toolbar with black ink.
+        {
+            ToolbarTintInput ipsw{};
+            ipsw.hasPageBackground = true;
+            ipsw.pageBackground = Vec4::hex(0xffffff);
+            ipsw.hasFixedHeader = true;
+            ipsw.fixedHeaderColor = Vec4::hex(0x0077f0, 1.f);
+            const auto d = resolveSafariToolbarTint(ipsw);
+            check(!d.usesFixedHeader && !d.darkAppearance && d.color.x > .99f && d.color.y > .99f && d.color.z > .99f,
+                  "ipsw.me colliding fixed blue bar falls back to white body with black ink");
+        }
+        // Solid colliding body color falls back to neutral system appearance.
+        {
+            ToolbarTintInput blueBody{};
+            blueBody.hasPageBackground = true;
+            blueBody.pageBackground = Vec4::hex(0x0077f0);
+            const auto d = resolveSafariToolbarTint(blueBody);
+            check(!d.usesFixedHeader && !d.darkAppearance && d.color.x > .99f && d.color.y > .99f && d.color.z > .99f,
+                  "Colliding body color falls back to neutral light toolbar");
+        }
+        // Darker blue fixed navbar (#0066cc) keeps tint with white ink.
+        {
+            ToolbarTintInput medBlue{};
+            medBlue.hasPageBackground = true;
+            medBlue.pageBackground = Vec4::hex(0xffffff);
+            medBlue.hasFixedHeader = true;
+            medBlue.fixedHeaderColor = Vec4::hex(0x0066cc, 1.f);
+            const auto d = resolveSafariToolbarTint(medBlue);
+            check(d.usesFixedHeader && d.darkAppearance && d.color.z > .75f && d.color.x < .05f,
+                  "Non-colliding #0066cc fixed bar tints toolbar with white ink");
+        }
+        // Translucent fixed navbar (< 0.75 alpha) blends over body background.
+        {
+            ToolbarTintInput alphaBar{};
+            alphaBar.hasPageBackground = true;
+            alphaBar.pageBackground = Vec4::hex(0xffffff);
+            alphaBar.hasFixedHeader = true;
+            alphaBar.fixedHeaderColor = Vec4::rgba(18.f/255.f, 52.f/255.f, 86.f/255.f, 0.5f);
+            const auto d = resolveSafariToolbarTint(alphaBar);
+            check(d.usesFixedHeader && !d.darkAppearance && std::abs(d.color.x - .535f) < .02f,
+                  "Translucent fixed bar blends over body canvas");
+        }
+        // showColorInTabBar = false always returns neutral system chrome.
+        {
+            ToolbarTintInput off{};
+            off.showColorInTabBar = false;
+            off.systemDarkMode = false;
+            off.hasPageBackground = true;
+            off.pageBackground = Vec4::hex(0x030303);
+            const auto d = resolveSafariToolbarTint(off);
+            check(!d.usesFixedHeader && !d.darkAppearance && d.color.x > .99f,
+                  "Disabling showColorInCompactTabBar keeps neutral system toolbar");
+        }
     }
     {
         ElementContext context{};
@@ -2404,15 +2480,17 @@ int main(int argc, char** argv) {
                              (g.hoverAmount > 0 && g.hdrHoverShine > 0);
             check(!shine, "Reordering tab strips never emits HDR pointer shine");
             check(!frame.glassOverlay.empty() &&
-                  frame.glassOverlay.back().fillColor.w <= safarium::glassButtonWhiteTint(false).w &&
-                  frame.glassOverlay.back().refractionAmount >= 24.f && frame.glassOverlay.back().blurMix < .2f,
-                  "Reordering lifts the entire strip control in toolbar glass");
+                  frame.glassOverlay.back().blurMix < .01f &&
+                  frame.glassOverlay.back().fillColor.w > .20f && frame.glassOverlay.back().fillColor.w < .45f &&
+                  frame.glassOverlay.back().refractionAmount >= 9.f && frame.glassOverlay.back().lensSoftness > .5f,
+                  "Reordering lifts the entire strip control in crystal lens glass");
             strip.tick(.15f);
             DrawList raised;
             c.darkMode = true;
             strip.draw(c, raised, renderer, toolbar);
             check(!raised.glassOverlay.empty() && !frame.glassOverlay.empty() &&
-                  raised.glassOverlay.back().fillColor.w == (delta.x ? 0.f : safarium::glassButtonWhiteTint(true).w) &&
+                  raised.glassOverlay.back().blurMix < .01f &&
+                  raised.glassOverlay.back().fillColor.x < .30f &&
                   raised.glassOverlay.back().shapes[0].hy > frame.glassOverlay.back().shapes[0].hy,
                   "The lifted glass grows smoothly and follows the dark toolbar");
             const Vec2 edge = delta.x ? Vec2{start.x, start.y + 20.f} : Vec2{start.x + 30.f, start.y};
@@ -3035,10 +3113,12 @@ int main(int argc, char** argv) {
                             foundOpaqueDragCard = true;
                     }
                     check(!foundOpaqueDragCard && !df.glassOverlay.empty() &&
-                          df.glassOverlay.back().fillColor.w == safarium::glassButtonWhiteTint(darkTheme).w &&
-                          df.glassOverlay.back().refractionAmount >= 24.f &&
-                          df.glassOverlay.back().refractionHeight >= 14.f && df.glassOverlay.back().blurMix < .2f,
-                          "Dragged compact tab uses translucent lifted glass without an opaque overlay card");
+                          df.glassOverlay.back().blurMix < .01f &&
+                          df.glassOverlay.back().fillColor.w > .20f && df.glassOverlay.back().fillColor.w < .45f &&
+                          df.glassOverlay.back().refractionAmount >= 9.f &&
+                          df.glassOverlay.back().refractionHeight >= 6.f &&
+                          df.glassOverlay.back().lensSoftness > .5f,
+                          "Dragged compact tab uses crystal lifted glass without an opaque overlay card");
                 }
                 auto mu = InputEvent::signal(InputEvent::MouseUp); mu.x = mv.x; mu.y = mv.y;
                 dragBar.input(mu);

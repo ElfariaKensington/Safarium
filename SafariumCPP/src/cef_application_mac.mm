@@ -3494,6 +3494,29 @@ bool macSystemTextSelectionColor(bool darkMode, float& outR, float& outG, float&
     }
 }
 
+bool macSystemAccentColor(bool darkMode, float& outR, float& outG, float& outB) {
+    @autoreleasepool {
+        NSAppearance* app = [NSAppearance appearanceNamed:(darkMode ? NSAppearanceNameDarkAqua : NSAppearanceNameAqua)];
+        if (!app) return false;
+        __block bool ok = false;
+        __block float r = 0.f, g = 0.f, b = 0.f;
+        [app performAsCurrentDrawingAppearance:^{
+            NSColor* srgb = [[NSColor controlAccentColor] colorUsingColorSpace:NSColorSpace.sRGBColorSpace];
+            if (srgb) {
+                r = static_cast<float>(srgb.redComponent);
+                g = static_cast<float>(srgb.greenComponent);
+                b = static_cast<float>(srgb.blueComponent);
+                ok = true;
+            }
+        }];
+        if (!ok) return false;
+        outR = r;
+        outG = g;
+        outB = b;
+        return true;
+    }
+}
+
 std::vector<uint8_t> macRenderProfilePatternBackdropRGBA(const std::string& symbol,
                                                          int widthPt, int heightPt, float scale,
                                                          float bgR, float bgG, float bgB, bool darkMode,

@@ -11,6 +11,7 @@
 #include "SXPrivacyEngine.h"
 #include "browser_ui_fonts.hpp"
 #include "toolbar_menu_style.hpp"
+#include "toolbar_tint.hpp"
 #include "menu_dismissal.hpp"
 #include "bookmark_import.hpp"
 #include "extension_import_job.hpp"
@@ -14396,6 +14397,27 @@ void SafariumApp::settleToolbarOrigin(WebTabSlot& slot) {
     edge.acceptOriginAfter = now + std::chrono::milliseconds(600);
 }
 
+Vec4 SafariumApp::systemAccentColor() const {
+#ifdef __APPLE__
+    float r = 0.f, g = 0.f, b = 0.f;
+    if (macSystemAccentColor(darkMode_, r, g, b))
+        return Vec4::rgba(r, g, b, 1.f);
+#endif
+    return Vec4::hex(0x007aff, 1.f);
+}
+
+safarium::ToolbarTintDecision SafariumApp::resolveWebToolbarTint(const WebTabSlot& slot, Vec4 fallbackBg) const {
+    safarium::ToolbarTintInput in{};
+    in.showColorInTabBar = settingsStore_.data().showColorInCompactTabBar;
+    in.systemDarkMode = darkMode_;
+    in.hasPageBackground = slot.pageBackground.w > 0.f;
+    in.pageBackground = in.hasPageBackground ? slot.pageBackground : fallbackBg;
+    in.hasFixedHeader = slot.hasDomFixedHeader;
+    in.fixedHeaderColor = slot.domFixedHeaderColor;
+    in.systemAccent = systemAccentColor();
+    return safarium::resolveSafariToolbarTint(in);
+}
+
 std::optional<bool> SafariumApp::fixedToolbarAppearance(const WebTabSlot& slot) const {
     if (slot.readerMode) return {};
     if (slot.viewportScale > 1.005f || pinch_.active() || slot.pinchMetricsPending || slot.viewport.pinching ||
@@ -14729,26 +14751,21 @@ void SafariumApp::drawWebView(const ElementContext& ctx, DrawList& out, std::opt
             const bool skipTopReadback = scale < .999f || overshoot_.returning || changingScale;
             const bool atOrigin = slot.viewport.y <= .5f && !overlayActive;
             const bool sampleOrigin = useLiveNativeToolbar && atOrigin && !skipTopReadback && !magnified;
-            if (slot.readerMode || (useLiveNativeToolbar && !overlayActive && liveToolbarCanvas(slot))) {
+            const auto tintDecision = resolveWebToolbarTint(slot, pageBg);
+            (void)canvasVeil;
+            if (slot.readerMode) {
                 chromeColor = pageBg;
+            } else if (!settingsStore_.data().showColorInCompactTabBar) {
+                chromeColor = tintDecision.color;
+            } else if (useLiveNativeToolbar && !overlayActive && liveToolbarCanvas(slot)) {
+                chromeColor = tintDecision.color;
             } else if (keepEdge) {
                 chromeColor = edgeColor.displayed;
             } else if (!webFullscreen_) {
-                if (slot.hasDomFixedHeader && !videoColor) {
-                    const float a = std::clamp(slot.domFixedHeaderColor.w, 0.f, 1.f);
-                    chromeColor = Vec4::rgba(
-                        slot.domFixedHeaderColor.x * a + pageBg.x * (1.f - a),
-                        slot.domFixedHeaderColor.y * a + pageBg.y * (1.f - a),
-                        slot.domFixedHeaderColor.z * a + pageBg.z * (1.f - a),
-                        1.f);
-                } else if (canvasVeil && !videoColor) {
-                    chromeColor = pageBg;
-                } else if (sampleOrigin && !videoColor && staleOrigin && edgeColor.sampledOrigin.w) {
-                    // The DOM edge probe can still describe the article below
-                    // the masthead when the viewport reaches zero first.
-                    chromeColor = edgeColor.sampledOrigin;
-                } else if (useLiveNativeToolbar && atOrigin && !videoColor && slot.hasDomEdgeColor) {
-                    chromeColor = slot.domEdgeColor;
+                if (slot.pageBackground.w > 0.f || slot.hasDomFixedHeader) {
+                    // Match Safari 27.3: tint only from eligible fixed/sticky top bars
+                    // (not colliding with system accent) or the document body/html canvas.
+                    chromeColor = tintDecision.color;
                     if (sampleOrigin) edgeColor.sampledOrigin = {};
                 } else if (!videoColor) {
                     const bool preferCanvas = slot.viewport.y > .5f && slot.pageBackground.w > 0.f &&
@@ -14756,6 +14773,9 @@ void SafariumApp::drawWebView(const ElementContext& ctx, DrawList& out, std::opt
                     chromeColor = webTopEdgeColor(presentedFrame, pageBg, 0.f, holdReloadCover ? 0 : slotDirtyMinY,
                                                   slotTopEdgeKey(this, slot.slotId, slot.navigationRevision),
                                                   skipTopReadback, preferCanvas, atOrigin);
+                    if (safarium::toolbarTintCollidesWithAccent(chromeColor, systemAccentColor())) {
+                        chromeColor = darkMode_ ? Vec4::hex(0x1c1c1e, 1.f) : Vec4::hex(0xffffff, 1.f);
+                    }
                     if (sampleOrigin && !staleOrigin) edgeColor.sampledOrigin = chromeColor;
                 }
                 const safarium::OverlayChromeKeeper::Color fallbackBg = slot.pageBackground.w > 0.f
@@ -14870,21 +14890,12 @@ void SafariumApp::drawWebView(const ElementContext& ctx, DrawList& out, std::opt
                 topColor = pageBg;
                 toolbarReflection_.reset();
             } else if (!webFullscreen_) {
-                if (useNativeTopInset && !overlayActive && liveToolbarCanvas(slot)) {
-                    initChromeColor = pageBg;
+                const auto initDecision = resolveWebToolbarTint(slot, pageBg);
+                if (!settingsStore_.data().showColorInCompactTabBar ||
+                    slot.pageBackground.w > 0.f || slot.hasDomFixedHeader) {
+                    initChromeColor = initDecision.color;
                 } else if (const auto videoColor = videoToolbarColor(slot)) {
                     initChromeColor = *videoColor;
-                } else if (slot.hasDomFixedHeader) {
-                    const float a = std::clamp(slot.domFixedHeaderColor.w, 0.f, 1.f);
-                    initChromeColor = Vec4::rgba(
-                        slot.domFixedHeaderColor.x * a + pageBg.x * (1.f - a),
-                        slot.domFixedHeaderColor.y * a + pageBg.y * (1.f - a),
-                        slot.domFixedHeaderColor.z * a + pageBg.z * (1.f - a),
-                        1.f);
-                } else if (!overlayActive && usesToolbarCanvas(slot)) {
-                    initChromeColor = pageBg;
-                } else if (slot.hasDomEdgeColor) {
-                    initChromeColor = slot.domEdgeColor;
                 }
                 const safarium::OverlayChromeKeeper::Color fallbackBg = slot.pageBackground.w > 0.f
                     ? safarium::OverlayChromeKeeper::Color{slot.pageBackground.x, slot.pageBackground.y,
@@ -16924,15 +16935,17 @@ void SafariumApp::buildDrawList(DrawList& out, Renderer& renderer) {
     }
     if (!webFullscreen_ && sampleIsWeb && sampleIdx < int(webTabs_.size())) {
         const auto& slot = webTabs_[sampleIdx];
-        if (slot.pageBackground.w > 0.f) {
-            rawPageTop = slot.pageBackground;
-            sampledTop = true;
-        }
         if (slot.readerMode) {
             rawPageTop = readerSurround();
             sampledTop = true;
+        } else if (!settingsStore_.data().showColorInCompactTabBar) {
+            rawPageTop = darkMode_ ? Vec4::hex(0x1c1c1e, 1.f) : Vec4::hex(0xffffff, 1.f);
+            sampledTop = true;
         } else if (webChromeColor && sampleIdx == bar_.selected) {
             rawPageTop = *webChromeColor;
+            sampledTop = true;
+        } else if (slot.pageBackground.w > 0.f || slot.hasDomFixedHeader) {
+            rawPageTop = resolveWebToolbarTint(slot, rawPageTop).color;
             sampledTop = true;
         } else if (const Image& edgeImg = slot.frame ? slot.frame : slot.thumbnail) {
             const int topDirtyMinY = (slot.tab && edgeImg.hasNativeSurface()) ? slot.tab->lastPaintDirtyMinY() : 0;
@@ -16950,6 +16963,9 @@ void SafariumApp::buildDrawList(DrawList& out, Renderer& renderer) {
             rawPageTop = webTopEdgeColor(edgeImg, rawPageTop, 0.f, topDirtyMinY,
                                          slotTopEdgeKey(this, slot.slotId, slot.navigationRevision),
                                          skipTopReadback);
+            if (safarium::toolbarTintCollidesWithAccent(rawPageTop, systemAccentColor())) {
+                rawPageTop = darkMode_ ? Vec4::hex(0x1c1c1e, 1.f) : Vec4::hex(0xffffff, 1.f);
+            }
             sampledTop = true;
         }
     }
@@ -16961,6 +16977,7 @@ void SafariumApp::buildDrawList(DrawList& out, Renderer& renderer) {
     ElementContext pageToolbarCtx = ctx;
     if (!webFullscreen_ && sampledTop) {
         pageToolbarCtx.adaptToBackdrop(rawPageTop);
+        pageToolbarCtx.darkMode = safarium::toolbarUsesDarkAppearance(rawPageTop);
         if (toolbarReflection_.active()) pageToolbarCtx.darkMode = toolbarReflection_.dark();
         if (sampleIsWeb && sampleIdx < int(webTabs_.size()) && !swipe_.visuals()) {
             auto& slot = webTabs_[sampleIdx];
@@ -17011,11 +17028,14 @@ void SafariumApp::buildDrawList(DrawList& out, Renderer& renderer) {
     if (!webFullscreen_ && sampledTop) {
         Vec4 effectiveTop = overviewBlend > 0.001f ? lerpVec4(rawPageTop, ovBase, overviewBlend) : rawPageTop;
         toolbarCtx.adaptToBackdrop(effectiveTop);
-        toolbarCtx.darkMode = pageToolbarCtx.darkMode;
+        toolbarCtx.darkMode = overviewBlend > 0.001f
+            ? safarium::toolbarUsesDarkAppearance(effectiveTop)
+            : pageToolbarCtx.darkMode;
         topColor = effectiveTop;
     } else if (!webFullscreen_ && overviewBlend > 0.001f) {
         Vec4 effectiveTop = lerpVec4(rawPageTop, ovBase, overviewBlend);
         toolbarCtx.adaptToBackdrop(effectiveTop);
+        toolbarCtx.darkMode = safarium::toolbarUsesDarkAppearance(effectiveTop);
         topColor = effectiveTop;
     } else if (!webFullscreen_ && sampleIsStart && !startWallpaper()) {
         toolbarCtx.darkMode = false;
@@ -17095,12 +17115,18 @@ void SafariumApp::buildDrawList(DrawList& out, Renderer& renderer) {
         params.r = topColor.x;
         params.g = topColor.y;
         params.b = topColor.z;
-        params.hasFixedHeader = !activeSlot.readerMode && !liveCanvas && (activeSlot.extendsTopColor ||
-            (refractiveGlass ? activeSlot.hasDomFixedHeader : activeSlot.hasFullWidthOpaqueStickyHeader));
-        params.fixedR = activeSlot.domFixedHeaderColor.x;
-        params.fixedG = activeSlot.domFixedHeaderColor.y;
-        params.fixedB = activeSlot.domFixedHeaderColor.z;
-        params.fixedA = activeSlot.domFixedHeaderColor.w;
+        const auto activeTint = resolveWebToolbarTint(activeSlot, topColor);
+        const bool allowFixedTint = !activeSlot.readerMode && !liveCanvas && activeTint.usesFixedHeader;
+        const bool opaqueGradientCanvas = !activeSlot.readerMode && !liveCanvas && !refractiveGlass &&
+            !activeSlot.hasDomFixedHeader && activeSlot.hasFullWidthOpaqueStickyHeader;
+        params.hasFixedHeader = allowFixedTint
+            ? (activeSlot.extendsTopColor ||
+               (refractiveGlass ? activeSlot.hasDomFixedHeader : activeSlot.hasFullWidthOpaqueStickyHeader))
+            : opaqueGradientCanvas;
+        params.fixedR = allowFixedTint ? activeSlot.domFixedHeaderColor.x : topColor.x;
+        params.fixedG = allowFixedTint ? activeSlot.domFixedHeaderColor.y : topColor.y;
+        params.fixedB = allowFixedTint ? activeSlot.domFixedHeaderColor.z : topColor.z;
+        params.fixedA = allowFixedTint ? activeSlot.domFixedHeaderColor.w : 1.f;
         params.darkMode = toolbarCtx.darkMode;
         params.refractive = refractiveGlass;
         params.frost = frost;
@@ -17109,9 +17135,10 @@ void SafariumApp::buildDrawList(DrawList& out, Renderer& renderer) {
         params.overlayOpaque = nativeLiveToolbarOverlay_ ||
             (params.hasFixedHeader && activeSlot.extendsTopColor);
         params.reducedMotion = prefersReducedMotion();
-        params.atRest = !activeSlot.readerMode && !activeSlot.hasDomFixedHeader &&
+        params.atRest = !activeSlot.readerMode && !allowFixedTint &&
             !activeSlot.domFixedOverlay && !activeSlot.viewport.viewportOverlay &&
-            activeSlot.hasDomEdgeColor && activeSlot.pageBackground.w > 0.f && activeSlot.viewport.y <= 0.5f;
+            (activeSlot.pageBackground.w > 0.f || !toolbarPrefs.showColorInCompactTabBar) &&
+            activeSlot.viewport.y <= 0.5f;
         syncMacNativeToolbarBackdrop(tabWindowHandle_, params);
         const Vec4 sideTint = refractiveGlass
             ? (toolbarCtx.darkMode ? Vec4::hex(0x1c1c1e, .10f) : Vec4::hex(0xededf0, .06f))
@@ -17148,11 +17175,15 @@ void SafariumApp::buildDrawList(DrawList& out, Renderer& renderer) {
                 tint = toolbarCtx.darkMode ? Vec4::hex(0x1c1c1e, .10f) : Vec4::hex(0xededf0, .06f);
             } else {
                 const WebTabSlot* webSlot = (sampleIdx >= 0 && sampleIdx < int(webTabs_.size())) ? &webTabs_[sampleIdx] : nullptr;
-                const bool exactOpaqueHeader = webSlot && !webSlot->readerMode && webSlot->hasFullWidthOpaqueStickyHeader;
-                const bool canvas = webSlot && !webSlot->readerMode && !webSlot->hasDomFixedHeader &&
+                const auto slotTint = webSlot ? resolveWebToolbarTint(*webSlot, topColor) : safarium::ToolbarTintDecision{};
+                const bool allowFixed = webSlot && !webSlot->readerMode && slotTint.usesFixedHeader;
+                const bool opaqueGradientCanvas = webSlot && !webSlot->readerMode &&
+                    !webSlot->hasDomFixedHeader && webSlot->hasFullWidthOpaqueStickyHeader;
+                const bool exactOpaqueHeader = (allowFixed && webSlot->hasFullWidthOpaqueStickyHeader) || opaqueGradientCanvas;
+                const bool canvas = webSlot && !webSlot->readerMode && !allowFixed &&
                     !webSlot->domFixedOverlay && !webSlot->viewport.viewportOverlay &&
-                    webSlot->pageBackground.w > 0.f;
-                if (exactOpaqueHeader || (canvas && webSlot->hasDomEdgeColor && webSlot->viewport.y <= .5f)) {
+                    (webSlot->pageBackground.w > 0.f || !toolbarPrefs.showColorInCompactTabBar);
+                if (exactOpaqueHeader || (canvas && webSlot->viewport.y <= .5f)) {
                     tint = Vec4::rgba(topColor.x, topColor.y, topColor.z, 1.0f);
                 } else if (canvas && webSlot->viewport.y > .5f) {
                     tint = Vec4::rgba(topColor.x, topColor.y, topColor.z, 0.84f);

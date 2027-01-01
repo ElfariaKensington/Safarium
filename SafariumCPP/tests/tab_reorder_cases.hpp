@@ -147,29 +147,22 @@ inline void checkTabReorderMotion(const std::function<void(bool, const char*)>& 
                 check(!lifted.glassOverlay.empty(), "Missing lifted tab glass");
                 if (!lifted.glassOverlay.empty()) {
                     const auto& glass = lifted.glassOverlay.back();
-                    const auto tint = glass.tintColor;
-                    auto expected = before;
+                    const auto wash = glass.fillColor;
+                    check(glass.blurMix < .01f && glass.lensContentScale == 0.f && glass.refractionAmount >= 12.f &&
+                          glass.dispersion > .5f && glass.lensSoftness > .5f,
+                          "The lifted tab must use the crystal lens glass with perimeter refraction and dispersion");
+                    check(wash.w > .20f && wash.w < .45f && glass.tintColor.w == 0.f,
+                          "The lifted tab must keep a translucent crystal wash instead of opaque tint paint");
                     if (dark) {
-                        const float luma = 0.2126f * expected.x + 0.7152f * expected.y + 0.0722f * expected.z;
-                        if (luma > 0.45f && expected.w < 0.45f) {
-                            const auto base = Vec4::hex(0x17191a);
-                            const float a = clampf(expected.w, 0.f, 1.f);
-                            expected.x = lerpf(base.x, expected.x, a);
-                            expected.y = lerpf(base.y, expected.y, a);
-                            expected.z = lerpf(base.z, expected.z, a);
-                        }
+                        const float luma = 0.2126f * wash.x + 0.7152f * wash.y + 0.0722f * wash.z;
+                        check(luma < .30f, "Dark lifted tab wash must remain charcoal");
                     }
-                    check(glass.fillColor.w < .05f && std::abs(tint.w - .85f) < .05f && glass.blurMix < .5f,
-                          "The lifted tab must crossfade fill and apply the calibrated 0.85 tint");
-                    check(tint.w > 0 && std::abs(tint.x - expected.x) < 1e-4f &&
-                          std::abs(tint.y - expected.y) < 1e-4f && std::abs(tint.z - expected.z) < 1e-4f,
-                          "The lifted tab must match the resting glass appearance");
                 }
                 send(E::KeyDown, origin);
                 frame(.4f);
             }
             // Dark webpage pills (#d1d1cb @ 0.16), empty fallbacks (#ffffff @ 0.095), and
-            // stale light-tab fills (#ffffff @ 0.54) must stay dark charcoal at 0.85 tint alpha.
+            // stale light-tab fills (#ffffff @ 0.54) must stay dark charcoal crystal glass.
             {
                 ElementContext darkCtx{};
                 darkCtx.vpW = 900;
@@ -181,35 +174,36 @@ inline void checkTabReorderMotion(const std::function<void(bool, const char*)>& 
                     DrawList dl;
                     drawReorderingTabGlass(darkCtx, dl, {20, 10, 180, 30}, 1.f, src);
                     check(!dl.glassOverlay.empty(), "Missing dark dragged tab glass");
-                    const auto t = dl.glassOverlay.back().tintColor;
-                    const float luma = 0.2126f * t.x + 0.7152f * t.y + 0.0722f * t.z;
-                    check(std::abs(t.w - .85f) < .01f && luma < .30f,
-                          "Dark dragged tab must not whiten when resting fill is a light lift or stale light tab");
+                    const auto wash = dl.glassOverlay.back().fillColor;
+                    const float luma = 0.2126f * wash.x + 0.7152f * wash.y + 0.0722f * wash.z;
+                    check(wash.w > .20f && wash.w < .35f && luma < .30f,
+                          "Dark dragged tab must stay dark translucent charcoal glass");
                 }
             }
         }
         send(E::MouseDown, origin);
         send(E::MouseMove, drop);
         if (!vertical) {
-            const auto glassTint = [&](const DrawList& dl, bool held) {
+            const auto glassAlpha = [&](const DrawList& dl, bool held) {
                 for (const auto& g : (held ? dl.glassOverlay : dl.glassMain))
-                    if (g.shapeCount && (held || g.tabContact > 0)) return g.tintColor.w;
+                    if (g.shapeCount && (held || g.tabContact > 0))
+                        return held ? g.refractionAmount : g.tintColor.w;
                 return 0.f;
             };
             check(neighborVisibleUnderTab(render()), "Lifted glass needs the neighbor in its backdrop");
             const float start = center(2).x;
             frame(1.f / 120);
             const float firstFrame = center(2).x;
-            const float tint = glassTint(render(), true);
+            const float refract0 = glassAlpha(render(), true);
             frame(.06f);
-            check(tint > 0 && glassTint(render(), true) > tint, "Glass tint must grow with horizontal pickup");
+            check(refract0 > 0 && glassAlpha(render(), true) > refract0, "Glass refraction must grow with horizontal pickup");
             check(start > firstFrame && firstFrame > center(2).x && firstFrame - center(2).x > 3 * (start - firstFrame),
                   "Neighboring tabs should accelerate smoothly into the gap");
             send(E::KeyDown, drop);
             frame(.02f);
-            const float returningTint = glassTint(render(), false);
+            const float returningTint = glassAlpha(render(), false);
             frame(.3f);
-            check(returningTint > 0 && returningTint < .85f && glassTint(render(), false) == 0,
+            check(returningTint > 0 && returningTint < .40f && glassAlpha(render(), false) == 0,
                   "Returning glass must fade the tint and restore the resting surface");
             send(E::MouseDown, origin);
             send(E::MouseMove, drop);

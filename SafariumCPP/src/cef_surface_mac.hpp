@@ -122,6 +122,7 @@ void macFinishWebContextPress(uintptr_t hostWindowNumber);
 bool buildMacCefKeyboardEvent(int windowsVk, uint32_t charCode, uint32_t cefMods, int nativeKeyCode, bool isDown, void* outCefKeyboardInputEvent);
 bool macWindowDisplaySupportsHDR(uintptr_t hostWindowNumber);
 bool macSystemTextSelectionColor(bool darkMode, float& outR, float& outG, float& outB);
+bool macSystemAccentColor(bool darkMode, float& outR, float& outG, float& outB);
 std::vector<uint8_t> macRenderThinMonogramRGBA(const std::string& text, int sizePx);
 std::vector<uint8_t> macRenderProfilePatternBackdropRGBA(const std::string& symbol,
                                                          int widthPt, int heightPt, float scale,
