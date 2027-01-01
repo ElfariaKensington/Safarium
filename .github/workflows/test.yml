@@ -55,6 +55,15 @@ jobs:
           clang++ -std=c++20 -Wall -Wextra -Werror -fobjc-arc -I SafariumCPP/src SafariumCPP/tests/mac_credentials.cpp SafariumCPP/src/mac_credential_store.mm -framework Foundation -framework Security -o /tmp/SafariumMacCredentialTests
           /tmp/SafariumMacCredentialTests
 
+      - name: Verify native Safari stock icon extraction
+        run: |
+          sw_vers
+          icon_dir="$(mktemp -d)"
+          python3 SafariumCPP/cmake/stage-stock-safari-icon.py "$icon_dir" --require-native
+          test -s "$icon_dir/SafariAppIcon.car"
+          test -s "$icon_dir/SafariAppIconName.txt"
+          rm -rf "$icon_dir"
+
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
