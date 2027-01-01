@@ -117,7 +117,7 @@ void SafariumApp::configureSettingsForms() {
     for (auto* popup : {&settingsStartupPopup_, &settingsNewWinPopup_, &settingsNewTabPopup_,
                         &settingsDownloadsPopup_, &settingsSearchPopup_, &settingsPrivateSearchPopup_, &settingsUI_.suggestionLayoutPopup,
                         &settingsUI_.removeHistoryPopup, &settingsUI_.removeDownloadsPopup,
-                        &settingsUI_.appIconPopup, &settingsUI_.appNamePopup,
+                        &settingsUI_.appNamePopup,
                         &settingsUI_.styleSheetPopup, &settingsUI_.defaultEncodingPopup,
                         &protectionLevel_, &minFont_, &trackingScope_}) {
         configureSettingsPopup(*popup);
@@ -184,14 +184,6 @@ void SafariumApp::configureSettingsForms() {
     settingsUI_.removeDownloadsPopup.onChange = [this](int id) {
         settingsStore_.data().removeDownloadItems = std::clamp(id - 1, 0, 3);
         settingsStore_.save();
-    };
-
-    settingsUI_.appIconPopup.addItem("Safarium", 1);
-    settingsUI_.appIconPopup.addItem("Safari (Stock)", 2);
-    settingsUI_.appIconPopup.onChange = [this](int id) {
-        settingsStore_.data().useStockSafariAppIcon = (id == 2);
-        settingsStore_.save();
-        applyAppAppearance();
     };
 
     settingsUI_.appNamePopup.addItem("Safarium", 1);
@@ -582,8 +574,7 @@ void SafariumApp::layoutSettingsForms(Rect sheet) {
         settingsDownloadsPopup_.frame = formControl(sheet, 374.f, popupW(settingsDownloadsPopup_));
         settingsUI_.removeDownloadsPopup.frame = formControl(sheet, 408.f, popupW(settingsUI_.removeDownloadsPopup));
         settingsUI_.openSafeFilesCheck.frame = formControl(sheet, 442.f, checkW, 20.f);
-        settingsUI_.appIconPopup.frame = formControl(sheet, 510.f, popupW(settingsUI_.appIconPopup));
-        settingsUI_.appNamePopup.frame = formControl(sheet, 544.f, popupW(settingsUI_.appNamePopup));
+        settingsUI_.appNamePopup.frame = formControl(sheet, 510.f, popupW(settingsUI_.appNamePopup));
 
         settingsStartupPopup_.setValue(std::clamp(prefs.opensWith, 0, 3) + 1);
         settingsNewWinPopup_.setValue(openOption(prefs.newWindowsOpenWith));
@@ -592,7 +583,6 @@ void SafariumApp::layoutSettingsForms(Rect sheet) {
         settingsDownloadsPopup_.setValue(dlOpt);
         settingsUI_.removeDownloadsPopup.setValue(std::clamp(prefs.removeDownloadItems, 0, 3) + 1);
         settingsUI_.openSafeFilesCheck.setChecked(prefs.openSafeFiles, false);
-        settingsUI_.appIconPopup.setValue(prefs.useStockSafariAppIcon ? 2 : 1);
         settingsUI_.appNamePopup.setValue(prefs.useSafariAppName ? 2 : 1);
     } else if (settingsTab_ == 1) {
         const float maxSearchPopupW = std::max(120.f, sheet.w - (ctrlX - sheet.x) - 28.f);
@@ -729,8 +719,7 @@ bool SafariumApp::settingsFormsInput(const InputEvent& event, const ElementConte
     if (settingsTab_ == 0) {
         if (handlePopups({&settingsStartupPopup_, &settingsNewWinPopup_, &settingsNewTabPopup_,
                           &settingsUI_.removeHistoryPopup, &settingsDownloadsPopup_,
-                          &settingsUI_.removeDownloadsPopup, &settingsUI_.appIconPopup,
-                          &settingsUI_.appNamePopup})) return true;
+                          &settingsUI_.removeDownloadsPopup, &settingsUI_.appNamePopup})) return true;
         if (settingsHomepage_.input(event, time_)) return true;
         if (!settingsUI_.defaultBrowser && settingsUI_.setDefaultBtn.input(event)) return true;
         if (settingsUI_.setHomepageBtn.input(event)) return true;
@@ -814,8 +803,7 @@ void SafariumApp::drawSettingsForms(const ElementContext& ctx, DrawList& out, co
         label(342.f, "Remove history items:");
         label(386.f, "File download location:");
         label(420.f, "Remove download list items:");
-        label(522.f, "App icon:");
-        label(556.f, "App name:");
+        label(522.f, "App name:");
 
         if (rendererRef_) settingsHomepage_.draw(ctx, out, *rendererRef_);
         settingsUI_.setHomepageBtn.draw(ctx, out);
@@ -825,8 +813,7 @@ void SafariumApp::drawSettingsForms(const ElementContext& ctx, DrawList& out, co
 
         drawPopupsOrdered({&settingsStartupPopup_, &settingsNewWinPopup_, &settingsNewTabPopup_,
                            &settingsUI_.removeHistoryPopup, &settingsDownloadsPopup_,
-                           &settingsUI_.removeDownloadsPopup, &settingsUI_.appIconPopup,
-                           &settingsUI_.appNamePopup});
+                           &settingsUI_.removeDownloadsPopup, &settingsUI_.appNamePopup});
     } else if (settingsTab_ == 1) {
         label(130.f, "Search engine:");
         label(198.f, "Private Browsing search engine:");

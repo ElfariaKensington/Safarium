@@ -7,6 +7,7 @@
 #include "browser_settings.hpp"
 #include "privacy_engine.hpp"
 #include "touch_artwork.hpp"
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <functional>
@@ -167,7 +168,7 @@ struct WebTabCallbacks {
                        bool fullWidthOpaqueTop, bool extendColor)> onFixedHeaderColor;
     std::function<void(bool hasEdge, float r, float g, float b)> onEdgeContentColor;
     std::function<void()> onNavigationReady;
-    std::function<void()> onBeforeMainNavigation;
+    std::function<void(std::chrono::steady_clock::time_point captureAfter)> onBeforeMainNavigation;
     std::function<bool(const std::string&)> onAppLink;
     std::function<void(int,bool,float,float,bool)> onSpaceScroll;
     std::function<void(const std::string& title)> onTitleChange;

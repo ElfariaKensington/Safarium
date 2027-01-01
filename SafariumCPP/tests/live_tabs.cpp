@@ -41,6 +41,10 @@ using namespace safarium;
 using namespace lg;
 namespace fs = std::filesystem;
 
+namespace safarium {
+bool macWatchingNativePaintsForTesting(const WebTab& tab);
+}
+
 // Use a windowless tab to inspect Chromium's actual drag bitmap before the OS
 // takes over. The blue center fills a square cover crop. Stretching shows red.
 static int exerciseImageDrag(const fs::path& dir) {
@@ -8189,6 +8193,51 @@ nav{position:sticky;top:0;margin-top:600px}
             if (!waitToolbarPolarity(true, "article-return.png"))
                 return fail("Toolbar did not restore the masthead colors at the top");
 
+            // A photo-like edge has no solid DOM color. Let a white article
+            // capture arrive before flinging back past the top of the page.
+            app.executeActiveTabJs("document.querySelector('.hero').style.background="
+                                   "'linear-gradient(90deg,#102030,#304050)'");
+            const auto& articleSlot = app.activeWebSlotForTesting();
+            for (int i = 0; i < 100; ++i) {
+                draw();
+                if (!articleSlot.hasDomEdgeColor && !articleSlot.hasDomFixedHeader &&
+                    chrome.x < .2f && chrome.z > .22f && articleSlot.darkPage) break;
+                if (i == 99) return fail("Missing sampled masthead before overscroll");
+            }
+            app.executeActiveTabJs("scrollTo(0,360)");
+            if (!waitToolbarPolarity(false, "article-canvas.png"))
+                return fail("Missing article canvas before overscroll");
+            // Change the offscreen image. A permanently frozen tint would
+            // survive the bounce but miss the new blue channel at rest.
+            app.executeActiveTabJs("document.querySelector('.hero').style.background="
+                                   "'linear-gradient(90deg,#103060,#305080)'");
+            for (int i = 0; i < 100; ++i) {
+                draw();
+                auto surface = articleSlot.frame.nativeSurface();
+                if (surface && macCaptureViewport(*surface).y > 300) break;
+                if (i == 99) return fail("Missing scrolled article capture");
+            }
+            gesture(InputEvent::Scroll, ScrollPhase::Began, 0, 40);
+            gesture(InputEvent::Scroll, ScrollPhase::Changed, 0, 180);
+            gesture(InputEvent::Scroll, ScrollPhase::Ended, 0);
+            gesture(InputEvent::Scroll, ScrollPhase::MomentumBegan, 0, 240);
+            for (int i = 0; i < 90; ++i) {
+                if (i < 6) gesture(InputEvent::Scroll, ScrollPhase::MomentumChanged, 0, 42);
+                else if (i == 6) gesture(InputEvent::Scroll, ScrollPhase::MomentumEnded, 0);
+                else draw();
+                if (articleSlot.viewport.y > .5f) {
+                    if (i > 20) return fail("Momentum did not reach the masthead");
+                    continue;
+                }
+                if (!articleSlot.darkPage || chrome.x > .25f || chrome.z < .2f) {
+                    std::cerr << "Frame " << i << " tint=" << chrome.x << "," << chrome.y << "," << chrome.z
+                              << " edge=" << articleSlot.hasDomEdgeColor << " dark=" << articleSlot.darkPage << '\n';
+                    return fail("Overscroll replaced the sampled masthead with the article canvas");
+                }
+            }
+            if (chrome.z < .36f)
+                return fail("Toolbar ignored a new masthead after overscroll");
+
             const auto respPage = dir / "r4_native_responsive.html";
             std::ofstream(respPage) << R"HTML(<!doctype html><title>ZoomRespNative</title>
 <style>
@@ -8472,6 +8521,9 @@ body{background:linear-gradient(to right,#ad1010 50%,#1010ad 50%)}.top{height:96
         // the color. Exercise both an absolute child and a fixed sibling.
         if (!slot.hasFullWidthOpaqueStickyHeader || !slot.stickyHeaderSettled)
             return fail("Opaque video header did not settle");
+        for (int i = 0; i < 120 && macWatchingNativePaintsForTesting(*slot.tab); ++i) draw();
+        if (macWatchingNativePaintsForTesting(*slot.tab))
+            return fail("Settled opaque video header kept streaming compositor updates");
         app.executeActiveTabJs(R"JS(
             let mast = document.querySelector('header');
             mast.style.cssText='position:fixed;inset:0 0 auto;height:56px;background:transparent;z-index:2';
@@ -8495,6 +8547,8 @@ body{background:linear-gradient(to right,#ad1010 50%,#1010ad 50%)}.top{height:96
                 settled = matches ? settled + 1 : 0;
             }
             if (settled < 20) return fail("Separate frosted video header exposed the scrolling player");
+            if (!macWatchingNativePaintsForTesting(*slot.tab))
+                return fail("Translucent video header did not resume compositor updates");
             if (sibling) break;
 
             // Mount a fresh owner for each geometry. An existing owner can
@@ -9744,6 +9798,52 @@ body{background:linear-gradient(to right,#ad1010 50%,#1010ad 50%)}.top{height:96
     if (!zooming.underlayPunchoutRect.w) return fail("Navigation obscured pinch input");
     gesture(InputEvent::Magnify, ScrollPhase::Ended, 0);
     if (!until("previous")) return fail("Pinched navigation did not finish");
+
+    // A native search field can change while the toolbar snapshot stays idle.
+    // Submit with Return before another screenshot can replace the old query.
+    const auto search = dir / "search.html";
+    std::ofstream(search) << R"HTML(<!doctype html><title>search</title>
+        <style>body{height:100vh;background:linear-gradient(red,blue)}</style>
+        <form><input type="search" name="q" value="test"></form>
+        <script>
+            const field = document.querySelector('input');
+            if (location.search) {
+                document.title = field.value = new URLSearchParams(location.search).get('q');
+                field.form.onsubmit = event => {
+                    event.preventDefault();
+                    field.blur();
+                    location.search = new URLSearchParams({q: field.value});
+                };
+            }
+        </script>
+    )HTML";
+    app.navigateActiveTab("file://" + search.string());
+    if (!until("search")) return fail("Missing search fixture");
+    // First submit a normal GET, then a scripted search that blurs before navigating.
+    for (const std::string query : {"test 2", "test 3"}) {
+        const auto& slot = app.activeWebSlotForTesting();
+        app.executeActiveTabJs("document.querySelector('input').focus()");
+        for (int i = 0; i < 100 && !slot.tab->isEditableFocused(); ++i) draw();
+        if (!slot.tab->isEditableFocused()) return fail("Missing focused search field");
+        if (!compositor() || !isMeaningfulThumbnailFrame(slot.frame)) return fail("Missing initial search snapshot");
+        const auto edited = std::chrono::steady_clock::now();
+        app.executeActiveTabJs("document.querySelector('input').value = '" + query + "'");
+        slot.tab->sendKeyEvent(13, '\r', true, 0, 36);
+        slot.tab->sendCharEvent('\r', 0);
+        slot.tab->sendKeyEvent(13, '\r', false, 0, 36);
+        bool submitted = false;
+        for (int i = 0; i < 200; ++i) {
+            const auto live = draw().w == 1200;
+            if (const auto cover = slot.reloadHoldFrame.nativeSurface();
+                cover && macCaptureViewport(*cover).requestedAt < edited)
+                return fail("Return restored a snapshot from before the search edit");
+            if (live && !slot.isLoading && title() == query) {
+                submitted = true;
+                break;
+            }
+        }
+        if (!submitted) return fail("Return did not submit the edited query");
+    }
     return 0;
 }
 
@@ -13206,8 +13306,10 @@ static int exerciseSettingsPreviews(const fs::path& dir, const fs::path& shots) 
 }
 
 int exerciseMacWindowButtons(SafariumApp& app);
+int runMacActivationPeer();
 int exerciseMacActivationClicks(SafariumApp& app, const std::string& url);
 int exerciseMacContextMenu(SafariumApp& app, const std::string& url);
+int exerciseMacSidebarSync(SafariumApp& app, const std::string& darkPageUrl, const std::string& dumpDir);
 
 #ifdef __APPLE__
 static int exerciseMacForceLookUpCaret(SafariumApp& app, const fs::path& dir, Renderer& renderer) {
@@ -13439,6 +13541,7 @@ static int exerciseMacForceLookUpCaret(SafariumApp& app, const fs::path& dir, Re
 #endif
 
 int main(int argc, char** argv) {
+    if (argc == 2 && std::string_view(argv[1]) == "--activation-peer") return runMacActivationPeer();
     safarium::configureUI();
     auto dir = fs::temp_directory_path() / ("SafariumLive-" + std::to_string(std::random_device{}()));
     if (!fs::create_directory(dir) || setenv("SAFARIUM_PROFILE_DIR", dir.c_str(), 1)) return 1;
@@ -13557,6 +13660,22 @@ int main(int argc, char** argv) {
     int result = 1;
     if (engine.initialize(argc, argv, nullptr, &app.privacyEngine(), app.settingsStore().data().downloadsLocation)) {
         const bool activation = std::getenv("SAFARIUM_TEST_ACTIVATION_CLICK") != nullptr;
+        if (std::getenv("SAFARIUM_TEST_SIDEBAR_SYNC")) {
+            auto darkPage = dir / "dark-sidebar.html";
+            std::ofstream(darkPage) <<
+                "<!doctype html><html><head><title>DarkSidebarTest</title><style>"
+                "html,body{margin:0;padding:0;background:#1e1e1f;min-height:2400px;}"
+                ".rail{position:fixed;left:0;top:0;width:220px;height:100vh;background:#1b222c;}"
+                ".card{margin:16px 16px 16px 240px;height:140px;background:#26282e;border-radius:10px;}"
+                "</style></head><body><div class='rail'></div>"
+                "<div class='card'></div><div class='card'></div><div class='card'></div>"
+                "<div class='card'></div><div class='card'></div></body></html>";
+            const char* dumpEnv = std::getenv("SAFARIUM_SIDEBAR_SYNC_DUMP_DIR");
+            result = exerciseMacSidebarSync(app, "file://" + darkPage.string(), dumpEnv ? dumpEnv : "");
+            engine.shutdown();
+            fs::remove_all(dir);
+            return result;
+        }
         if (activation || std::getenv("SAFARIUM_TEST_NATIVE_CONTEXT_MENU")) {
             const auto test = activation ? exerciseMacActivationClicks : exerciseMacContextMenu;
             result = test(app, "file://" + page.string());

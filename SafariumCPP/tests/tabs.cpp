@@ -588,6 +588,71 @@ int main(int argc, char** argv) {
     check(bar.displayAddress({"Start Page", {}}) == "Start Page", "Missing URL display");
     check(bar.displayAddress({"History", "safarium://history"}) == "Search or enter website name",
           "Internal address placeholder");
+    {
+        // Original Safari 27 rules for reflecting search terms and magnifying glass icon
+        using safarium::SearchEngineId;
+        BrowserToolbar searchBar;
+        searchBar.searchEngine = SearchEngineId::Google;
+        const BrowserTab googleSearch{"da - Google Search", "https://www.google.com/search?q=da&udm=2"};
+        const BrowserTab googleMulti{"dwd waffle - Google Search", "https://www.google.co.uk/search?q=dwd+waffle&hl=en"};
+        const BrowserTab googleCpp{"c++ std::string - Google Search", "https://www.google.com/search?q=c%2B%2B+std%3A%3Astring"};
+        const BrowserTab googleSpoofDot{"apple.com - Google Search", "https://www.google.com/search?q=apple.com"};
+        const BrowserTab googleSpoofNum{"3.14 - Google Search", "https://www.google.com/search?q=what+is+3.14"};
+        const BrowserTab googleSpoofScheme{"foo:bar - Google Search", "https://www.google.com/search?q=foo:bar"};
+        const BrowserTab ddgSearch{"da at DuckDuckGo", "https://duckduckgo.com/?q=da&ia=web"};
+        const BrowserTab bingImages{"da - Bing", "https://www.bing.com/images/search?q=da"};
+        check(searchBar.displayAddress(googleSearch) == "da", "Default search engine reflects query");
+        check(searchBar.displayAddress(googleMulti) == "dwd waffle", "Regional Google search decodes plus-spaces");
+        check(searchBar.displayAddress(googleCpp) == "c++ std::string", "Colon after space is allowed in search terms");
+        check(searchBar.displayAddress(googleSpoofDot) == "google.com", "Dot-containing query falls back to domain");
+        check(searchBar.displayAddress(googleSpoofNum) == "google.com", "Any dot in query falls back to domain");
+        check(searchBar.displayAddress(googleSpoofScheme) == "google.com", "Scheme-like colon falls back to domain");
+        check(searchBar.displayAddress(ddgSearch) == "duckduckgo.com", "Non-default search engine keeps domain");
+        check(searchBar.displayAddress(bingImages) == "bing.com", "Non-default Bing search keeps domain");
+        searchBar.showFullWebsiteAddress = true;
+        check(searchBar.displayAddress(googleSearch) == googleSearch.address, "Full address disables search term reflection");
+        searchBar.showFullWebsiteAddress = false;
+        searchBar.searchEngine = SearchEngineId::DuckDuckGo;
+        check(searchBar.displayAddress(ddgSearch) == "da" && searchBar.displayAddress(googleSearch) == "google.com",
+              "Switching default search engine switches reflected search terms");
+        searchBar.searchEngine = SearchEngineId::Bing;
+        check(searchBar.displayAddress(bingImages) == "da", "Bing vertical search reflects query when default");
+
+        // Verify magnifying glass replaces favicon on active search tab (Compact, Separate, Vertical),
+        // while inactive tabs keep their site favicon and page title.
+        for (auto mode : {"compact", "separate", "vertical"}) {
+            BrowserToolbar tb;
+            tb.tabLayout = mode;
+            tb.searchEngine = SearchEngineId::Google;
+            bool drewSearchFavicon = false;
+            bool drewOtherFavicon = false;
+            BrowserTab inactiveTab{"dwd - Google Search", "https://www.google.com/search?q=dwd"};
+            inactiveTab.favicon = [&](const ElementContext&, DrawList&, Rect, float) { drewOtherFavicon = true; };
+            BrowserTab activeTab{"da - Google Search", "https://www.google.com/search?q=da"};
+            activeTab.favicon = [&](const ElementContext&, DrawList&, Rect, float) { drewSearchFavicon = true; };
+            tb.tabs = {inactiveTab, activeTab};
+            tb.selected = 1;
+            tb.layout(1060, 640);
+            ElementContext ctx{};
+            ctx.windowActive = true;
+            Renderer renderer;
+            DrawList frame;
+            tb.draw(ctx, frame, renderer);
+            auto hasText = [&](std::string_view s) {
+                return std::any_of(frame.texts.begin(), frame.texts.end(), [&](const auto& t) { return t.text == s; });
+            };
+            check(hasText("da") && hasText("sf:magnifyingglass"),
+                  "Active search address bar shows query and magnifying glass");
+            check(!drewSearchFavicon, "Active search address bar hides site favicon");
+            if (std::string_view(mode) == "compact") {
+                check(drewOtherFavicon && hasText("dwd - Google Search"),
+                      "Inactive compact search tab keeps page title and site favicon");
+            }
+            tb.focusAddress();
+            check(tb.addressEditorText() == "da",
+                  "Focusing reflected search address bar edits search query");
+        }
+    }
     for (auto mode : {"compact", "separate", "vertical"}) {
         BrowserToolbar field;
         field.tabLayout = mode;

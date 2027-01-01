@@ -449,6 +449,7 @@ SafariumApp::SafariumApp(bool privateMode, std::shared_ptr<BrowserProfile> profi
     windowCfg_.showTitle = false;
     windowCfg_.titlebarHeight = Metrics::kToolbarHeight;
     bar_.privateMode = privateMode_;
+    bar_.searchEngine = settingsStore_.data().effectiveSearchEngine(privateMode_);
 #ifdef __APPLE__
     windowCfg_.trafficLights.visible = false;
     syncWindowButtons(false);
@@ -3038,6 +3039,7 @@ void SafariumApp::beginReloadHold(WebTabSlot& slot, const Image* preview) {
         setMacNavigationCover(slot.tab->nativeChildViewHandle(), slot.reloadHoldFrame.nativeSurface());
 #endif
     slot.refreshCover.reset();
+    slot.pendingCoverCapture.reset();
     slot.reloadHold = true;
     slot.releaseReloadOnScroll = false;
     slot.nativeRevealUntil = 0.f;
@@ -3061,6 +3063,7 @@ void SafariumApp::coverNativeReturn(WebTabSlot& slot, const Image& preview) {
 }
 
 void SafariumApp::clearReloadHold(WebTabSlot& slot) {
+    slot.pendingCoverCapture.reset();
     slot.refreshCover.reset();
 #ifdef __APPLE__
     if (slot.reloadHold && slot.tab) setMacNavigationCover(slot.tab->nativeChildViewHandle(), {});
@@ -3080,6 +3083,7 @@ void SafariumApp::clearReloadHold(WebTabSlot& slot) {
 
 void SafariumApp::releaseNavigationCoverForInput(WebTabSlot& slot) {
 #ifdef __APPLE__
+    slot.pendingCoverCapture.reset();
     if (!slot.reloadHoldFrame || slot.historyHold || slot.shellCover != WebTabSlot::ShellCover::none ||
         !slot.tab || !slot.tab->hasNativeChildView()) return;
     if (slot.reloadHoldCommitted) {
@@ -5393,7 +5397,7 @@ WebTabCallbacks SafariumApp::callbacksForTab(uint64_t sid) {
         wakeDisplay();
     };
     cbs.onAppLink = [this, sid](const std::string& url) { return promptForAppLink(url, sid); };
-    cbs.onBeforeMainNavigation = [this, sid] {
+    cbs.onBeforeMainNavigation = [this, sid](std::chrono::steady_clock::time_point captureAfter) {
         if (webHoverSlot_ == sid) setHoveredLink({}, true);
         if (appLinkSlotId_ == sid) appLinkAlert_.dismiss();
         const int i = findTabIndexBySlotId(sid);
@@ -5404,6 +5408,24 @@ WebTabCallbacks SafariumApp::callbacksForTab(uint64_t sid) {
         // Pin while the outgoing document is still visible. OnLoadStart
         // can be delivered after Chromium has already cleared its surface.
         slot.tab->consumeFrame(slot.frame);
+#ifdef __APPLE__
+        // Native form edits need not repaint the cached toolbar snapshot.
+        // Leave the child live and block the loading callback's cached fallback
+        // until we have a capture requested after the edit, or the page commits.
+        if (captureAfter != std::chrono::steady_clock::time_point{}) {
+            const auto surface = slot.frame.nativeSurface();
+            if (!surface || !fitsHistoryPane(slot.frame) || macCaptureViewport(*surface).requestedAt < captureAfter) {
+                slot.reloadHold = true;
+                slot.reloadHoldStartedAt = time_;
+                slot.nativeRevealUntil = 0.f;
+                slot.pendingCoverCapture = captureAfter;
+                slot.releaseReloadOnScroll = true;
+                slot.tab->captureLiveFrameFast({});
+                wakeDisplay();
+                return;
+            }
+        }
+#endif
         beginReloadHold(slot);
         // A local link can commit before the next display tick. Finish the
         // opaque cover before returning control to Chromium, as in GoBack.
@@ -5446,7 +5468,7 @@ WebTabCallbacks SafariumApp::callbacksForTab(uint64_t sid) {
             !swipe_.visuals() && slot.tab && !slot.tab->hasNativeChildView())
             beginReloadHold(slot);
         if (slot.reloadHold && !slot.reloadHoldFrame && slot.shellCover == WebTabSlot::ShellCover::none) {
-            // Scrolling released the cover before this commit.
+            // Input released the cover or the outgoing capture missed commit.
             clearReloadHold(slot);
         } else if (slot.reloadHold) {
             slot.reloadHoldCommitted = true;
@@ -5465,7 +5487,7 @@ WebTabCallbacks SafariumApp::callbacksForTab(uint64_t sid) {
         slot.hasFullWidthOpaqueStickyHeader = false;
         slot.extendsTopColor = false;
         slot.stickyHeaderSettled = false;
-        slot.pendingSettleSnapshotAt = 0.f;
+        slot.pendingSettleSnapshotAt = {};
         slot.toolbarDark.reset();
         if (slot.pageIcon) {
             slot.pageIcon = {};
@@ -5903,13 +5925,18 @@ WebTabCallbacks SafariumApp::callbacksForTab(uint64_t sid) {
             st.scaleUnchanged = std::abs(slot.viewport.scale - view.scale) < 0.001f;
             st.heightUnchanged = !headerResized && std::abs(slot.viewport.height - view.height) < 0.5f;
             st.xUnchanged = std::abs(slot.viewport.x - view.x) < 0.5f;
+            if (nativeLiveBypass && boundaryChanged && view.y <= .5f) settleToolbarOrigin(slot);
+            const bool settlingOrigin = nativeLiveBypass && view.y <= .5f && toolbarEdge_.slot == sid &&
+                toolbarEdge_.navigation == slot.navigationRevision &&
+                toolbarEdge_.acceptOriginAfter > std::chrono::steady_clock::now();
             if (!shouldSkipStickyHeaderScrollRedraw(st)) {
-                slot.pendingSettleSnapshotAt = 0.f;
+                if (!settlingOrigin) slot.pendingSettleSnapshotAt = {};
                 slot.tab->requestBackgroundSnapshot();
                 wakeDisplay();
-            } else {
-                if (nativeLiveBypass) slot.pendingSettleSnapshotAt = time_ + 0.18f;
-                if (nativeLiveBypass && boundaryChanged) wakeDisplay();
+            } else if (nativeLiveBypass) {
+                if (!settlingOrigin)
+                    slot.pendingSettleSnapshotAt = std::chrono::steady_clock::now() + std::chrono::milliseconds(180);
+                if (boundaryChanged) wakeDisplay();
             }
         }
 #endif
@@ -5939,6 +5966,7 @@ WebTabCallbacks SafariumApp::callbacksForTab(uint64_t sid) {
             syncPageScroll(slot,true);
 #ifdef __APPLE__
             const bool nativeLiveBypass = macSupportsNativeTopContentInset() && nativeLiveToolbarActive_;
+            if (nativeLiveBypass && boundaryChanged && y <= .5f) settleToolbarOrigin(slot);
 #else
             const bool nativeLiveBypass = false;
 #endif
@@ -8876,7 +8904,7 @@ const char* settingsPaneTitle(int pane) {
 
 float SafariumApp::settingsPaneHeightFor(int pane) const {
     switch (std::clamp(pane, 0, 11)) {
-    case 0: return 542.f + 96.f;
+    case 0: return 508.f + 96.f;
     case 1: return 318.f + 96.f;
     case 2: return 414.f + 96.f;
     case 3: return 456.f + 96.f;
@@ -8888,7 +8916,7 @@ float SafariumApp::settingsPaneHeightFor(int pane) const {
     case 9: return 238.f + 96.f;
     case 10: return aiSettingsPane_.preferredContentHeight(*profile_->aiGate) + 96.f;
     case 11: return profilesSettingsPane_.preferredContentHeight(profile_->profiles) + 96.f;
-    default: return 542.f + 96.f;
+    default: return 508.f + 96.f;
     }
 }
 
@@ -8902,7 +8930,7 @@ void SafariumApp::setSettingsTab(int tab) {
         for (auto* popup : {&settingsStartupPopup_, &settingsNewWinPopup_, &settingsNewTabPopup_,
                             &settingsDownloadsPopup_, &settingsSearchPopup_, &settingsPrivateSearchPopup_, &settingsUI_.suggestionLayoutPopup,
                             &settingsUI_.removeHistoryPopup, &settingsUI_.removeDownloadsPopup,
-                            &settingsUI_.appIconPopup, &settingsUI_.appNamePopup,
+                            &settingsUI_.appNamePopup,
                             &settingsUI_.styleSheetPopup, &settingsUI_.defaultEncodingPopup,
                             &protectionLevel_, &minFont_, &trackingScope_, &openPagesPopup_, &autoClosePopup_})
             popup->blur();
@@ -10448,8 +10476,12 @@ void SafariumApp::tick(float dt) {
 #ifdef __APPLE__
     if (bar_.selected >= 0 && bar_.selected < int(webTabs_.size())) {
         auto& activeSlot = webTabs_[bar_.selected];
-        if (activeSlot.pendingSettleSnapshotAt > 0.f && time_ >= activeSlot.pendingSettleSnapshotAt) {
-            activeSlot.pendingSettleSnapshotAt = 0.f;
+        if (activeSlot.pendingSettleSnapshotAt != std::chrono::steady_clock::time_point{} &&
+            wallNow >= activeSlot.pendingSettleSnapshotAt) {
+            activeSlot.pendingSettleSnapshotAt = {};
+            if (toolbarEdge_.slot == activeSlot.slotId && toolbarEdge_.navigation == activeSlot.navigationRevision &&
+                activeSlot.viewport.y <= .5f && wallNow < toolbarEdge_.acceptOriginAfter)
+                activeSlot.pendingSettleSnapshotAt = toolbarEdge_.acceptOriginAfter;
             if (activeSlot.tab && activeSlot.tab->hasNativeChildView() && !activeSlot.isLoading)
                 activeSlot.tab->requestBackgroundSnapshot();
         }
@@ -13366,6 +13398,7 @@ void SafariumApp::drawAddressPanelContent(const ElementContext& ctx, DrawList& o
         const float topHitExp = hdrAllowed ? std::min(ctx.displayHeadroom, 1.65f) : 1.0f;
         const float hdrWhite = hdrAllowed ? (1.055f * std::pow(topHitExp, 1.0f / 2.4f) - 0.055f) : 1.0f;
         const bool goldenGate = bar_.goldenGateSuggestions;
+        const size_t suggestionTextStart = out.texts.size();
         const Vec4 selBlue = Vec4::rgba(0.11f, 0.45f, 0.96f, 0.96f);
         for (int i = 0; i < int(addressRows_.size()); ++i) {
             const auto& row = addressRows_[i];
@@ -13378,8 +13411,11 @@ void SafariumApp::drawAddressPanelContent(const ElementContext& ctx, DrawList& o
             Rect r{box.x + padX, box.y + row.y, box.w - padX * 2.f, row.height};
             if (!row.header.empty())
                 putTextCmd(ctx, out, row.header, box.x + (goldenGate ? 20.f : 18.f), r.y - (goldenGate ? 14.f : 10.f),
-                           goldenGate ? 12.f : 11.5f, goldenGate ? FontWeight::Semibold : FontWeight::Medium,
-                           dark ? Vec4::rgba(1, 1, 1, 0.60f) : Vec4::rgba(0, 0, 0, 0.44f), 0, 2, boxClip);
+                           goldenGate ? 12.f : 11.5f, FontWeight::Medium,
+                           goldenGate
+                               ? (dark ? Vec4::rgba(1, 1, 1, 0.38f) : Vec4::rgba(0, 0, 0, 0.28f))
+                               : (dark ? Vec4::rgba(1, 1, 1, 0.60f) : Vec4::rgba(0, 0, 0, 0.44f)),
+                           0, 2, boxClip);
             if (selected)
                 out.uiOverlayRects.push_back(makeRectCmd(ctx, r, goldenGate ? 12.f : top ? std::min(20.f, r.h * 0.45f) : search ? 12.f : 15.f,
                                                          pressed(1, i, r) ? Vec4::hex(0x075ABE) : selBlue,
@@ -13456,6 +13492,8 @@ void SafariumApp::drawAddressPanelContent(const ElementContext& ctx, DrawList& o
                 putTextCmd(ctx, out, "sf:return", r.right() - 18.f, r.center().y, 11.0f, FontWeight::Medium,
                            Vec4{1.0f, 1.0f, 1.0f, 0.90f}, 1, 2, boxClip);
         }
+        for (size_t ti = suggestionTextStart; ti < out.texts.size(); ++ti)
+            out.texts[ti].toolbarCoverage = true;
         return;
     }
 
@@ -14343,6 +14381,18 @@ static bool usesToolbarCanvas(const WebTabSlot& slot) {
         (slot.hasFullWidthOpaqueStickyHeader || (slot.viewport.y > .5f && slot.hasDomEdgeColor));
 }
 
+void SafariumApp::settleToolbarOrigin(WebTabSlot& slot) {
+    auto& edge = toolbarEdge_;
+    if (edge.slot != slot.slotId || edge.navigation != slot.navigationRevision || !edge.sampledOrigin.w) return;
+    // Chromium reports y == 0 while its compositor is still showing the
+    // rubber-band gap. The spring can finish without another scroll event.
+    const auto now = std::chrono::steady_clock::now();
+    // The usual settle readback can return the last stretched frame when
+    // the compositor was idle. Only use the follow-up after the spring.
+    slot.pendingSettleSnapshotAt = now + std::chrono::milliseconds(180);
+    edge.acceptOriginAfter = now + std::chrono::milliseconds(600);
+}
+
 std::optional<bool> SafariumApp::fixedToolbarAppearance(const WebTabSlot& slot) const {
     if (slot.readerMode) return {};
     if (slot.viewportScale > 1.005f || pinch_.active() || slot.pinchMetricsPending || slot.viewport.pinching ||
@@ -14482,6 +14532,16 @@ void SafariumApp::drawWebView(const ElementContext& ctx, DrawList& out, std::opt
         }
         if (slot.tab && rendererRef_ && slot.tab->drawNativePage(ctx,out,*rendererRef_,webR)) return;
         if (slot.tab && slot.tab->consumeFrame(slot.frame)) revealSwipeIfReady(slot);
+#ifdef __APPLE__
+        if (slot.pendingCoverCapture && !slot.reloadHoldCommitted) {
+            const auto surface = slot.frame.nativeSurface();
+            if (surface && macCaptureViewport(*surface).requestedAt >= *slot.pendingCoverCapture &&
+                fitsHistoryPane(slot.frame)) {
+                beginReloadHold(slot);
+                slot.releaseReloadOnScroll = true;
+            }
+        }
+#endif
         // The tick or load callback may already have consumed the new paint.
         // Check each revision once regardless of where it arrived.
         if (slot.reloadHold && slot.reloadHoldCommitted && slot.frame &&
@@ -14651,17 +14711,21 @@ void SafariumApp::drawWebView(const ElementContext& ctx, DrawList& out, std::opt
                                           exitFrame ? exitFrame : slot.frame;
             const float vpScale = slot.viewport.scale > .01f ? slot.viewport.scale : slot.viewportScale;
             bool nativeFrameScaleMismatch = false;
+            bool staleOrigin = false;
 #ifdef __APPLE__
             if (nativeChild) {
                 if (auto surface = slot.frame.nativeSurface()) {
                     const auto capture = macCaptureViewport(*surface);
                     nativeFrameScaleMismatch = capture.scale > .01f && std::abs(capture.scale - vpScale) > .01f;
+                    staleOrigin = capture.y > .5f || capture.requestedAt < edgeColor.acceptOriginAfter;
                 }
             }
 #endif
             const bool changingScale = zooming || nativeFrameScaleMismatch;
             const bool magnified = vpScale > 1.005f;
             const bool skipTopReadback = scale < .999f || overshoot_.returning || changingScale;
+            const bool atOrigin = slot.viewport.y <= .5f && !overlayActive;
+            const bool sampleOrigin = useLiveNativeToolbar && atOrigin && !skipTopReadback && !magnified;
             if (slot.readerMode || (useLiveNativeToolbar && !overlayActive && liveToolbarCanvas(slot))) {
                 chromeColor = pageBg;
             } else if (keepEdge) {
@@ -14676,15 +14740,20 @@ void SafariumApp::drawWebView(const ElementContext& ctx, DrawList& out, std::opt
                         1.f);
                 } else if (canvasVeil && !videoColor) {
                     chromeColor = pageBg;
-                } else if (useLiveNativeToolbar && !overlayActive && !videoColor &&
-                           slot.viewport.y <= .5f && slot.hasDomEdgeColor) {
+                } else if (sampleOrigin && !videoColor && staleOrigin && edgeColor.sampledOrigin.w) {
+                    // The DOM edge probe can still describe the article below
+                    // the masthead when the viewport reaches zero first.
+                    chromeColor = edgeColor.sampledOrigin;
+                } else if (useLiveNativeToolbar && atOrigin && !videoColor && slot.hasDomEdgeColor) {
                     chromeColor = slot.domEdgeColor;
+                    if (sampleOrigin) edgeColor.sampledOrigin = {};
                 } else if (!videoColor) {
                     const bool preferCanvas = slot.viewport.y > .5f && slot.pageBackground.w > 0.f &&
                         !overlayActive && !settingsStore_.data().refractiveGlassToolbar;
                     chromeColor = webTopEdgeColor(presentedFrame, pageBg, 0.f, holdReloadCover ? 0 : slotDirtyMinY,
                                                   slotTopEdgeKey(this, slot.slotId, slot.navigationRevision),
-                                                  skipTopReadback, preferCanvas, slot.viewport.y <= .5f && !overlayActive);
+                                                  skipTopReadback, preferCanvas, atOrigin);
+                    if (sampleOrigin && !staleOrigin) edgeColor.sampledOrigin = chromeColor;
                 }
                 const safarium::OverlayChromeKeeper::Color fallbackBg = slot.pageBackground.w > 0.f
                     ? safarium::OverlayChromeKeeper::Color{slot.pageBackground.x, slot.pageBackground.y,
@@ -16961,6 +17030,7 @@ void SafariumApp::buildDrawList(DrawList& out, Renderer& renderer) {
     bar_.sidebarInset = currentSidebarVisibleW();
     bar_.layout(vpW_, vpH_);
     bar_.showFullWebsiteAddress = settingsStore_.data().showFullWebsiteAddress;
+    bar_.searchEngine = settingsStore_.data().effectiveSearchEngine(privateMode_);
     {
         const bool selDark = toolbarCtx.darkMode || bar_.privateMode;
         Vec4 selColor = selDark ? Vec4::hex(0x2e587d) : Vec4::hex(0xb4d7ff);
@@ -17453,7 +17523,12 @@ void SafariumApp::updateDisplayIdleState() {
     for (int i = 0; i < int(webTabs_.size()); ++i) {
         const auto& slot = webTabs_[i];
         if (slot.readerRecheckAt > 0.0) considerWake(std::max(0.02, slot.readerRecheckAt - now));
-        if (i == bar_.selected) continue;
+        if (i == bar_.selected) {
+            if (slot.pendingSettleSnapshotAt != std::chrono::steady_clock::time_point{})
+                considerWake(std::max(.001, std::chrono::duration<double>(
+                    slot.pendingSettleSnapshotAt - std::chrono::steady_clock::now()).count()));
+            continue;
+        }
         if (slot.bgSnapshotDueAt > 0.0) considerWake(std::max(0.02, slot.bgSnapshotDueAt - now));
         if (slot.bgSnapshotRetryAt > 0.0) considerWake(std::max(0.02, slot.bgSnapshotRetryAt - now));
     }

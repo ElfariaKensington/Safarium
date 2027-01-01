@@ -15,7 +15,7 @@ if(MSVC)
 endif()
 
 # Desktop builds share a single, verified upstream release.
-set(SAFARIUM_LIQUIDGLASS_REVISION d526fe55e564e9c709fae761665181a45ee4d491)
+set(SAFARIUM_LIQUIDGLASS_REVISION d6f1df4225f02ebab9b3a602c011755ee181a9ab)
 set(SAFARIUM_LIQUIDGLASS_DIR "" CACHE PATH "Optional clean checkout of the pinned LiquidGlassCPP revision")
 if(SAFARIUM_LIQUIDGLASS_DIR)
     find_package(Git REQUIRED)
@@ -44,7 +44,7 @@ else()
     FetchContent_Declare(liquidglasscpp
         SOURCE_SUBDIR safarium_deferred_build
         URL "https://codeload.github.com/ElfariaKensington/LiquidGlassCPP/tar.gz/${SAFARIUM_LIQUIDGLASS_REVISION}"
-        URL_HASH SHA256=7195e960d10344571f4f8df740e77f8a9d0968bf2896f16ccb6632bf471416b5)
+        URL_HASH SHA256=c47e2cceb2d232b1a517ed363683d7d4af89cec2b19bb8d22d6993ed929c4e87)
     FetchContent_MakeAvailable(liquidglasscpp)
     set(LG_SOURCE_DIR "${liquidglasscpp_SOURCE_DIR}")
 endif()
@@ -663,6 +663,10 @@ if(BUILD_TESTING)
             set_tests_properties(SafariumActivationClickTests PROPERTIES TIMEOUT 30 RUN_SERIAL TRUE
                 ENVIRONMENT "SAFARIUM_TEST_ACTIVATION_CLICK=1"
                 PASS_REGULAR_EXPRESSION "Activation click checks completed")
+            add_test(NAME SafariumSidebarSyncTests COMMAND SafariumLiveTabTests --test-type)
+            set_tests_properties(SafariumSidebarSyncTests PROPERTIES TIMEOUT 35 RUN_SERIAL TRUE SKIP_RETURN_CODE 77
+                ENVIRONMENT "SAFARIUM_TEST_SIDEBAR_SYNC=1"
+                FAIL_REGULAR_EXPRESSION "Skipping CefShutdown")
             target_compile_definitions(SafariumLiveTabTests PRIVATE SAFARIUM_HEADLESS_TESTS=1)
             target_include_directories(SafariumLiveTabTests PRIVATE src "${BROWSER_CORE}"
                 "${SAFARIUM_CEF_ROOT}" "${CMAKE_CURRENT_BINARY_DIR}")
@@ -673,7 +677,7 @@ if(BUILD_TESTING)
                     "$<TARGET_FILE_DIR:SafariumLiveTabTests>/"
                 VERBATIM)
             target_link_libraries(SafariumLiveTabTests PRIVATE SafariumGlass SQLite3::SQLite3 "${_safarium_cef_wrapper_target}"
-                "-framework Security" "-framework Foundation" "-framework CoreImage" "-framework ImageIO" "-framework IOSurface" "-framework ApplicationServices" "-weak_framework ScreenCaptureKit")
+                "-framework Security" "-framework Foundation" "-framework CoreImage" "-framework CoreMedia" "-framework ImageIO" "-framework IOSurface" "-framework ApplicationServices" "-weak_framework ScreenCaptureKit")
             # Use Chromium's test mode so CTest owns the timeout on a busy build host.
             add_test(NAME SafariumToolbarDragTests COMMAND SafariumLiveTabTests --toolbar-drags)
             add_test(NAME SafariumSelectedTextDragTests COMMAND SafariumLiveTabTests --test-type)

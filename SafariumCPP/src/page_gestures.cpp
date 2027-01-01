@@ -573,6 +573,10 @@ void SafariumApp::pageScroll(const InputEvent& ev, int x, int y, float detentsY)
     if (failed) return;
 #if defined(__APPLE__) || defined(_WIN32)
     if (ev.precise && !webFullscreen_) {
+        // A continuing drag can hold the native stretch at scrollY == 0.
+        // Start the final color check from release in that case.
+        if (native && v.y <= .5f && (dy > 0 || ends) && !v.innerUp)
+            settleToolbarOrigin(slot);
         // Chromium selects its scroll target at gesture begin and latches it.
         // Once the inner chain is exhausted, restart delivery so the same
         // physical gesture can continue on the document.

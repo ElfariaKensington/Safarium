@@ -1924,10 +1924,8 @@ public:
             });
             return;
         }
-        if (!watchNativePaints_ || method != "LayerTree.layerTreeDidChange") return;
+        if (!layerTreeEnabled_ || method != "LayerTree.layerTreeDidChange") return;
         if (paintRefreshPending_) return;
-        if (fullWidthOpaqueStickyHeader_.load(std::memory_order_acquire) &&
-            stickyHeaderSnapshotSettled_.load(std::memory_order_acquire)) return;
 
         // Fast 80ms recapture on the first paint after a quiet period (>600ms),
         // during the initial post-navigation/activation window, or while no
@@ -1992,7 +1990,7 @@ public:
         CefRefPtr<SafariumCefClient> self(this);
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, delayMs * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
             self->paintRefreshPending_ = false;
-            if (self->watchNativePaints_ && !self->detached_.load() && self->nativeContainer_) {
+            if (self->layerTreeEnabled_ && !self->detached_.load() && self->nativeContainer_) {
                 const auto fireNow = std::chrono::steady_clock::now();
                 self->lastPaintSnapshotAt_ = fireNow;
                 if ((fireNow - self->lastPaintBurstAt_) >= std::chrono::milliseconds(2500)) {
@@ -2158,9 +2156,6 @@ public:
                         self->hasHeadingBandSample_ = true;
                     }
                     if (stats.stdDev > 2.0f) self->hasCapturedBackgroundFrame_ = true;
-                    if (self->fullWidthOpaqueStickyHeader_.load(std::memory_order_acquire)) {
-                        self->stickyHeaderSnapshotSettled_.store(true, std::memory_order_release);
-                    }
                     observer = self->frameObserver_;
                 }
             }
@@ -2173,6 +2168,14 @@ public:
             dispatch_async(dispatch_get_main_queue(), ^{
                 for (const auto& cb : waiters) if (cb) cb(surface, stats.width, stats.height);
                 if (!self->detached_.load(std::memory_order_acquire)) {
+                    // A capture started before the current header appeared cannot
+                    // settle it, even if decoding finishes after the change.
+                    if (surface && pageRevision == self->nativePageRevision_ &&
+                        self->opaqueHeaderSince_ && viewport.requestedAt >= *self->opaqueHeaderSince_ &&
+                        !self->stickyHeaderSnapshotSettled_) {
+                        self->stickyHeaderSnapshotSettled_ = true;
+                        self->syncLayerTree(self->browser());
+                    }
                     if (observer && surface) observer(nullptr, stats.width, stats.height, surface);
                     if (self->callbacks_.onFrameReady) self->callbacks_.onFrameReady();
                     if (queuedFollowUp) self->requestNativeBackdropSnapshot(nullptr, true);
@@ -2181,16 +2184,23 @@ public:
         });
     }
 
+    // Chromium serializes the whole layer tree on compositor updates, even
+    // when the toolbar cannot see the moving pixels. Stop that work at the
+    // source. Header changes arrive independently from the renderer helper.
+    void syncLayerTree(CefRefPtr<CefBrowser> browser) {
+        const bool enable = watchNativePaints_ && !pinchInteractionActive_.load() && !stickyHeaderSnapshotSettled_;
+        if (enable == layerTreeEnabled_ || !browser || !browser->GetHost()) return;
+        layerTreeEnabled_ = enable;
+        browser->GetHost()->ExecuteDevToolsMethod(0, enable ? "LayerTree.enable" : "LayerTree.disable", nullptr);
+    }
+
     void watchNativePaints(CefRefPtr<CefBrowser> browser, bool active) {
         active = active && !nativeFullscreen_;
         if (!nativeContainer_ || watchNativePaints_ == active || !browser || !browser->GetHost()) return;
         awaitingPaintBaseline_ = false;
         watchNativePaints_ = active;
         documentLayer_.clear();
-        // Keep the desired state through focus, navigation and fullscreen
-        // changes. An active pinch has already paused layer notifications.
-        if (!pinchInteractionActive_.load())
-            browser->GetHost()->ExecuteDevToolsMethod(0, active ? "LayerTree.enable" : "LayerTree.disable", nullptr);
+        syncLayerTree(browser);
     }
 
     void setLiveBackdropStreaming(bool active) {
@@ -2329,6 +2339,7 @@ public:
                     self->pendingSnapshotCmdId_ = id;
                     self->pendingSnapshotPageRevision_ = self->nativePageRevision_;
                     self->pendingSnapshotViewport_ = self->lastViewport_;
+                    self->pendingSnapshotViewport_.requestedAt = std::chrono::steady_clock::now();
                     self->pendingSnapshotViewport_.cropTopFraction =
                         (self->nativeTopInset_ > 0 && self->heightPt_ > 0)
                             ? float(self->nativeTopInset_) / float(self->heightPt_ + self->nativeTopInset_)
@@ -2611,10 +2622,7 @@ public:
         // Chromium to serialize every compositor transform in the meantime.
         // Keep the document paint identity so resuming does not invent a paint.
         awaitingPaintBaseline_ = !active && watchNativePaints_ && nativeContainer_;
-        if (watchNativePaints_ && nativeContainer_) {
-            if (auto b = browser(); b && b->GetHost())
-                b->GetHost()->ExecuteDevToolsMethod(0, active ? "LayerTree.disable" : "LayerTree.enable", nullptr);
-        }
+        if (watchNativePaints_ && nativeContainer_) syncLayerTree(browser());
 #endif
     }
 
@@ -3428,7 +3436,10 @@ public:
             return true;
         }
         if (name == "sx.editable_focus" && args->GetSize() >= 1) {
-            editableFocused_.store(args->GetBool(0), std::memory_order_release);
+            const bool focused = args->GetBool(0);
+            // Scripted searches can blur the field before changing location.
+            if (editableFocused_.exchange(focused, std::memory_order_acq_rel) && !focused)
+                lastEditableBlur_ = std::chrono::steady_clock::now();
             return true;
         }
         if (name == "sx.audible" && args->GetSize() >= 1) {
@@ -3607,8 +3618,12 @@ public:
             const bool fullWidthOpaque = args->GetSize() >= 7 && args->GetBool(6);
             const bool extendColor = args->GetSize() >= 8 && args->GetBool(7);
 #if defined(__APPLE__)
-            fullWidthOpaqueStickyHeader_.store(fullWidthOpaque, std::memory_order_release);
-            stickyHeaderSnapshotSettled_.store(false, std::memory_order_release);
+            if (fullWidthOpaque) opaqueHeaderSince_ = std::chrono::steady_clock::now();
+            else opaqueHeaderSince_.reset();
+            if (std::exchange(stickyHeaderSnapshotSettled_, false)) {
+                documentLayer_.clear();
+                syncLayerTree(browser);
+            }
 #endif
             if (callbacks_.onFixedHeaderColor) {
                 callbacks_.onFixedHeaderColor(hasFixed, channel(1), channel(2), channel(3), a, overlay, fullWidthOpaque, extendColor);
@@ -4582,8 +4597,8 @@ public:
             std::lock_guard<std::mutex> lk(mu_);
             ++nativePageRevision_;
             lastViewport_ = {};
-            fullWidthOpaqueStickyHeader_.store(false, std::memory_order_release);
-            stickyHeaderSnapshotSettled_.store(false, std::memory_order_release);
+            opaqueHeaderSince_.reset();
+            stickyHeaderSnapshotSettled_ = false;
             nativeReloadBoundary_ = nativeContainer_ &&
                 (transition_type & (TT_SOURCE_MASK | TT_FORWARD_BACK_FLAG)) == TT_RELOAD;
             // A queued paint of the departing page must not count as the
@@ -4649,6 +4664,7 @@ public:
             hasCapturedBackgroundFrame_ = false;
             navigationPendingCommit_ = false;
             editableFocused_.store(false, std::memory_order_release);
+            lastEditableBlur_ = {};
             if ((!currentPixelsLocked().empty() || pendingSurface_) && lastFrameStdDev_ > 1.8f) {
                 holdDepartingFrame_ = true;
                 paintHoldStartedAt_ = std::chrono::steady_clock::now();
@@ -5228,8 +5244,11 @@ public:
         // active window still requires explicit confirmation before launch.
         if (isPrimaryMainFrame(browser, frame) && handleAppLink(url)) return true;
         if (!isNonLoadingMainFrameBrowse(frame->GetURL().ToString(), url, request)) {
-            if (!detached_.load() && callbacks_.onBeforeMainNavigation)
-                callbacks_.onBeforeMainNavigation();
+            if (!detached_.load() && callbacks_.onBeforeMainNavigation) {
+                const bool submitting = (request->GetTransitionType() & TT_SOURCE_MASK) == TT_FORM_SUBMIT;
+                callbacks_.onBeforeMainNavigation(submitting || isEditableFocused()
+                    ? std::chrono::steady_clock::now() : lastEditableBlur_);
+            }
             bool promoteLoading = false;
             bool back = false, fwd = false;
             {
@@ -5781,6 +5800,7 @@ private:
     std::string activePipFrameId_;
     bool pipActive_ = false;
     std::atomic<bool> editableFocused_{false};
+    std::chrono::steady_clock::time_point lastEditableBlur_{};
     std::atomic<bool> detached_{false};
     std::atomic<uint32_t> currentDragOp_{lg::DragOperation::None};
     bool closed_ = false;
@@ -5817,8 +5837,9 @@ private:
     std::chrono::steady_clock::time_point snapshotDeadline_{};
     bool awaitingPaintBaseline_ = false;
     bool watchNativePaints_ = false;
-    std::atomic<bool> fullWidthOpaqueStickyHeader_{false};
-    std::atomic<bool> stickyHeaderSnapshotSettled_{false};
+    bool layerTreeEnabled_ = false;
+    std::optional<std::chrono::steady_clock::time_point> opaqueHeaderSince_;
+    bool stickyHeaderSnapshotSettled_ = false;
     std::atomic<bool> liveBackdropStreaming_{false};
     std::atomic<uint64_t> frameReleaseGen_{0};
     std::chrono::steady_clock::time_point lastPaintBurstAt_{std::chrono::steady_clock::now()};
@@ -6149,6 +6170,9 @@ public:
         auto browser = client_->browser();
         return browser ? browser->GetIdentifier() : 0;
     }
+#if defined(__APPLE__) && defined(SAFARIUM_HEADLESS_TESTS)
+    bool layerTreeEnabledForTesting() const { return client_->layerTreeEnabled_; }
+#endif
 
     void setCallbacks(WebTabCallbacks callbacks) override {
         if (replies_) replies_->clearWindowRequests();
@@ -7235,6 +7259,12 @@ private:
 };
 
 } // namespace
+
+#if defined(__APPLE__) && defined(SAFARIUM_HEADLESS_TESTS)
+bool macWatchingNativePaintsForTesting(const WebTab& tab) {
+    return dynamic_cast<const CefWebTab&>(tab).layerTreeEnabledForTesting();
+}
+#endif
 
 const std::string& readerFontScript() {
     static const auto fonts = installPageFont("SafariumReader", safarium::embedded_font::NotoSerif_Variable_ttf, "100 900");

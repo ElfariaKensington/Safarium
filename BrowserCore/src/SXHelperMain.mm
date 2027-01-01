@@ -3790,7 +3790,15 @@ class SXHelperApp : public CefApp,
                 let cs;
                 try { cs = window.getComputedStyle(node); } catch (_) { return null; }
                 if (!cs) return null;
-                const bg = parseBgRGBA(cs.backgroundColor);
+                let bg = parseBgRGBA(cs.backgroundColor);
+                // In the body's top margin the hit target is html. When
+                // the root is transparent the body paints the canvas there,
+                // including any image that needs a compositor sample.
+                if (node === document.documentElement && el === node && !bg &&
+                    cs.backgroundImage === 'none' && document.body) {
+                  cs = window.getComputedStyle(document.body);
+                  bg = parseBgRGBA(cs.backgroundColor);
+                }
                 if (cs.backgroundImage && cs.backgroundImage !== 'none') {
                   // At the document origin a translucent canvas gradient ends at
                   // the inset. Extend only the solid paint beneath it. An image

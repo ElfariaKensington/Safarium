@@ -140,7 +140,7 @@ struct WebTabSlot {
     bool hasFullWidthOpaqueStickyHeader = false;
     bool extendsTopColor = false;
     bool stickyHeaderSettled = false;
-    float pendingSettleSnapshotAt = 0.f;
+    std::chrono::steady_clock::time_point pendingSettleSnapshotAt{};
     bool hasDomEdgeColor = false;
     lg::Vec4 domEdgeColor{};
     bool darkPage = false;
@@ -206,6 +206,7 @@ struct WebTabSlot {
     bool historyHold = false;
     float nativeRevealUntil = 0.f;
     lg::Image reloadHoldFrame;
+    std::optional<std::chrono::steady_clock::time_point> pendingCoverCapture;
     float reloadHoldStartedAt = 0.f;
     float reloadHoldNextCapture = 0.f;
     uint64_t reloadHoldStartNavRev = 0;
@@ -1590,10 +1591,13 @@ private:
     struct ToolbarEdgeColor {
         uint64_t slot = 0, navigation = 0;
         lg::Vec4 displayed{};
+        lg::Vec4 sampledOrigin{};
+        std::chrono::steady_clock::time_point acceptOriginAfter{};
         bool displaced = false;
         uint64_t lastDisplacedPaint = 0;
         float refreshDeadline = 0;
     } toolbarEdge_;
+    void settleToolbarOrigin(WebTabSlot& slot);
     DefaultToolbarReflection toolbarReflection_;
     std::mutex pendingNewTabMu_;
     struct PageOpen { uint64_t opener; std::string url; OpenDisposition disposition; };

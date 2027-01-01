@@ -1,4 +1,5 @@
 #pragma once
+#include "browser_settings.hpp"
 #include "context_menu.hpp"
 #include "download_popover.hpp"
 #include "elastic_scroll.hpp"
@@ -161,6 +162,7 @@ class BrowserToolbar {
     std::function<bool(const std::string&)> onAppLink;
     std::function<bool(const lg::InputEvent&)> addressKey;
     bool showFullWebsiteAddress = false;
+    SearchEngineId searchEngine = SearchEngineId::Google;
     bool overviewActive = false;
     bool nativeFullScreen = false;
     float fullScreenTitlebarReveal = 0.f;
@@ -178,6 +180,8 @@ class BrowserToolbar {
     float loadingProgressOpacity() const { return loadProgressOpacity_.value(); }
     std::function<lg::Rect(int)> separateTabRect;
     std::string displayAddress(const BrowserTab& tab) const;
+    std::string reflectedSearchQuery(const BrowserTab& tab) const;
+    std::string editableAddressForTab(const BrowserTab& tab) const;
     lg::Rect addressPanel() const;
     float addressPanelScrollY() const;
     void resetAddressPanelScroll(float scrollY = 0.f);

@@ -2,7 +2,14 @@
 #include "system_wheel.hpp"
 #include "store_json.hpp"
 #import <AppKit/AppKit.h>
+#import <CoreImage/CoreImage.h>
+#import <ImageIO/ImageIO.h>
+#import <QuartzCore/QuartzCore.h>
+#import <ScreenCaptureKit/ScreenCaptureKit.h>
+#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #include <cstdio>
+#include <mutex>
+#include <vector>
 
 // The offscreen test window has no system drag loop. Supply the AppKit
 // destination with a private pasteboard and the actual source fragment.
@@ -317,6 +324,22 @@ int exerciseMacWindowButtons(safarium::SafariumApp& app) {
     }
 }
 
+// Hold foreground activation without covering either browser or involving
+// any of the user's applications. Exit on handoff or if the host fails.
+int runMacActivationPeer() {
+    @autoreleasepool {
+        [NSApplication.sharedApplication setActivationPolicy:NSApplicationActivationPolicyAccessory];
+        [NSNotificationCenter.defaultCenter addObserverForName:NSApplicationDidResignActiveNotification
+            object:NSApp queue:nil usingBlock:^(NSNotification*) { [NSApp terminate:nil]; }];
+        dispatch_async(dispatch_get_main_queue(), ^{ [NSApp activateIgnoringOtherApps:YES]; });
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+            [NSApp terminate:nil];
+        });
+        [NSApp run];
+        return 0;
+    }
+}
+
 // Drive the same native window and renderer as a normal click. A focus event
 // alone cannot tell us whether AppKit has already delivered the mouse press.
 int exerciseMacActivationClicks(safarium::SafariumApp& app, const std::string& url) {
@@ -324,12 +347,27 @@ int exerciseMacActivationClicks(safarium::SafariumApp& app, const std::string& u
         app.setReducedMotion(true);
         app.settingsStore().data().tabLayout = "compact";
         __block NSWindow* browser = nil;
-        NSWindow* peer = [[NSWindow alloc] initWithContentRect:NSMakeRect(50, 50, 150, 90)
-            styleMask:NSWindowStyleMaskTitled backing:NSBackingStoreBuffered defer:NO];
-        peer.releasedWhenClosed = NO;
-        peer.alphaValue = 0;
-        __block int phase = 0, result = 1;
-        const auto deadline = NSProcessInfo.processInfo.systemUptime + 14;
+        __block NSWindow* peer = nil;
+        auto lifecycle = app.configureNativeApplication();
+        auto second = std::make_shared<safarium::SafariumApp>(false, app.browserProfile());
+        second->setReducedMotion(true);
+        const bool systemInput = std::getenv("SAFARIUM_TEST_SYSTEM_CLICKS") != nullptr;
+        if (systemInput && !CGPreflightPostEventAccess()) {
+            std::fprintf(stderr, "Activation click failure: system event posting is unavailable\n");
+            return 1;
+        }
+        auto leaveApp = ^bool {
+            NSTask* task = [NSTask new];
+            task.executableURL = NSBundle.mainBundle.executableURL;
+            task.arguments = @[@"--activation-peer"];
+            return [task launchAndReturnError:nil];
+        };
+        enum Phase { setup, load, openPeer, clickExposed, checkExposed, clickOverlap, checkOverlap,
+                     clickPage, checkPage, clickCurrent, checkCurrent, checkTab, checkAddress };
+        __block Phase phase = setup;
+        __block int result = 1;
+        __block double clickTime = 0;
+        const auto deadline = NSProcessInfo.processInfo.systemUptime + 20;
         NSTimer* timer = [NSTimer scheduledTimerWithTimeInterval:.1 repeats:YES block:^(NSTimer* timer) {
             auto finish = ^(const char* error) {
                 if (error) std::fprintf(stderr, "Activation click failure in phase %d: %s\n", phase, error);
@@ -350,52 +388,114 @@ int exerciseMacActivationClicks(safarium::SafariumApp& app, const std::string& u
                 [peer makeKeyAndOrderFront:nil];
                 if (browser.isKeyWindow || !peer.isKeyWindow) return false;
                 click(p);
-                return browser.isKeyWindow;
+                return browser.isKeyWindow && app.toolbar().active() && !second->toolbar().active();
             };
             if (NSProcessInfo.processInfo.systemUptime > deadline) return finish("timeout");
-            if (!NSApp.active) return;
+            if (clickTime && NSProcessInfo.processInfo.systemUptime - clickTime > 2)
+                return finish("the browser did not activate while the other app was running");
+            if (phase == clickExposed || phase == clickOverlap || phase == clickPage || phase == clickCurrent) {
+                if (NSApp.active) return;
+                // NSApp.sendEvent bypasses WindowServer's activation path. Let
+                // the system pick the receiver, with no window ID on the click.
+                const NSPoint screen = [browser convertPointToScreen:NSMakePoint(
+                    phase == clickOverlap ? 360 : 100, NSHeight(browser.contentView.bounds) - 180)];
+                NSWindow* expected = phase == clickOverlap ? peer : browser;
+                if ([NSWindow windowNumberAtPoint:screen belowWindowWithWindowNumber:0] != expected.windowNumber)
+                    return finish("test window is covered");
+                clickTime = NSProcessInfo.processInfo.systemUptime;
+                const CGPoint location = CGPointMake(screen.x, CGDisplayBounds(CGMainDisplayID()).size.height - screen.y);
+                for (auto type : {kCGEventLeftMouseDown, kCGEventLeftMouseUp}) {
+                    auto event = CGEventCreateMouseEvent(nullptr, type, location, kCGMouseButtonLeft);
+                    CGEventPost(kCGSessionEventTap, event);
+                    CFRelease(event);
+                }
+                if (phase == clickExposed) phase = checkExposed;
+                else if (phase == clickOverlap) phase = checkOverlap;
+                else if (phase == clickPage) phase = checkPage;
+                else phase = checkCurrent;
+                return;
+            }
+            if (!NSApp.active || (clickTime && !NSApp.keyWindow)) return;
+            clickTime = 0;
             const auto& bar = app.toolbar();
-            if (!phase) {
+            if (phase == setup) {
                 browser = NSApp.keyWindow;
-                if (!browser || browser == peer) return;
+                if (!browser) return;
                 app.setNativeWindowHandleForTesting(browser.windowNumber);
                 app.navigateActiveTab(url);
                 app.openBackgroundTab(url + "#other");
-                ++phase;
+                phase = load;
                 return;
             }
             const auto& title = bar.tabs[bar.selected].title;
             const lg::Vec2 page{210, 180};
-            if (phase == 1 && title == "Loaded" && app.activeTabHasNativeChildView()) {
+            if (phase == load && title == "Loaded" && app.activeTabHasNativeChildView()) {
                 app.executeActiveTabJs(R"JS(
                     for (const type of ["mousedown", "mouseup", "click"])
                         document.addEventListener(type, () => document.title += " " + type, true);
                     document.title = "Ready";
                 )JS");
-                ++phase;
-            } else if (phase == 2 && title == "Ready") {
+                phase = openPeer;
+            } else if (phase == openPeer && title == "Ready") {
+                if (!app.openWindow(second)) return finish("could not open second browser");
+                peer = NSApp.keyWindow;
+                if (!peer || peer == browser) return finish("second browser did not become key");
+                const NSRect work = browser.screen.visibleFrame;
+                NSRect frame = NSMakeRect(NSMinX(work) + 20, NSMinY(work) + 20, 850, 540);
+                [browser setFrame:frame display:YES];
+                [peer setFrame:NSOffsetRect(frame, 240, 0) display:YES];
+                if (systemInput) {
+                    if (!leaveApp()) return finish("could not launch foreground app");
+                    phase = clickExposed;
+                } else {
+                    if (!activate(page)) return finish("page click did not focus the window");
+                    phase = checkTab;
+                }
+            } else if (phase == checkExposed) {
+                if (!browser.isKeyWindow || !bar.active() || second->toolbar().active())
+                    return finish("external click missed the exposed browser");
+                if (title != "Ready") return finish("activation reached the page");
+                [peer orderFront:nil];
+                if (!leaveApp()) return finish("could not launch foreground app");
+                phase = clickOverlap;
+            } else if (phase == checkOverlap) {
+                if (!peer.isKeyWindow || bar.active() || !second->toolbar().active())
+                    return finish("external click missed the front browser in the overlap");
+                // Place the windows side by side, allowing a narrow overlap
+                // when the available screen is smaller than two minimum widths.
+                const NSRect work = browser.screen.visibleFrame;
+                const CGFloat width = std::max(browser.minSize.width, std::floor(NSWidth(work) / 2));
+                const NSRect left = NSMakeRect(NSMinX(work), NSMinY(work), width, NSHeight(work));
+                [browser setFrame:left display:YES];
+                [peer setFrame:NSOffsetRect(left, NSWidth(work) - width, 0) display:YES];
+                if (!leaveApp()) return finish("could not launch foreground app");
+                phase = clickPage;
+            } else if (phase == checkPage) {
+                if (!browser.isKeyWindow || !bar.active() || second->toolbar().active())
+                    return finish("direct activation missed the browser");
+                if (title != "Ready") return finish("external activation reached the page");
+                if (!leaveApp()) return finish("could not launch foreground app");
+                phase = clickCurrent;
+            } else if (phase == checkCurrent) {
+                if (!browser.isKeyWindow || !bar.active() || second->toolbar().active())
+                    return finish("clicking the last key window did not restore focus");
+                if (title != "Ready") return finish("activation clicked through the last key window");
                 if (!activate(page)) return finish("page click did not focus the window");
-                ++phase;
-            } else if (phase == 3) {
-                if (title != "Ready") return finish(title.c_str());
-                click(page);
-                ++phase;
-            } else if (phase == 4 && title == "Ready mousedown mouseup click") {
+                phase = checkTab;
+            } else if (phase == checkTab && title == "Ready mousedown mouseup click") {
                 if (bar.selected != 0 || bar.tabs.size() != 2) return finish("unexpected tabs");
                 const auto tab = bar.tabRect(1).center();
-                if (!activate(tab) || bar.selected != 0) return finish("first click switched tabs");
-                click(tab);
-                if (bar.selected != 1) return finish("second click did not switch tabs");
-                ++phase;
-            } else if (phase == 5 && title == "Loaded") {
+                if (!activate(tab) || bar.selected != 1) return finish("first click did not switch tabs");
+                phase = checkAddress;
+            } else if (phase == checkAddress && title == "Loaded") {
                 const auto address = bar.tabRect(bar.selected).center();
-                if (!activate(address) || bar.editing()) return finish("first click edited the address");
-                click(address);
-                if (!bar.editing()) return finish("second click did not edit the address");
+                if (!activate(address) || !bar.editing()) return finish("first click did not edit the address");
                 return finish(nullptr);
             }
         }];
-        lg::runPlatformApp(app);
+        lg::runPlatformApp(app, std::move(lifecycle));
+        lg::clearApplicationMenuBar();
+        lg::setNotificationActivationCallback({});
         [timer invalidate];
         app.closeWebTabs();
         return result;
@@ -534,4 +634,382 @@ bool checkMacWheelDistances() {
         if (points.x || points.y != direction * std::max(40, std::abs(pixels))) return false;
     }
     return true;
+}
+
+@interface SafariumSidebarSyncRecorder : NSObject <SCStreamOutput> {
+@public
+    std::mutex mu;
+    std::vector<std::pair<std::string, CGImageRef>> frames;
+    std::string phase;
+    CIContext* ciCtx;
+}
+@end
+
+@implementation SafariumSidebarSyncRecorder
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        ciCtx = [CIContext context];
+        phase = "idle";
+    }
+    return self;
+}
+- (void)dealloc {
+    std::lock_guard<std::mutex> lock(mu);
+    for (auto& kv : frames) {
+        if (kv.second) CGImageRelease(kv.second);
+    }
+    frames.clear();
+}
+- (void)setPhase:(const char*)name {
+    std::lock_guard<std::mutex> lock(mu);
+    phase = name ? name : "idle";
+}
+- (void)stream:(SCStream*)stream didOutputSampleBuffer:(CMSampleBufferRef)sb ofType:(SCStreamOutputType)type {
+    (void)stream;
+    if (type != SCStreamOutputTypeScreen) return;
+    CVPixelBufferRef pb = CMSampleBufferGetImageBuffer(sb);
+    if (!pb) return;
+    CFArrayRef attArr = CMSampleBufferGetSampleAttachmentsArray(sb, false);
+    if (attArr && CFArrayGetCount(attArr) > 0) {
+        NSDictionary* att = (__bridge NSDictionary*)CFArrayGetValueAtIndex(attArr, 0);
+        NSNumber* status = att[SCStreamFrameInfoStatus];
+        if (status && status.integerValue != SCFrameStatusComplete) return;
+    }
+    CIImage* ci = [CIImage imageWithCVPixelBuffer:pb];
+    CGImageRef cg = [ciCtx createCGImage:ci fromRect:ci.extent];
+    if (!cg) return;
+    std::lock_guard<std::mutex> lock(mu);
+    frames.emplace_back(phase, cg);
+}
+@end
+
+static NSView* findMetalSurfaceView(NSWindow* win) {
+    if (!win || !win.contentView) return nil;
+    for (NSView* sub in win.contentView.subviews) {
+        if ([NSStringFromClass([sub class]) containsString:@"MetalSurface"]) return sub;
+    }
+    return nil;
+}
+
+static bool saveCGImagePNG(CGImageRef cg, const std::string& path) {
+    NSURL* url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:path.c_str()]];
+    CGImageDestinationRef dst = CGImageDestinationCreateWithURL((__bridge CFURLRef)url,
+                                                                (__bridge CFStringRef)UTTypePNG.identifier, 1, nullptr);
+    if (!dst) return false;
+    CGImageDestinationAddImage(dst, cg, nullptr);
+    bool ok = CGImageDestinationFinalize(dst);
+    CFRelease(dst);
+    return ok;
+}
+
+// Verify that opening/closing/reversing the sidebar and top overshoot produce
+// zero white vertical/horizontal seam frames on a dark page in Light Mode.
+int exerciseMacSidebarSync(safarium::SafariumApp& app, const std::string& darkPageUrl, const std::string& dumpDir) {
+    @autoreleasepool {
+        app.setReducedMotion(false);
+        app.setDarkMode(false, true);
+        __block int result = 1;
+        __block int phase = 0;
+        __block double phaseStart = 0;
+        __block NSWindow* window = nil;
+        __block SCStream* stream = nil;
+        __block BOOL streamReady = NO;
+        __block BOOL streamStopped = NO;
+        __block BOOL sawSyncLayerVisible = NO;
+        __block BOOL sawHandbackAfterOpen = NO;
+        __block BOOL sawHandbackAfterClose = NO;
+        __block int overshootStep = 0;
+        SafariumSidebarSyncRecorder* recorder = [[SafariumSidebarSyncRecorder alloc] init];
+        dispatch_queue_t capQ = dispatch_queue_create("safarium.sidebar.sync.cap", DISPATCH_QUEUE_SERIAL);
+
+        const double deadline = NSProcessInfo.processInfo.systemUptime + 22.0;
+        NSTimer* timer = [NSTimer scheduledTimerWithTimeInterval:0.016 repeats:YES block:^(NSTimer* timer) {
+            const double now = NSProcessInfo.processInfo.systemUptime;
+            if (now > deadline) {
+                std::fprintf(stderr, "[SidebarSync] timeout in phase %d\n", phase);
+                if (stream && !streamStopped) {
+                    streamStopped = YES;
+                    [stream stopCaptureWithCompletionHandler:^(NSError*) {}];
+                }
+                [timer invalidate];
+                lg::requestApplicationQuit();
+                return;
+            }
+            if (phase == 0) {
+                window = NSApp.keyWindow;
+                if (!window || !NSApp.active) return;
+                app.setNativeWindowHandleForTesting(window.windowNumber);
+                app.setDarkMode(false, true);
+                app.setSidebarOpen(false, true);
+                app.navigateActiveTab(darkPageUrl);
+                phase = 1;
+                phaseStart = now;
+                return;
+            }
+            if (phase == 1) {
+                const auto& bar = app.toolbar();
+                const auto& title = bar.tabs[bar.selected].title;
+                if (app.isActiveWebLoading() || !app.activeTabHasNativeChildView() || title != "DarkSidebarTest") return;
+                if (now - phaseStart < 0.35) return;
+                const CGWindowID wid = (CGWindowID)window.windowNumber;
+                const int capW = std::max(400, (int)std::lround(window.frame.size.width));
+                const int capH = std::max(300, (int)std::lround(window.frame.size.height));
+                phase = 2;
+                [SCShareableContent getShareableContentExcludingDesktopWindows:NO
+                                                           onScreenWindowsOnly:NO
+                                                             completionHandler:^(SCShareableContent* content, NSError* err) {
+                    if (err || !content) {
+                        std::fprintf(stderr, "[SidebarSync] ScreenCaptureKit unavailable: %s\n",
+                                     err ? err.localizedDescription.UTF8String : "null");
+                        dispatch_async(dispatch_get_main_queue(), ^{
+                            result = 77; // skip when Screen Recording permission is unavailable
+                            [timer invalidate];
+                            lg::requestApplicationQuit();
+                        });
+                        return;
+                    }
+                    SCWindow* target = nil;
+                    for (SCWindow* w in content.windows) {
+                        if (w.windowID == wid) { target = w; break; }
+                    }
+                    if (!target) {
+                        std::fprintf(stderr, "[SidebarSync] target window not found\n");
+                        dispatch_async(dispatch_get_main_queue(), ^{
+                            [timer invalidate];
+                            lg::requestApplicationQuit();
+                        });
+                        return;
+                    }
+                    SCContentFilter* filter = [[SCContentFilter alloc] initWithDesktopIndependentWindow:target];
+                    SCStreamConfiguration* cfg = [[SCStreamConfiguration alloc] init];
+                    cfg.width = capW;
+                    cfg.height = capH;
+                    cfg.minimumFrameInterval = CMTimeMake(1, 120);
+                    cfg.queueDepth = 8;
+                    cfg.showsCursor = NO;
+                    SCStream* s = [[SCStream alloc] initWithFilter:filter configuration:cfg delegate:nil];
+                    NSError* addErr = nil;
+                    if (![s addStreamOutput:recorder type:SCStreamOutputTypeScreen sampleHandlerQueue:capQ error:&addErr]) {
+                        std::fprintf(stderr, "[SidebarSync] addStreamOutput failed\n");
+                        dispatch_async(dispatch_get_main_queue(), ^{
+                            [timer invalidate];
+                            lg::requestApplicationQuit();
+                        });
+                        return;
+                    }
+                    [s startCaptureWithCompletionHandler:^(NSError* startErr) {
+                        dispatch_async(dispatch_get_main_queue(), ^{
+                            if (startErr) {
+                                std::fprintf(stderr, "[SidebarSync] startCapture failed: %s\n",
+                                             startErr.localizedDescription.UTF8String);
+                                result = 77;
+                                [timer invalidate];
+                                lg::requestApplicationQuit();
+                                return;
+                            }
+                            stream = s;
+                            streamReady = YES;
+                        });
+                    }];
+                }];
+                return;
+            }
+            if (phase == 2) {
+                if (!streamReady) return;
+                [recorder setPhase:"open"];
+                app.setSidebarOpen(true);
+                phase = 3;
+                phaseStart = now;
+                return;
+            }
+            auto inspectLayers = [](NSWindow* w, BOOL* syncVis, float* mlOpacity) {
+                *syncVis = NO;
+                *mlOpacity = 1.0f;
+                NSView* surf = findMetalSurfaceView(w);
+                if (!surf || !surf.layer) return;
+                for (CALayer* sub in surf.layer.sublayers) {
+                    if ([sub isKindOfClass:[CAMetalLayer class]]) *mlOpacity = sub.opacity;
+                    else if (!sub.isHidden) *syncVis = YES;
+                }
+            };
+            if (phase == 3) {
+                BOOL sv = NO; float op = 1.0f;
+                inspectLayers(window, &sv, &op);
+                if (sv) sawSyncLayerVisible = YES;
+                if (now - phaseStart < 0.60) return;
+                inspectLayers(window, &sv, &op);
+                if (!sv && op > 0.99f) sawHandbackAfterOpen = YES;
+                [recorder setPhase:"close"];
+                app.setSidebarOpen(false);
+                phase = 4;
+                phaseStart = now;
+                return;
+            }
+            if (phase == 4) {
+                BOOL sv = NO; float op = 1.0f;
+                inspectLayers(window, &sv, &op);
+                if (sv) sawSyncLayerVisible = YES;
+                if (now - phaseStart < 0.60) return;
+                inspectLayers(window, &sv, &op);
+                if (!sv && op > 0.99f) sawHandbackAfterClose = YES;
+                [recorder setPhase:"reverse_open"];
+                app.setSidebarOpen(true);
+                phase = 5;
+                phaseStart = now;
+                return;
+            }
+            if (phase == 5) {
+                if (now - phaseStart < 0.14) return;
+                [recorder setPhase:"reverse_close"];
+                app.setSidebarOpen(false);
+                phase = 6;
+                phaseStart = now;
+                return;
+            }
+            if (phase == 6) {
+                if (now - phaseStart < 0.50) return;
+                [recorder setPhase:"overshoot"];
+                overshootStep = 0;
+                phase = 7;
+                phaseStart = now;
+                return;
+            }
+            if (phase == 7) {
+                auto sendScroll = [&](lg::ScrollPhase sp, float dy) {
+                    auto ev = lg::InputEvent::signal(lg::InputEvent::Scroll);
+                    ev.x = 500; ev.y = 400; ev.dy = dy; ev.precise = true; ev.phase = sp;
+                    ev.contactCount = (sp == lg::ScrollPhase::Ended) ? 0 : 2;
+                    ev.contactSource = lg::GestureContactSource::PhysicalIndirect;
+                    app.onInput(ev);
+                };
+                if (overshootStep == 0) sendScroll(lg::ScrollPhase::Began, 22.f);
+                else if (overshootStep < 8) sendScroll(lg::ScrollPhase::Changed, 26.f);
+                else if (overshootStep == 8) sendScroll(lg::ScrollPhase::Ended, 0.f);
+                ++overshootStep;
+                if (now - phaseStart < 0.70) return;
+                phase = 8;
+                streamStopped = YES;
+                [stream stopCaptureWithCompletionHandler:^(NSError*) {
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        phase = 9;
+                    });
+                }];
+                return;
+            }
+            if (phase == 9) {
+                std::lock_guard<std::mutex> lock(recorder->mu);
+                int total = (int)recorder->frames.size();
+                int verticalWhiteSeamFrames = 0;
+                int bodyWhiteSeamFrames = 0;
+                int overshootWhiteFrames = 0;
+                int missingToolbarUiFrames = 0;
+                std::string firstIssue;
+                int saved = 0;
+                for (int fi = 0; fi < total; ++fi) {
+                    const auto& [ph, cg] = recorder->frames[fi];
+                    const size_t w = CGImageGetWidth(cg);
+                    const size_t h = CGImageGetHeight(cg);
+                    if (w < 320 || h < 420) continue;
+                    std::vector<uint8_t> px(w * h * 4);
+                    CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+                    CGContextRef ctx = CGBitmapContextCreate(px.data(), w, h, 8, w * 4, cs,
+                                                             uint32_t(kCGImageAlphaPremultipliedLast) | uint32_t(kCGBitmapByteOrder32Big));
+                    CGContextDrawImage(ctx, CGRectMake(0, 0, w, h), cg);
+                    CGContextRelease(ctx);
+                    CGColorSpaceRelease(cs);
+
+                    // 0) Verify toolbar icons/text rendered (right toolbar pill glyphs must have bright pixels)
+                    int rightGlyphPixels = 0;
+                    for (size_t y = 16; y < 38 && y < h; ++y) {
+                        for (size_t x = w > 180 ? w - 160 : 0; x + 8 < w; ++x) {
+                            const size_t idx = (y * w + x) * 4;
+                            if (px[idx] > 140 && px[idx + 1] > 140 && px[idx + 2] > 140) ++rightGlyphPixels;
+                        }
+                    }
+                    const bool missingUi = rightGlyphPixels < 25;
+                    if (missingUi) ++missingToolbarUiFrames;
+
+                    // 1) Scan lower dark band y=[360..h-30], x=[12..280] where both sidebar and dark page have zero white text
+                    int maxWhiteColInBody = 0;
+                    int worstX = -1;
+                    const size_t yBody0 = std::min<size_t>(360, h / 2);
+                    const size_t yBody1 = h - 30;
+                    const size_t xMax = std::min<size_t>(280, w - 12);
+                    for (size_t x = 12; x < xMax; ++x) {
+                        int colBright = 0;
+                        for (size_t y = yBody0; y < yBody1; ++y) {
+                            const size_t idx = (y * w + x) * 4;
+                            if (px[idx] > 175 && px[idx + 1] > 175 && px[idx + 2] > 175) ++colBright;
+                        }
+                        if (colBright > maxWhiteColInBody) {
+                            maxWhiteColInBody = colBright;
+                            worstX = (int)x;
+                        }
+                    }
+                    // 2) Full-height vertical seam check y=[60..h-30], x=[12..280]
+                    int maxVertBright = 0;
+                    for (size_t x = 12; x < xMax; ++x) {
+                        int colBright = 0;
+                        for (size_t y = 60; y < yBody1; ++y) {
+                            const size_t idx = (y * w + x) * 4;
+                            if (px[idx] > 175 && px[idx + 1] > 175 && px[idx + 2] > 175) ++colBright;
+                        }
+                        if (colBright > maxVertBright) maxVertBright = colBright;
+                    }
+                    // 3) Overshoot horizontal white bar check across page center x=[300..w-40], y=[55..140]
+                    int maxHorizBright = 0;
+                    if (ph == "overshoot" && w > 380) {
+                        for (size_t y = 55; y < std::min<size_t>(140, h - 30); ++y) {
+                            int rowBright = 0;
+                            for (size_t x = 300; x < w - 40; ++x) {
+                                const size_t idx = (y * w + x) * 4;
+                                if (px[idx] > 175 && px[idx + 1] > 175 && px[idx + 2] > 175) ++rowBright;
+                            }
+                            if (rowBright > maxHorizBright) maxHorizBright = rowBright;
+                        }
+                    }
+
+                    const bool bodySeam = maxWhiteColInBody > 20;
+                    const bool vertSeam = maxVertBright > (int)((yBody1 - 60) * 0.35);
+                    const bool overSeam = maxHorizBright > (int)((w - 340) * 0.35);
+                    if (bodySeam) ++bodyWhiteSeamFrames;
+                    if (vertSeam) ++verticalWhiteSeamFrames;
+                    if (overSeam) ++overshootWhiteFrames;
+                    if (bodySeam || vertSeam || overSeam || missingUi) {
+                        std::fprintf(stderr, "[SEAM] f%d(%s) bodyBright=%d@x=%d vertBright=%d overBright=%d uiPx=%d\n",
+                                     fi, ph.c_str(), maxWhiteColInBody, worstX, maxVertBright, maxHorizBright, rightGlyphPixels);
+                    }
+                    if ((bodySeam || vertSeam || overSeam || missingUi) && firstIssue.empty()) {
+                        char buf[256];
+                        std::snprintf(buf, sizeof(buf), "f%d(%s) bodyBright=%d@x=%d vertBright=%d overBright=%d uiPx=%d",
+                                      fi, ph.c_str(), maxWhiteColInBody, worstX, maxVertBright, maxHorizBright, rightGlyphPixels);
+                        firstIssue = buf;
+                    }
+                    if (!dumpDir.empty() && ((bodySeam || vertSeam || overSeam || missingUi) ||
+                        (saved < 18 && (fi % std::max(1, total / 16) == 0)))) {
+                        saveCGImagePNG(cg, dumpDir + "/frame_" + std::to_string(fi) + "_" + ph + ".png");
+                        ++saved;
+                    }
+                }
+                std::fprintf(stderr,
+                             "[SidebarSync] frames=%d syncVisible=%d handbackOpen=%d handbackClose=%d "
+                             "bodySeam=%d vertSeam=%d overSeam=%d missingUi=%d %s\n",
+                             total, sawSyncLayerVisible ? 1 : 0, sawHandbackAfterOpen ? 1 : 0,
+                             sawHandbackAfterClose ? 1 : 0, bodyWhiteSeamFrames, verticalWhiteSeamFrames,
+                             overshootWhiteFrames, missingToolbarUiFrames, firstIssue.c_str());
+                if (total >= 20 && sawSyncLayerVisible && sawHandbackAfterOpen && sawHandbackAfterClose &&
+                    bodyWhiteSeamFrames == 0 && verticalWhiteSeamFrames == 0 && overshootWhiteFrames == 0 &&
+                    missingToolbarUiFrames == 0) {
+                    result = 0;
+                }
+                [timer invalidate];
+                lg::requestApplicationQuit();
+            }
+        }];
+        lg::runPlatformApp(app);
+        [timer invalidate];
+        app.closeWebTabs();
+        return result;
+    }
 }

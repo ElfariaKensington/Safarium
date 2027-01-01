@@ -1447,7 +1447,7 @@ BrowserToolbar::Hit BrowserToolbar::hit(Vec2 p) const {
             std::abs(p.x - ui.close) < 9 && std::abs(p.y - 26) < 10)
             return {Part::Close, j};
         const bool typedAway = editor && (!addressCompletion.suffix.empty() || bool(addressCompletion.iconOverride) ||
-                                          !addressCompletion.symbolOverride.empty() || edit_.text != editableAddress(tabs[j].address));
+                                          !addressCompletion.symbolOverride.empty() || edit_.text != editableAddressForTab(tabs[j]));
         const bool webAddress = !overviewActive && !tabs[j].address.empty() && !tabs[j].address.starts_with("safarium://") && !typedAway;
         if (j == selected && std::abs(p.y - 26) <= 11) {
             const bool indicator = !editor && bool(tabs[j].pageIndicator) && (ui.disclosure || standaloneAddress() || r.w >= 112.f);
@@ -1694,6 +1694,10 @@ static std::string editableAddress(const std::string &url) {
         return url.substr(0, url.size() - 1);
     return url;
 }
+std::string BrowserToolbar::editableAddressForTab(const BrowserTab &tab) const {
+    if (auto query = reflectedSearchQuery(tab); !query.empty()) return query;
+    return editableAddress(tab.address);
+}
 float BrowserToolbar::addressProgress() const {
     if (!active_) return 0.f;
     if (reducedMotion_) return editing_ ? 1.f : 0.f;
@@ -1706,7 +1710,7 @@ bool BrowserToolbar::showAddressEditor(const BrowserTab &tab) const {
     if (editing_) return true;
     // Keep the outgoing URL visible, but never bring back a discarded draft.
     return addressProgress() > 0 && !overviewActive && !edit_.empty() &&
-           edit_.text == editableAddress(tab.address);
+           edit_.text == editableAddressForTab(tab);
 }
 
 void BrowserToolbar::drawAddressEditor(const ElementContext &c, DrawList &out, Renderer &renderer,
@@ -1714,7 +1718,7 @@ void BrowserToolbar::drawAddressEditor(const ElementContext &c, DrawList &out, R
     const float p = addressProgress();
     const auto &url = edit_.text;
     if (p < 1 && !label.empty() && !url.empty() && addressCompletion.suffix.empty() &&
-        url == editableAddress(tabs[selected].address) && (!editing_ || (edit_.caret == 0 && edit_.selAnchor == url.size()))) {
+        url == editableAddressForTab(tabs[selected]) && (!editing_ || (edit_.caret == 0 && edit_.selAnchor == url.size()))) {
         // Make room for the complete scheme before fading it in. The hostname
         // reaches its position in the editable URL before the two runs overlap.
         const auto scheme = url.find("://");
@@ -1828,7 +1832,7 @@ void BrowserToolbar::focusAddress() {
     departing_ = -1;
     addressCompletion = {};
     if (!editing_) {
-        edit_ = TextEditState(overviewActive ? std::string{} : editableAddress(tabs[selected].address));
+        edit_ = TextEditState(overviewActive ? std::string{} : editableAddressForTab(tabs[selected]));
         resetAddressScroll();
         if (onAddressEdited) onAddressEdited({});
     }
@@ -1972,14 +1976,155 @@ static std::string tabHost(const std::string& url) {
     return host;
 }
 
-std::string BrowserToolbar::displayAddress(const BrowserTab& tab) const {
+static bool isGoogleSearchHost(std::string_view host) {
+    if (host == "google.com") return true;
+    if (!host.starts_with("google.")) return false;
+    host.remove_prefix(7);
+    if (host.starts_with("co.")) host.remove_prefix(3);
+    else if (host.starts_with("com.")) host.remove_prefix(4);
+    return host.size() == 2 && host.find_first_not_of("abcdefghijklmnopqrstuvwxyz") == std::string_view::npos;
+}
+
+static std::string decodeSearchParam(std::string_view raw) {
+    auto hexVal = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+        return -1;
+    };
+    std::string out;
+    out.reserve(raw.size());
+    for (size_t i = 0; i < raw.size(); ++i) {
+        if (raw[i] == '+') {
+            out.push_back(' ');
+        } else if (raw[i] == '%' && i + 2 < raw.size()) {
+            const int hi = hexVal(raw[i + 1]);
+            const int lo = hexVal(raw[i + 2]);
+            if (hi >= 0 && lo >= 0) {
+                out.push_back(static_cast<char>((hi << 4) | lo));
+                i += 2;
+                continue;
+            }
+            out.push_back(raw[i]);
+        } else {
+            out.push_back(raw[i]);
+        }
+    }
+    return out;
+}
+
+std::string BrowserToolbar::reflectedSearchQuery(const BrowserTab& tab) const {
+    if (showFullWebsiteAddress || tab.address.empty()) return {};
+    const std::string_view url = tab.address;
+    const size_t schemePos = url.find("://");
+    if (schemePos == std::string_view::npos) return {};
+    std::string scheme(url.substr(0, schemePos));
+    for (auto& ch : scheme) ch = char(std::tolower(static_cast<unsigned char>(ch)));
+    if (scheme != "http" && scheme != "https") return {};
+
+    auto host = tabHost(tab.address);
+    for (auto& ch : host) ch = char(std::tolower(static_cast<unsigned char>(ch)));
+    if (host.starts_with("www.")) host.erase(0, 4);
+    if (host.empty()) return {};
+
+    const size_t afterScheme = schemePos + 3;
+    const size_t pathStart = url.find('/', afterScheme);
+    const size_t queryStart = url.find('?', afterScheme);
+    const size_t fragStart = url.find('#', afterScheme);
+    if (queryStart == std::string_view::npos || (fragStart != std::string_view::npos && queryStart > fragStart))
+        return {};
+    std::string path;
+    if (pathStart != std::string_view::npos && pathStart < queryStart) {
+        path = std::string(url.substr(pathStart, queryStart - pathStart));
+        for (auto& ch : path) ch = char(std::tolower(static_cast<unsigned char>(ch)));
+    }
+
+    std::string_view paramName;
+    switch (searchEngine) {
+        case SearchEngineId::Google:
+            if (isGoogleSearchHost(host) && (path == "/search" || path == "/search/")) paramName = "q";
+            break;
+        case SearchEngineId::DuckDuckGo:
+            if (host == "duckduckgo.com" && (path.empty() || path == "/")) paramName = "q";
+            break;
+        case SearchEngineId::Bing:
+            if (host == "bing.com" && (path == "/search" || path == "/search/" ||
+                                       path == "/images/search" || path == "/images/search/" ||
+                                       path == "/news/search" || path == "/news/search/" ||
+                                       path == "/videos/search" || path == "/videos/search/"))
+                paramName = "q";
+            break;
+        case SearchEngineId::Yahoo:
+            if (host == "search.yahoo.com" && (path == "/search" || path.starts_with("/search/")))
+                paramName = "p";
+            break;
+        case SearchEngineId::Ecosia:
+            if (host == "ecosia.org" && (path == "/search" || path.starts_with("/search/"))) paramName = "q";
+            break;
+        case SearchEngineId::Perplexity:
+            if (host == "perplexity.ai" && (path == "/search" || path.starts_with("/search/"))) paramName = "q";
+            break;
+        case SearchEngineId::Kagi:
+            if (host == "kagi.com" && (path == "/search" || path.starts_with("/search/"))) paramName = "q";
+            break;
+        case SearchEngineId::Startpage:
+            if (host == "startpage.com" && (path == "/do/search" || path == "/do/search/")) paramName = "q";
+            break;
+        case SearchEngineId::Brave:
+            if (host == "search.brave.com" && (path == "/search" || path == "/search/")) paramName = "q";
+            break;
+    }
+    if (paramName.empty()) return {};
+
+    const size_t queryEnd = (fragStart == std::string_view::npos) ? url.size() : fragStart;
+    const std::string_view queryPart = url.substr(queryStart + 1, queryEnd - (queryStart + 1));
+    size_t pos = 0;
+    while (pos < queryPart.size()) {
+        size_t amp = queryPart.find('&', pos);
+        if (amp == std::string_view::npos) amp = queryPart.size();
+        const std::string_view pair = queryPart.substr(pos, amp - pos);
+        pos = amp + 1;
+        const size_t eq = pair.find('=');
+        if (eq == std::string_view::npos) continue;
+        std::string key = decodeSearchParam(pair.substr(0, eq));
+        for (auto& ch : key) ch = char(std::tolower(static_cast<unsigned char>(ch)));
+        if (key != paramName) continue;
+
+        std::string value = decodeSearchParam(pair.substr(eq + 1));
+        const size_t first = value.find_first_not_of(" \t\r\n");
+        if (first == std::string::npos) return {};
+        const size_t last = value.find_last_not_of(" \t\r\n");
+        value = value.substr(first, last - first + 1);
+        if (value.empty()) return {};
+
+        // Match Safari 27 SearchProvidersController anti-spoofing rules:
+        // reject control chars, any dot (domain/host-like query), or a
+        // scheme-like colon before the first whitespace.
+        bool seenSpace = false;
+        for (unsigned char ch : value) {
+            if (ch < 0x20 || ch == 0x7f || ch == '.') return {};
+            if (ch == ' ' || ch == '\t') seenSpace = true;
+            else if (ch == ':' && !seenSpace) return {};
+        }
+        return value;
+    }
+    return {};
+}
+
+static std::string tabDomain(const BrowserTab& tab) {
     if (tab.address.empty()) return "Start Page";
-    if (tab.address.starts_with("safarium://")) return addressPrompt;
-    if (showFullWebsiteAddress) return tab.address;
     auto host = tabHost(tab.address);
     if (host.empty()) return tab.address;
     for (auto& ch : host) ch = char(std::tolower(static_cast<unsigned char>(ch)));
     return host.starts_with("www.") ? host.substr(4) : host;
+}
+
+std::string BrowserToolbar::displayAddress(const BrowserTab& tab) const {
+    if (tab.address.empty()) return "Start Page";
+    if (tab.address.starts_with("safarium://")) return addressPrompt;
+    if (showFullWebsiteAddress) return tab.address;
+    if (auto query = reflectedSearchQuery(tab); !query.empty()) return query;
+    return tabDomain(tab);
 }
 
 void BrowserToolbar::arrangeTabs(bool byWebsite) {
@@ -1992,7 +2137,7 @@ void BrowserToolbar::arrangeTabs(bool byWebsite) {
     std::vector<std::string> titles, domains;
     for (const auto& tab : tabs) {
         titles.push_back(lower(tab.title));
-        domains.push_back(lower(displayAddress(tab)));
+        domains.push_back(lower(tabDomain(tab)));
     }
     std::stable_sort(order.begin(), order.end(), [&](int a, int b) {
         if (tabs[a].pinned != tabs[b].pinned) return tabs[a].pinned;
@@ -2534,7 +2679,7 @@ bool BrowserToolbar::input(const InputEvent &e) {
                 return true;
             }
             if (editing_ && !e.alt && !e.shift && e.ch == 'c' && edit_.selMin() == 0 && edit_.selMax() == edit_.text.size() &&
-                edit_.text == editableAddress(tabs[selected].address) && !edit_.text.empty()) {
+                edit_.text == editableAddressForTab(tabs[selected]) && !edit_.text.empty()) {
                 setClipboardText(tabs[selected].address);
                 return true;
             }
@@ -2564,7 +2709,7 @@ bool BrowserToolbar::input(const InputEvent &e) {
             editing_ = false;
             if (!edit_.text.empty()) {
                 if (onAppLink && onAppLink(edit_.text)) return true;
-                if (edit_.text != editableAddress(tabs[selected].address)) tabs[selected].address = edit_.text;
+                if (edit_.text != editableAddressForTab(tabs[selected])) tabs[selected].address = edit_.text;
                 send(Action::Navigate, selected);
             }
         } else if (onAddressEdited && edit_.text != before) {
@@ -3616,9 +3761,10 @@ void BrowserToolbar::drawTab(const ElementContext &c, DrawList &out, Renderer &r
     label = std::move(layout.label);
     auto icon = layout.icon;
     float titleX = layout.titleX, left = layout.left, right = layout.right;
+    const bool searchReflected = page && !reflectedSearchQuery(tab).empty();
     if (editor) {
         const bool typedAway = !addressCompletion.suffix.empty() || bool(addressCompletion.iconOverride) ||
-                               !addressCompletion.symbolOverride.empty() || edit_.text != editableAddress(tab.address);
+                               !addressCompletion.symbolOverride.empty() || edit_.text != editableAddressForTab(tab);
         const bool empty = start || typedAway;
         const bool closable = !overviewActive && tabs.size() > 1 && !tab.pinned;
         const float hot = clampf(over, 0, 1);
@@ -3634,11 +3780,11 @@ void BrowserToolbar::drawTab(const ElementContext &c, DrawList &out, Renderer &r
             else if (!addressCompletion.symbolOverride.empty())
                 putTextCmd(c, out, addressCompletion.symbolOverride, icon.center().x, cy - .5f, 13,
                            regular, toolbarInk(c, privateCurrent ? .76f : .51f), 1);
-            else if (tab.favicon && !empty)
+            else if (tab.favicon && !empty && !searchReflected)
                 drawToolbarArtwork(c, out, tab.favicon, icon, 1, privateCurrent ? 1.f : 0.f);
             else
-                putTextCmd(c, out, empty ? "sf:magnifyingglass" : file ? "sf:safari" : "sf:globe",
-                           icon.center().x, empty ? cy : cy - .5f, 13.f,
+                putTextCmd(c, out, (empty || searchReflected) ? "sf:magnifyingglass" : file ? "sf:safari" : "sf:globe",
+                           icon.center().x, (empty || searchReflected) ? cy : cy - .5f, 13.f,
                            regular, toolbarInk(c, privateCurrent ? .76f : .51f), 1);
         }
         if (reveal > .001f) drawTabClose(c, out, {ui.close, cy}, down_ == Hit{Part::Close, i} && hover_ == down_,
@@ -3696,11 +3842,11 @@ void BrowserToolbar::drawTab(const ElementContext &c, DrawList &out, Renderer &r
         if (iconAlpha > 0.005f) {
             if (narrowAudio)
                 tab.pageIndicator(c, out, {icon.center().x - 9.f, cy - 9.f, 18.f, 18.f}, iconAlpha);
-            else if (tab.favicon && !(current && start))
+            else if (tab.favicon && !(current && (start || searchReflected)))
                 drawToolbarArtwork(c, out, tab.favicon, icon, iconAlpha, dark && current ? 1.f : 0.f);
             else
-                putTextCmd(c, out, start ? (current ? "sf:magnifyingglass" : "sf:star") : file ? "sf:safari" : "sf:globe",
-                           icon.center().x + (tab.address.empty() ? 1.f : 0.f), (start && current) ? cy : cy - .5f,
+                putTextCmd(c, out, (start || (current && searchReflected)) ? (current ? "sf:magnifyingglass" : "sf:star") : file ? "sf:safari" : "sf:globe",
+                           icon.center().x + (tab.address.empty() ? 1.f : 0.f), (current && (start || searchReflected)) ? cy : cy - .5f,
                            13.f, regular,
                            toolbarInk(c, privateCurrent ? .76f * (1.f - hintAlpha) : (tab.address.empty() ? .5f : .51f * iconAlpha)), 1);
         }
@@ -3851,10 +3997,11 @@ void BrowserToolbar::drawStandaloneAddress(const ElementContext &c, DrawList &ou
         }
     }
     // Separate and Vertical omit the site favicon/globe from the address pill because the separate
-    // tab strip or vertical rail already shows each tab's icon. Keep the leading icon only on
-    // Start Page / Tab Overview or when inline address completion supplies an override.
+    // tab strip or vertical rail already shows each tab's icon. Keep the leading icon on
+    // Start Page / Tab Overview, when reflecting search terms, or when inline completion overrides it.
+    const bool searchReflected = page && !reflectedSearchQuery(tab).empty();
     const bool hasCompletionIcon = editor && (bool(addressCompletion.iconOverride) || !addressCompletion.symbolOverride.empty());
-    const bool showIcon = !page || hasCompletionIcon;
+    const bool showIcon = !page || searchReflected || hasCompletionIcon;
     const float pageEnd = tab.readerActive && !editor ? controls.leading : r.x + 34.f;
     const float left = page ? pageEnd + (indicator ? 24.f : 0.f) + (badge ? 24.f : 0.f) : r.x + 12.f;
     const float right = r.right() - (reload ? (translate ? 56.f : 34.f) : 12.f);

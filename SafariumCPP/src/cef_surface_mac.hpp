@@ -1,5 +1,6 @@
 #pragma once
 #include "image.hpp"
+#include <chrono>
 #include <cstdint>
 #include <memory>
 #include <functional>
@@ -13,6 +14,7 @@ struct CefCaptureViewport {
     float x = 0, y = 0, scale = 0;
     float fixedHeaderHeight = 0;
     float cropTopFraction = 0.0f;
+    std::chrono::steady_clock::time_point requestedAt{};
 };
 CefCaptureViewport macCaptureViewport(const lg::NativeImageSurface& surface);
 

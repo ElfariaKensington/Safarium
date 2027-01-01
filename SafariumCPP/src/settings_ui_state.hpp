@@ -92,7 +92,6 @@ struct SettingsUIState {
     lg::GlassButton setHomepageBtn{};
     lg::PopUpButton removeHistoryPopup{};
     lg::PopUpButton removeDownloadsPopup{};
-    lg::PopUpButton appIconPopup{};
     lg::PopUpButton appNamePopup{};
     lg::Checkbox openSafeFilesCheck{};
 
