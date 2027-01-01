@@ -108,9 +108,6 @@ std::vector<ToolbarButton> sidebarButtons() {
 ElementContext selectedAddressContext(ElementContext context, bool focused) {
     if (focused) {
         context.enableHoverHdrShine = false;
-        context.hdrMaxHeadroom = context.displayHeadroom = 1.f;
-        context.hdrRestingExposure = 1.f;
-        context.hdrRestingSheenOpacity = context.hdrRestingRimStrength = 0.f;
     }
     return context;
 }
@@ -3935,6 +3932,15 @@ void BrowserToolbar::drawStandaloneAddress(const ElementContext &c, DrawList &ou
         } else if (lightPill) {
             glass.shapes[0].hy += .08f;
         }
+        if (editor && lightPill && glass.hdrDisplayHeadroom > 1.02f && glass.hdrMaxHeadroom > 1.f) {
+            // Match the focused light pill PQ reference: 217.3 nits across the
+            // center face and 260.3 nits on both specular horizontal lips.
+            glass.faceWhite = 1.16f;
+            glass.maxLuma = 1.f;
+            glass.hdrRestingExposure = std::min(glass.hdrDisplayHeadroom, 260.3f / 203.f);
+            glass.hdrRestingSheenOpacity = .26f;
+            glass.hdrRestingRimStrength = .96f;
+        }
     }
     if (!privateMode && !addressContext.windowActive && addressContext.darkMode && !c.custom && out.uiMainRects.size() > firstRect) {
         out.uiMainRects[firstRect].fillColor = Vec4::rgba(1.f, 1.f, 1.f, .10f);
@@ -4305,44 +4311,70 @@ void BrowserToolbar::drawTabs(const ElementContext &c, DrawList &out, Renderer &
                 ? Vec4::rgba(1.f, 1.f, 1.f, .16f)
                 : Vec4::rgba(0.f, 0.f, 0.f, .16f);
         }
-        if (!privateMode && !editing_ && c.windowActive && out.glassMain.size() > firstGlass) {
+        if (!privateMode && c.windowActive && out.glassMain.size() > firstGlass) {
             auto& g = out.glassMain.back();
             const bool isStartPage = !overviewActive && tabs[selected].address.empty();
             if (isStartPage && !c.darkMode) {
-                // Match native macOS 27 Safari Start Page active tab: soft translucent light glass
-                // without HDR body overexposure or clipped pure-white sheen.
-                g.fillColor = Vec4::rgba(1.f, 1.f, 1.f, 0.34f);
-                g.hdrRestingExposure = 1.f;
-                g.hdrRestingSheenOpacity = 0.f;
-                g.hdrRestingRimStrength = c.displayHeadroom > 1.02f ? 0.20f : 0.f;
-                g.hdrMaxHeadroom = std::min(g.hdrMaxHeadroom, 1.03f);
+                if (!c.custom) {
+                    // Match macOS 27 Safari Start Page active tab PQ profile over
+                    // behind-window vibrancy (~155 nits): ~193 nits (0.95x) center
+                    // face, ~238 nits 2nd-px shoulder, and ~276 nits (1.36x) lips.
+                    g.blurMix = std::min(g.blurMix, .45f);
+                    g.rimHighlightAmount = .26f * c.optRim;
+                    g.fillColor = Vec4::hex(0xffffff, .44f);
+                    g.faceBlack = .08f;
+                    g.faceWhite = 1.12f;
+                    g.maxLuma = 1.f;
+                    if (g.hdrDisplayHeadroom > 1.02f && g.hdrMaxHeadroom > 1.f) {
+                        g.hdrRestingExposure = std::min(g.hdrDisplayHeadroom, 276.4f / 203.f);
+                        g.hdrRestingSheenOpacity = .10f;
+                        g.hdrRestingRimStrength = 1.f;
+                    } else {
+                        g.hdrRestingSheenOpacity = 0.f;
+                    }
+                }
             } else if (!c.darkMode) {
                 if (!c.custom) {
                     // Keep the reflection on the horizontal lips of the control pill.
                     g.blurMix = std::min(g.blurMix, .45f);
                     g.rimHighlightAmount = .26f * c.optRim;
-                    if (nativeToolbarBackdrop) {
-                        // The native layer already supplies the frost. Keep
-                        // the gloss on the rim and transmit the page through
-                        // the address field on both SDR and HDR displays.
+                    if (nativeToolbarBackdrop && !editing_) {
+                        // The native layer already supplies the frost. Transmit
+                        // the live page through the address field while lifting
+                        // the HDR white face (~217 nits) and both horizontal
+                        // specular lips (~260 nits) to match the PQ reference.
                         g.fillColor = Vec4::hex(0xffffff, .27f);
                         // Compensate for the recessed track without changing
                         // contrast between the colors passing beneath it.
                         g.faceBlack = .13f;
                         g.faceWhite = 1.10f;
                         g.maxLuma = 1.f;
-                        g.hdrRestingSheenOpacity = 0.f;
+                        if (g.hdrDisplayHeadroom > 1.02f && g.hdrMaxHeadroom > 1.f) {
+                            // Account for translucent compositing over the native
+                            // backdrop so the center face sits near 217 nits (1.070x)
+                            // and both specular lips peak near 260 nits (1.282x).
+                            g.hdrRestingExposure = std::min(g.hdrDisplayHeadroom, 1.11f);
+                            g.hdrRestingSheenOpacity = .27f;
+                            g.hdrRestingRimStrength = .68f;
+                        } else {
+                            g.hdrRestingSheenOpacity = 0.f;
+                        }
                     } else if (g.hdrDisplayHeadroom > 1.02f && g.hdrMaxHeadroom > 1.f) {
-                        // On a white page the PQ reference measures 214 nits across
-                        // the face and 262 at both lips relative to 203-nit white.
+                        // PQ HDR reference on white page: 217.3 nits (1.070x) across
+                        // the center face and 260.3 nits (1.282x) on both horizontal lips
+                        // relative to 203-nit SDR white.
+                        if (nativeToolbarBackdrop && editing_) {
+                            g.fillColor = Vec4::hex(0xffffff, .92f);
+                            g.faceBlack = .08f;
+                        }
                         g.faceWhite = 1.16f;
                         g.maxLuma = 1.f;
-                        g.hdrRestingExposure = std::min(g.hdrDisplayHeadroom, 1.29f);
-                        g.hdrRestingSheenOpacity = .20f;
+                        g.hdrRestingExposure = std::min(g.hdrDisplayHeadroom, 260.3f / 203.f);
+                        g.hdrRestingSheenOpacity = .26f;
                         g.hdrRestingRimStrength = .96f;
                     }
                 }
-            } else if (c.displayHeadroom > 1.02f && g.hdrRestingExposure > 1.f) {
+            } else if (c.displayHeadroom > 1.02f && g.hdrMaxHeadroom > 1.f) {
                 g.hdrRestingExposure = std::min(c.displayHeadroom, 1.08f);
                 g.hdrMaxHeadroom = std::min({c.displayHeadroom, g.hdrMaxHeadroom, 1.05f});
                 g.hdrRestingSheenOpacity = 0.f;

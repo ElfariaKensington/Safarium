@@ -421,6 +421,16 @@ void SafariumApp::configureSettingsForms() {
     };
 
     bindCheck(settingsUI_.openSafeFilesCheck, "Open “safe” files after downloading", &BrowserSettingsData::openSafeFiles);
+    bindCheck(settingsUI_.pullToRefreshCheck, "Pull down to refresh", &BrowserSettingsData::pullToRefresh);
+    settingsUI_.pullToRefreshCheck.onChange = [this](bool checked) {
+        settingsStore_.data().pullToRefresh = checked;
+        settingsStore_.save();
+        if (!checked && profile_) {
+            for (auto* window : profile_->browserWindows) {
+                if (window) window->cancelPullToRefresh();
+            }
+        }
+    };
     bindCheck(settingsUI_.samePrivateSearchCheck, "Also use in Private Browsing", &BrowserSettingsData::samePrivateSearch);
     bindCheck(settingsUI_.searchSuggestionsCheck, "Include search engine suggestions", &BrowserSettingsData::includeSearchSuggestions);
     bindCheck(settingsUI_.showFavoritesInSearchCheck, "Show Start Page Favorites", &BrowserSettingsData::showFavoritesInSearch);
@@ -493,7 +503,7 @@ void SafariumApp::tickSettingsAnimations(float dt) {
         &settingsUI_.devRemoteDebugBtn, &settingsUI_.helpBtn, &settingsUI_.doneBtn
     }) button->tick(dt, !anim);
     for (auto* cb : {
-        &settingsUI_.openSafeFilesCheck, &settingsUI_.samePrivateSearchCheck,
+        &settingsUI_.openSafeFilesCheck, &settingsUI_.pullToRefreshCheck, &settingsUI_.samePrivateSearchCheck,
         &settingsUI_.searchSuggestionsCheck, &settingsUI_.showFavoritesInSearchCheck,
         &settingsUI_.preventTrackingCheck, &settingsUI_.stripParamsCheck,
         &settingsUI_.trimReferrerCheck, &settingsUI_.webrtcIPCheck, &settingsUI_.touchIDCheck,
@@ -575,6 +585,7 @@ void SafariumApp::layoutSettingsForms(Rect sheet) {
         settingsUI_.removeDownloadsPopup.frame = formControl(sheet, 408.f, popupW(settingsUI_.removeDownloadsPopup));
         settingsUI_.openSafeFilesCheck.frame = formControl(sheet, 442.f, checkW, 20.f);
         settingsUI_.appNamePopup.frame = formControl(sheet, 510.f, popupW(settingsUI_.appNamePopup));
+        settingsUI_.pullToRefreshCheck.frame = formControl(sheet, 548.f, checkW, 20.f);
 
         settingsStartupPopup_.setValue(std::clamp(prefs.opensWith, 0, 3) + 1);
         settingsNewWinPopup_.setValue(openOption(prefs.newWindowsOpenWith));
@@ -584,6 +595,7 @@ void SafariumApp::layoutSettingsForms(Rect sheet) {
         settingsUI_.removeDownloadsPopup.setValue(std::clamp(prefs.removeDownloadItems, 0, 3) + 1);
         settingsUI_.openSafeFilesCheck.setChecked(prefs.openSafeFiles, false);
         settingsUI_.appNamePopup.setValue(prefs.useSafariAppName ? 2 : 1);
+        settingsUI_.pullToRefreshCheck.setChecked(prefs.pullToRefresh, false);
     } else if (settingsTab_ == 1) {
         const float maxSearchPopupW = std::max(120.f, sheet.w - (ctrlX - sheet.x) - 28.f);
         settingsSearchPopup_.frame = formControl(sheet, 118.f, settingsPopupContentWidth(settingsSearchPopup_, rendererRef_, 76.f, maxSearchPopupW));
@@ -724,6 +736,7 @@ bool SafariumApp::settingsFormsInput(const InputEvent& event, const ElementConte
         if (!settingsUI_.defaultBrowser && settingsUI_.setDefaultBtn.input(event)) return true;
         if (settingsUI_.setHomepageBtn.input(event)) return true;
         if (settingsUI_.openSafeFilesCheck.input(event)) return true;
+        if (settingsUI_.pullToRefreshCheck.input(event)) return true;
     } else if (settingsTab_ == 1) {
         if (handlePopups({&settingsSearchPopup_, &settingsPrivateSearchPopup_, &settingsUI_.suggestionLayoutPopup})) return true;
         if (settingsUI_.samePrivateSearchCheck.input(event)) return true;
@@ -804,10 +817,12 @@ void SafariumApp::drawSettingsForms(const ElementContext& ctx, DrawList& out, co
         label(386.f, "File download location:");
         label(420.f, "Remove download list items:");
         label(522.f, "App name:");
+        label(558.f, "Gestures:");
 
         if (rendererRef_) settingsHomepage_.draw(ctx, out, *rendererRef_);
         settingsUI_.setHomepageBtn.draw(ctx, out);
         settingsUI_.openSafeFilesCheck.draw(ctx, out);
+        settingsUI_.pullToRefreshCheck.draw(ctx, out);
         drawWrappedCaption(ctx, out, rendererRef_, colors, ctrlX + 24.f, sheet.y + 470.f, std::min(capMaxW, settingsDownloadsPopup_.frame.w - 24.f),
                            "“Safe” files include movies, pictures, sounds, text documents, and archives.");
 

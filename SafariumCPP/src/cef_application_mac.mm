@@ -363,6 +363,7 @@ static constexpr CGFloat kSXPreviewShadowPad = 36.0;
 @property (nonatomic, assign) float lastR, lastG, lastB;
 @property (nonatomic, assign) float lastFixedR, lastFixedG, lastFixedB, lastFixedA;
 @property (nonatomic, assign) NSSize builtSize;
+@property (nonatomic, assign) NSUInteger glassCrossfadeGen;
 - (void)applyParams:(const safarium::MacToolbarBackdropParams&)p;
 @end
 
@@ -537,6 +538,8 @@ static CGImageRef sxMakeBlurMaskImage(double h, double solidEnd, double fadeEnd)
         darkGV.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
         lightGV.layer.opacity = 1.0f;
         darkGV.layer.opacity = 0.0f;
+        lightGV.hidden = NO;
+        darkGV.hidden = YES;
         [host addSubview:lightGV];
         [host addSubview:darkGV];
         [self addSubview:host];
@@ -818,22 +821,57 @@ static CGImageRef sxMakeBlurMaskImage(double h, double solidEnd, double fadeEnd)
     }
 
     if (_fallbackEffectView) {
+        const BOOL hideFallback = p.refractive || p.overlayOpaque;
         _fallbackEffectView.appearance = [NSAppearance appearanceNamed:p.darkMode ? NSAppearanceNameDarkAqua : NSAppearanceNameAqua];
-        _fallbackEffectView.alphaValue = (p.refractive || p.overlayOpaque) ? 0.0 : 1.0;
+        _fallbackEffectView.alphaValue = hideFallback ? 0.0 : 1.0;
+        _fallbackEffectView.hidden = hideFallback;
     }
     if (_liquidGlassHost) {
-        _liquidGlassHost.hidden = !p.refractive || p.overlayOpaque;
-        _liquidGlassHost.alphaValue = (p.refractive && !p.overlayOpaque) ? 1.0 : 0.0;
-        [CATransaction begin];
-        if (animate && p.refractive) {
+        const BOOL showGlass = p.refractive && !p.overlayOpaque;
+        const BOOL darkTarget = p.darkMode;
+        _liquidGlassHost.hidden = !showGlass;
+        _liquidGlassHost.alphaValue = showGlass ? 1.0 : 0.0;
+        if (!showGlass) {
+            self.glassCrossfadeGen += 1;
+            [_liquidGlassLightView.layer removeAnimationForKey:@"opacity"];
+            [_liquidGlassDarkView.layer removeAnimationForKey:@"opacity"];
+            [CATransaction begin];
+            [CATransaction setDisableActions:YES];
+            _liquidGlassLightView.layer.opacity = darkTarget ? 0.0f : 1.0f;
+            _liquidGlassDarkView.layer.opacity = darkTarget ? 1.0f : 0.0f;
+            _liquidGlassLightView.hidden = YES;
+            _liquidGlassDarkView.hidden = YES;
+            [CATransaction commit];
+        } else if (animate && _lastDarkMode != darkTarget) {
+            const NSUInteger gen = ++self.glassCrossfadeGen;
+            [CATransaction begin];
+            [CATransaction setDisableActions:YES];
+            _liquidGlassLightView.hidden = NO;
+            _liquidGlassDarkView.hidden = NO;
+            [CATransaction commit];
+            [CATransaction begin];
             [CATransaction setAnimationDuration:0.18];
             [CATransaction setAnimationTimingFunction:[CAMediaTimingFunction functionWithControlPoints:0.25f:0.1f:0.25f:1.0f]];
+            [CATransaction setCompletionBlock:^{
+                if (self.glassCrossfadeGen == gen) {
+                    (darkTarget ? self.liquidGlassLightView : self.liquidGlassDarkView).hidden = YES;
+                }
+            }];
+            _liquidGlassLightView.layer.opacity = darkTarget ? 0.0f : 1.0f;
+            _liquidGlassDarkView.layer.opacity = darkTarget ? 1.0f : 0.0f;
+            [CATransaction commit];
         } else {
+            self.glassCrossfadeGen += 1;
+            [_liquidGlassLightView.layer removeAnimationForKey:@"opacity"];
+            [_liquidGlassDarkView.layer removeAnimationForKey:@"opacity"];
+            [CATransaction begin];
             [CATransaction setDisableActions:YES];
+            _liquidGlassLightView.hidden = darkTarget ? YES : NO;
+            _liquidGlassDarkView.hidden = darkTarget ? NO : YES;
+            _liquidGlassLightView.layer.opacity = darkTarget ? 0.0f : 1.0f;
+            _liquidGlassDarkView.layer.opacity = darkTarget ? 1.0f : 0.0f;
+            [CATransaction commit];
         }
-        _liquidGlassLightView.layer.opacity = p.darkMode ? 0.0f : 1.0f;
-        _liquidGlassDarkView.layer.opacity = p.darkMode ? 1.0f : 0.0f;
-        [CATransaction commit];
     }
 
     [CATransaction begin];
@@ -928,6 +966,32 @@ void sendEvent(id self, SEL selector, NSEvent* event) {
 
 static void installNowPlayingArtworkHook();
 
+static IMP originalDockTileSetContentView = nullptr;
+static bool allowSafariumDockTileContentView = false;
+
+static void sxDockTileSetContentView(id self, SEL selector, NSView* view) {
+    // Chromium's DownloadStatusUpdater installs a custom DockTileView on the
+    // first download and never removes it, forcing NSDockTile off IconServices
+    // and flattening the Dock icon across Dark, Clear, and Tinted icon styles.
+    // Safarium displays download progress on the Dock Downloads stack instead.
+    if (view && NSApp && self == NSApp.dockTile && !allowSafariumDockTileContentView)
+        return;
+    if (originalDockTileSetContentView) {
+        reinterpret_cast<void (*)(id, SEL, NSView*)>(originalDockTileSetContentView)(self, selector, view);
+    }
+}
+
+static void installDockTileAppearanceGuard() {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        if (Method m = class_getInstanceMethod([NSDockTile class], @selector(setContentView:))) {
+            originalDockTileSetContentView = method_getImplementation(m);
+            if (originalDockTileSetContentView != reinterpret_cast<IMP>(sxDockTileSetContentView))
+                method_setImplementation(m, reinterpret_cast<IMP>(sxDockTileSetContentView));
+        }
+    });
+}
+
 // The native Chromium Chrome-runtime window expects these application event
 // hooks. SafariumEngineBridge.mm installs the same hooks before CefInitialize.
 void installCefApplicationProtocolHooks() {
@@ -956,6 +1020,7 @@ void installCefApplicationProtocolHooks() {
             if (originalWindowMakeFirstResponder != reinterpret_cast<IMP>(sxWindowMakeFirstResponder))
                 method_setImplementation(mfr, reinterpret_cast<IMP>(sxWindowMakeFirstResponder));
         }
+        installDockTileAppearanceGuard();
         installNowPlayingArtworkHook();
     });
 }
@@ -1578,6 +1643,7 @@ static void refreshActiveNowPlayingFallbackArtwork() {
 
 void applyMacAppAppearance(const std::string& name, bool stockIcon) {
     @autoreleasepool {
+        installDockTileAppearanceGuard();
         NSString* displayName = [[NSString stringWithUTF8String:name.c_str()] retain];
         [NSProcessInfo processInfo].processName = displayName;
         if (!setRunningDisplayName(displayName))
@@ -1603,7 +1669,9 @@ void applyMacAppAppearance(const std::string& name, bool stockIcon) {
                 imageView = [[[NSImageView alloc] initWithFrame:NSMakeRect(0, 0, tileSize.width, tileSize.height)] autorelease];
                 imageView.imageScaling = NSImageScaleProportionallyUpOrDown;
                 imageView.imageAlignment = NSImageAlignCenter;
+                allowSafariumDockTileContentView = true;
                 NSApp.dockTile.contentView = imageView;
+                allowSafariumDockTileContentView = false;
             }
             imageView.image = icon;
             [NSApp.dockTile display];

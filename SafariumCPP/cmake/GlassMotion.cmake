@@ -59,6 +59,48 @@ if(APPLE)
     const auto point = [self ptFromEvent:event];
     return self.app->isEmptyTitlebar(point.x, point.y);
 }]=])
+    # Live web pages use BackdropStyle::BehindWindowBlur solely to keep the top
+    # toolbar inset clear in the Metal scene so SXNativeToolbarBackdropView shows
+    # through over the opaque CEF underlay. Enabling NSVisualEffectView behind-window
+    # blur and window.opaque = NO when hasUnderlay is true defeats WindowServer
+    # occlusion culling and blurs the full window over every hidden app behind it.
+    safarium_glass_setting([=[- (void)syncBehindWindowBlur:(BOOL)enabled darkMode:(BOOL)dark hasUnderlay:(BOOL)hasUnderlay {
+    if (_behindWindowBlurInitialized && _behindWindowBlurActive == enabled &&
+        _behindWindowBlurUnderlay == hasUnderlay &&
+        ((!enabled && !hasUnderlay) || _behindWindowBlurDark == dark)) {
+        return;
+    }
+    _behindWindowBlurInitialized = YES;
+    _behindWindowBlurActive = enabled;
+    _behindWindowBlurDark = dark;
+    _behindWindowBlurUnderlay = hasUnderlay;
+    if (enabled) {]=]
+[=[- (void)syncBehindWindowBlur:(BOOL)enabled darkMode:(BOOL)dark hasUnderlay:(BOOL)hasUnderlay {
+    const BOOL desktopBlur = enabled && !hasUnderlay;
+    if (_behindWindowBlurInitialized && _behindWindowBlurActive == desktopBlur &&
+        _behindWindowBlurUnderlay == hasUnderlay &&
+        ((!desktopBlur && !hasUnderlay) || _behindWindowBlurDark == dark)) {
+        return;
+    }
+    _behindWindowBlurInitialized = YES;
+    _behindWindowBlurActive = desktopBlur;
+    _behindWindowBlurDark = dark;
+    _behindWindowBlurUnderlay = hasUnderlay;
+    if (desktopBlur) {]=])
+    safarium_glass_setting([=[    const BOOL behindBlurImmediate = (_drawList.backdrop.style == (uint32_t)lg::BackdropStyle::BehindWindowBlur);
+    const BOOL darkImmediate = (_drawList.backdrop.darkMode != 0u);
+    const BOOL hasUnderlayImmediate = (_drawList.underlayPunchoutRect.w > 0.f && _drawList.underlayPunchoutRect.h > 0.f);]=]
+[=[    const BOOL darkImmediate = (_drawList.backdrop.darkMode != 0u);
+    const BOOL hasUnderlayImmediate = (_drawList.underlayPunchoutRect.w > 0.f && _drawList.underlayPunchoutRect.h > 0.f);
+    const BOOL behindBlurImmediate = !hasUnderlayImmediate &&
+        (_drawList.backdrop.style == (uint32_t)lg::BackdropStyle::BehindWindowBlur);]=])
+    safarium_glass_setting([=[    const BOOL behindBlur = (_drawList.backdrop.style == (uint32_t)lg::BackdropStyle::BehindWindowBlur);
+    const BOOL darkBackdrop = (_drawList.backdrop.darkMode != 0u);
+    const BOOL hasUnderlay = (_drawList.underlayPunchoutRect.w > 0.f && _drawList.underlayPunchoutRect.h > 0.f);]=]
+[=[    const BOOL darkBackdrop = (_drawList.backdrop.darkMode != 0u);
+    const BOOL hasUnderlay = (_drawList.underlayPunchoutRect.w > 0.f && _drawList.underlayPunchoutRect.h > 0.f);
+    const BOOL behindBlur = !hasUnderlay &&
+        (_drawList.backdrop.style == (uint32_t)lg::BackdropStyle::BehindWindowBlur);]=])
     safarium_glass_setting([=[@implementation GlassMetalSurfaceView
 + (Class)layerClass { return [CAMetalLayer class]; }
 - (instancetype)initWithFrame:(NSRect)frame {

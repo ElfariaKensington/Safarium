@@ -379,6 +379,7 @@ bool BrowserSettingsStore::load() {
     data_.removeDownloadItems = std::clamp(root.get("removeDownloadItems").asInt(0), 0, 3);
     readBool("useStockSafariAppIcon", data_.useStockSafariAppIcon);
     readBool("useSafariAppName", data_.useSafariAppName);
+    readBool("pullToRefresh", data_.pullToRefresh);
     readBool("dismissedDefaultBrowserBanner", data_.dismissedDefaultBrowserBanner);
 
     auto readEngine = [&](const char* key, SearchEngineId fallback) {
@@ -542,6 +543,7 @@ bool BrowserSettingsStore::save() const {
     root["removeDownloadItems"] = Json(data_.removeDownloadItems);
     root["useStockSafariAppIcon"] = Json(data_.useStockSafariAppIcon);
     root["useSafariAppName"] = Json(data_.useSafariAppName);
+    root["pullToRefresh"] = Json(data_.pullToRefresh);
     if (data_.dismissedDefaultBrowserBanner) root["dismissedDefaultBrowserBanner"] = Json(true);
 
     root["searchEngineVersion"] = Json(2);

@@ -658,4 +658,25 @@ inline void runPullRefreshTests() {
     pull.step(1.0);
     check(pull.overscrollOffset() == 0 && reloads == 0, "Mid-scroll bounce cannot refresh");
     reset();
+
+    // Disabling pull-to-refresh (reloadable=false) passes both trackpad and
+    // discrete wheel pulls straight through without arming or reloading.
+    auto disabled = top;
+    disabled.reloadable = false;
+    check(send(180, Phase::Began, 0, disabled).kind == Kind::passThrough,
+          "Disabled pull-to-refresh passes trackpad begin through");
+    check(send(180, Phase::Changed, .02, disabled).kind == Kind::passThrough &&
+          !pull.isActive() && pull.overscrollOffset() == 0 && reloads == 0,
+          "Disabled pull-to-refresh does not arm or offset on trackpad drag");
+    check(send(0, Phase::Ended, .04, disabled).kind == Kind::passThrough && reloads == 0,
+          "Disabled pull-to-refresh does not reload on trackpad release");
+    lg::InputEvent wheel{};
+    wheel.type = lg::InputEvent::Scroll;
+    wheel.phase = Phase::Unspecified;
+    wheel.precise = false;
+    wheel.dy = 3;
+    check(pull.input(wheel, disabled, .20).kind == Kind::passThrough &&
+          !pull.isActive() && reloads == 0,
+          "Disabled pull-to-refresh passes discrete mouse wheel through");
+    reset();
 }

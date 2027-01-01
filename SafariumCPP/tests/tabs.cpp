@@ -3579,10 +3579,10 @@ int main(int argc, char** argv) {
                         check(defaultTab != nullptr &&
                               defaultTab->rimHighlightAmount > .22f &&
                               defaultTab->fillColor.w <= 0.72f &&
-                              std::abs(defaultTab->hdrRestingExposure - 262.f / 203.f) < .005f &&
-                              defaultTab->hdrRestingSheenOpacity == .20f &&
+                              std::abs(defaultTab->hdrRestingExposure - 260.3f / 203.f) < .005f &&
+                              defaultTab->hdrRestingSheenOpacity == .26f &&
                               defaultTab->hdrRestingRimStrength >= .90f &&
-                              defaultTab->hdrMaxHeadroom >= 1.118f,
+                              defaultTab->hdrMaxHeadroom >= 1.114f,
                               "Light active tab reserves HDR headroom for both horizontal reflections");
                         auto limited = defCtx;
                         limited.displayHeadroom = 1.12f;
@@ -3602,19 +3602,55 @@ int main(int argc, char** argv) {
                               "Light active tab retains the bevel with no HDR headroom");
 
                         // Native glass is already composited behind Metal.
-                        // On HDR, a white body sheen can flatten all detail
-                        // even if the command has a translucent fill.
+                        // Keep strong live backdrop transmission while applying
+                        // calibrated HDR face (~217 nits) and lip (~260 nits) lift.
                         hdrBar.nativeToolbarBackdrop = true;
                         for (auto material : {sdr, defCtx}) {
                             DrawList live;
                             hdrBar.draw(material, live, dummy);
                             const auto* lens = findActiveTabCmd(live);
-                            check(lens && lens->hdrRestingSheenOpacity == 0.f &&
+                            const bool hdrExpected = material.displayHeadroom > 1.02f;
+                            check(lens &&
+                                  (hdrExpected ? std::abs(lens->hdrRestingSheenOpacity - .27f) < .005f
+                                               : lens->hdrRestingSheenOpacity == 0.f) &&
+                                  (hdrExpected ? std::abs(lens->hdrRestingExposure - 1.11f) < .005f
+                                               : lens->hdrRestingExposure == 1.f) &&
                                   lens->rimHighlightAmount > 0.f &&
                                   (lens->faceWhite - lens->faceBlack) * (1.f - lens->fillColor.w) >= .65f,
                                   "Live address field transmits the native inset on SDR and HDR");
                         }
+                        hdrBar.focusAddress();
+                        DrawList focusedLive;
+                        hdrBar.draw(defCtx, focusedLive, dummy);
+                        const auto* focusedLens = findActiveTabCmd(focusedLive);
+                        check(focusedLens &&
+                              std::abs(focusedLens->hdrRestingExposure - 260.3f / 203.f) < .005f &&
+                              focusedLens->hdrRestingSheenOpacity == .26f &&
+                              focusedLens->hdrRestingRimStrength >= .90f &&
+                              focusedLens->hdrMaxHeadroom >= 1.114f,
+                              "Focused light active tab keeps 217-nit face and 260-nit lip HDR glow while editing");
+                        auto escFocused = InputEvent::signal(InputEvent::KeyDown);
+                        escFocused.keyCode = KeyCode::Escape;
+                        hdrBar.input(escFocused);
                         hdrBar.nativeToolbarBackdrop = false;
+
+                        // Light Start Page active tab keeps calibrated 193-nit face and 276-nit HDR lips.
+                        {
+                            BrowserToolbar spBar;
+                            spBar.tabs.front().address = "https://example.com/";
+                            spBar.tabs.push_back({"Start Page", {}});
+                            spBar.selected = 1;
+                            spBar.layout(1120.f, 700.f);
+                            DrawList spDL;
+                            spBar.draw(defCtx, spDL, dummy);
+                            const auto* spTab = findActiveTabCmd(spDL);
+                            check(spTab &&
+                                  std::abs(spTab->hdrRestingExposure - 276.4f / 203.f) < .005f &&
+                                  std::abs(spTab->hdrRestingSheenOpacity - .10f) < .005f &&
+                                  spTab->hdrRestingRimStrength >= .95f &&
+                                  spTab->hdrMaxHeadroom >= 1.14f,
+                                  "Light Start Page active tab keeps calibrated HDR face and specular lips");
+                        }
 
                         // Glass (Refractive) Mode on HDR display
                         ElementContext glassCtx = defCtx;

@@ -1013,3 +1013,231 @@ int exerciseMacSidebarSync(safarium::SafariumApp& app, const std::string& darkPa
         return result;
     }
 }
+
+static bool captureWindowShot(CGWindowID wid, int w, int h, const std::string& outPath) {
+    if (outPath.empty()) return true;
+    __block CGImageRef captured = nullptr;
+    __block BOOL done = NO;
+    [SCShareableContent getShareableContentExcludingDesktopWindows:NO
+                                               onScreenWindowsOnly:NO
+                                                 completionHandler:^(SCShareableContent* content, NSError* err) {
+        SCWindow* target = nil;
+        if (!err && content) {
+            for (SCWindow* win in content.windows) {
+                if (win.windowID == wid) { target = win; break; }
+            }
+        }
+        if (!target) { done = YES; return; }
+        SCContentFilter* filter = [[SCContentFilter alloc] initWithDesktopIndependentWindow:target];
+        SCStreamConfiguration* cfg = [[SCStreamConfiguration alloc] init];
+        cfg.width = (size_t)std::max(1, w * 2);
+        cfg.height = (size_t)std::max(1, h * 2);
+        cfg.scalesToFit = YES;
+        cfg.showsCursor = NO;
+        [SCScreenshotManager captureImageWithFilter:filter
+                                      configuration:cfg
+                                  completionHandler:^(CGImageRef img, NSError*) {
+            if (img) captured = CGImageRetain(img);
+            done = YES;
+        }];
+    }];
+    const double deadline = NSProcessInfo.processInfo.systemUptime + 4.0;
+    while (!done && NSProcessInfo.processInfo.systemUptime < deadline) {
+        CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.01, false);
+    }
+    if (!captured) return false;
+    const bool ok = saveCGImagePNG(captured, outPath);
+    CGImageRelease(captured);
+    return ok;
+}
+
+int exerciseMacWindowOpacity(safarium::SafariumApp& app, const std::string& lightPageUrl, const std::string& darkPageUrl, const std::string& dumpDir) {
+    @autoreleasepool {
+        NSApplication* nsApp = [NSApplication sharedApplication];
+        [nsApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
+        app.setReducedMotion(false);
+        app.setDarkMode(false, true);
+        app.settingsStore().data().showBackgroundImage = false;
+        app.settingsStore().data().refractiveGlassToolbar = false;
+
+        constexpr CGFloat W = 1028.0, H = 800.0;
+        NSWindowStyleMask mask = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
+                                 NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable |
+                                 NSWindowStyleMaskFullSizeContentView;
+        NSWindow* window = [[NSWindow alloc] initWithContentRect:NSMakeRect(120, 120, W, H)
+                                                       styleMask:mask
+                                                         backing:NSBackingStoreBuffered
+                                                           defer:NO];
+        window.releasedWhenClosed = NO;
+        window.hasShadow = YES;
+        window.titlebarAppearsTransparent = YES;
+        window.titleVisibility = NSWindowTitleHidden;
+
+        Class metalViewCls = NSClassFromString(@"GlassMetalView");
+        if (!metalViewCls) {
+            std::fprintf(stderr, "[WindowOpacity] GlassMetalView class missing\n");
+            [window close];
+            return 1;
+        }
+        NSView* metalView = [[metalViewCls alloc] initWithFrame:NSMakeRect(0, 0, W, H)];
+        window.contentView = metalView;
+        [window orderBack:nil];
+
+        CAMetalLayer* metalLayer = [metalView valueForKey:@"metalLayer"];
+        NSView* blurView = [metalView valueForKey:@"backdropBlurView"];
+        if (!metalLayer || !blurView) {
+            std::fprintf(stderr, "[WindowOpacity] metalLayer or backdropBlurView missing\n");
+            [window close];
+            return 1;
+        }
+
+        const CGFloat scale = window.backingScaleFactor > 0 ? window.backingScaleFactor : 2.0;
+        lg::MetalRenderer renderer;
+        if (!renderer.init((__bridge void*)metalLayer, (float)scale)) {
+            std::fprintf(stderr, "[WindowOpacity] MetalRenderer init failed\n");
+            [window close];
+            return 1;
+        }
+        renderer.resize((int)std::lround(W * scale), (int)std::lround(H * scale), (float)scale);
+        app.setViewport((float)W, (float)H);
+        app.setNativeWindowHandleForTesting((uintptr_t)window.windowNumber);
+
+        SEL syncSel = NSSelectorFromString(@"syncBehindWindowBlur:darkMode:hasUnderlay:");
+        using SyncFn = void (*)(id, SEL, BOOL, BOOL, BOOL);
+        SyncFn syncFn = reinterpret_cast<SyncFn>([metalView methodForSelector:syncSel]);
+        if (!syncFn) {
+            std::fprintf(stderr, "[WindowOpacity] syncBehindWindowBlur selector missing\n");
+            [window close];
+            return 1;
+        }
+
+        auto pumpFrame = [&](float dt = 0.016f) -> lg::DrawList {
+            CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.01, false);
+            app.tick(dt);
+            lg::DrawList dl;
+            app.buildDrawList(dl, renderer);
+            const BOOL rawBehind = (dl.backdrop.style == (uint32_t)lg::BackdropStyle::BehindWindowBlur);
+            const BOOL dark = (dl.backdrop.darkMode != 0u);
+            const BOOL hasUnderlay = (dl.underlayPunchoutRect.w > 0.f && dl.underlayPunchoutRect.h > 0.f);
+            // Pass raw BehindWindowBlur directly so syncBehindWindowBlur itself
+            // enforces desktopBlur = enabled && !hasUnderlay.
+            syncFn(metalView, syncSel, rawBehind, dark, hasUnderlay);
+            renderer.renderImmediate(dl, true);
+            [CATransaction flush];
+            return dl;
+        };
+
+        auto fail = [&](const char* msg) -> int {
+            std::fprintf(stderr, "[WindowOpacity FAIL] %s (opaque=%d blurHidden=%d metalOpaque=%d)\n",
+                         msg, window.opaque ? 1 : 0, blurView.isHidden ? 1 : 0, metalLayer.opaque ? 1 : 0);
+            app.closeWebTabs();
+            [window close];
+            return 1;
+        };
+
+        auto findToolbarBackdrop = ^NSView*() {
+            for (NSView* sub in window.contentView.subviews) {
+                if ([NSStringFromClass([sub class]) isEqualToString:@"SXNativeToolbarBackdropView"] && !sub.isHidden) {
+                    return sub;
+                }
+            }
+            return (NSView*)nil;
+        };
+
+        // 1) Plain Start Page without wallpaper keeps behind-window desktop blur.
+        lg::DrawList dl;
+        for (int i = 0; i < 6; ++i) dl = pumpFrame();
+        if (dl.backdrop.style != (uint32_t)lg::BackdropStyle::BehindWindowBlur ||
+            dl.underlayPunchoutRect.w > 0.f || window.opaque || blurView.isHidden || metalLayer.opaque) {
+            return fail("Start Page did not keep behind-window desktop blur");
+        }
+        if (!dumpDir.empty()) captureWindowShot((CGWindowID)window.windowNumber, (int)W, (int)H, dumpDir + "/01_start_page.png");
+
+        // 2) Live Web Page (non-refractive) must keep window opaque and hide backdropBlurView.
+        app.navigateActiveTab(lightPageUrl);
+        const double loadDeadline = NSProcessInfo.processInfo.systemUptime + 12.0;
+        while (NSProcessInfo.processInfo.systemUptime < loadDeadline) {
+            dl = pumpFrame();
+            const auto& bar = app.toolbar();
+            if (!app.isActiveWebLoading() && app.activeTabHasNativeChildView() &&
+                bar.selected >= 0 && bar.selected < (int)bar.tabs.size() &&
+                bar.tabs[bar.selected].title == "OpacityTest" &&
+                dl.underlayPunchoutRect.w > 0.f && dl.underlayPunchoutRect.h > 0.f) {
+                break;
+            }
+        }
+        for (int i = 0; i < 12; ++i) dl = pumpFrame();
+        if (dl.underlayPunchoutRect.w <= 0.f || !app.toolbar().nativeToolbarBackdrop) {
+            return fail("Live web page did not activate native live toolbar underlay");
+        }
+        if (!window.opaque || !blurView.isHidden || metalLayer.opaque) {
+            return fail("Live web page (non-refractive) enabled behind-window blur or broke window opacity");
+        }
+        if (!dumpDir.empty()) captureWindowShot((CGWindowID)window.windowNumber, (int)W, (int)H, dumpDir + "/02_web_nonrefractive.png");
+
+        // 3) Live Web Page (refractive light) stays opaque and hides the inactive dark NSGlassEffectView.
+        app.settingsStore().data().refractiveGlassToolbar = true;
+        app.settingsStore().data().refractiveGlassFrost = 12.f;
+        for (int i = 0; i < 8; ++i) dl = pumpFrame();
+        if (!window.opaque || !blurView.isHidden || metalLayer.opaque) {
+            return fail("Live web page (refractive light) enabled behind-window blur or broke window opacity");
+        }
+        NSView* tb = findToolbarBackdrop();
+        if (!tb) return fail("SXNativeToolbarBackdropView missing in refractive mode");
+        NSView* glassHost = [tb valueForKey:@"liquidGlassHost"];
+        NSView* lightGV = [tb valueForKey:@"liquidGlassLightView"];
+        NSView* darkGV = [tb valueForKey:@"liquidGlassDarkView"];
+        if (glassHost && (glassHost.isHidden || lightGV.isHidden || !darkGV.isHidden)) {
+            std::fprintf(stderr, "[WindowOpacity] refractive light glass state hostH=%d lightH=%d darkH=%d\n",
+                         glassHost.isHidden ? 1 : 0, lightGV.isHidden ? 1 : 0, darkGV.isHidden ? 1 : 0);
+            return fail("Inactive dark NSGlassEffectView was not hidden in light refractive mode");
+        }
+        if (!dumpDir.empty()) captureWindowShot((CGWindowID)window.windowNumber, (int)W, (int)H, dumpDir + "/03_web_refractive_light.png");
+
+        // 4) Animated switch to dark page/mode hides the inactive light NSGlassEffectView after settle.
+        app.setDarkMode(true, false);
+        app.navigateActiveTab(darkPageUrl);
+        const double darkLoadDeadline = NSProcessInfo.processInfo.systemUptime + 10.0;
+        while (NSProcessInfo.processInfo.systemUptime < darkLoadDeadline) {
+            dl = pumpFrame();
+            const auto& bar = app.toolbar();
+            if (!app.isActiveWebLoading() && app.activeTabHasNativeChildView() &&
+                bar.selected >= 0 && bar.selected < (int)bar.tabs.size() &&
+                bar.tabs[bar.selected].title == "OpacityDark" &&
+                dl.underlayPunchoutRect.w > 0.f && dl.underlayPunchoutRect.h > 0.f) {
+                break;
+            }
+        }
+        const double fadeDeadline = NSProcessInfo.processInfo.systemUptime + 0.55;
+        while (NSProcessInfo.processInfo.systemUptime < fadeDeadline) {
+            dl = pumpFrame();
+        }
+        if (!window.opaque || !blurView.isHidden || metalLayer.opaque) {
+            return fail("Live web page (refractive dark) enabled behind-window blur or broke window opacity");
+        }
+        tb = findToolbarBackdrop();
+        if (!tb) return fail("SXNativeToolbarBackdropView missing in dark refractive mode");
+        glassHost = [tb valueForKey:@"liquidGlassHost"];
+        lightGV = [tb valueForKey:@"liquidGlassLightView"];
+        darkGV = [tb valueForKey:@"liquidGlassDarkView"];
+        if (glassHost && (glassHost.isHidden || !lightGV.isHidden || darkGV.isHidden)) {
+            std::fprintf(stderr, "[WindowOpacity] refractive dark glass state hostH=%d lightH=%d darkH=%d\n",
+                         glassHost.isHidden ? 1 : 0, lightGV.isHidden ? 1 : 0, darkGV.isHidden ? 1 : 0);
+            return fail("Inactive light NSGlassEffectView was not hidden after dark transition");
+        }
+        if (!dumpDir.empty()) captureWindowShot((CGWindowID)window.windowNumber, (int)W, (int)H, dumpDir + "/04_web_refractive_dark.png");
+
+        // 5) Tab Overview restores behind-window desktop blur cleanly.
+        app.setTabOverviewOpen(true, true);
+        for (int i = 0; i < 6; ++i) dl = pumpFrame();
+        if (window.opaque || blurView.isHidden || metalLayer.opaque) {
+            return fail("Tab Overview did not restore behind-window desktop blur");
+        }
+        if (!dumpDir.empty()) captureWindowShot((CGWindowID)window.windowNumber, (int)W, (int)H, dumpDir + "/05_tab_overview.png");
+
+        std::fprintf(stderr, "Window opacity and glass checks completed\n");
+        app.closeWebTabs();
+        [window close];
+        return 0;
+    }
+}

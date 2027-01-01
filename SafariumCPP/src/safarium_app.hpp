@@ -622,6 +622,7 @@ private:
     void installApplicationMenu();
     void refreshMenuAppearance();
     void applyAppAppearance();
+    void cancelPullToRefresh();
     lg::Image currentAppIcon();
     void openBookmarkFileDialog(bool importing);
     void openBrowserProfileImport(const std::string& browser);

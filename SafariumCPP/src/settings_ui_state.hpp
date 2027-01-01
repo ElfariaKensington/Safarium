@@ -94,6 +94,7 @@ struct SettingsUIState {
     lg::PopUpButton removeDownloadsPopup{};
     lg::PopUpButton appNamePopup{};
     lg::Checkbox openSafeFilesCheck{};
+    lg::Checkbox pullToRefreshCheck{};
 
     // Search pane (1)
     lg::Checkbox samePrivateSearchCheck{};

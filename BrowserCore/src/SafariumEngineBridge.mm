@@ -67,6 +67,20 @@ static void SXSwizzledSendEvent(id self, SEL _cmd, NSEvent *event) {
   gHandlingSendEvent = previous;
 }
 
+static IMP gOriginalDockTileSetContentViewIMP = NULL;
+
+static void SXSwizzledDockTileSetContentView(id self, SEL _cmd, NSView *view) {
+  // Prevent Chromium's DownloadStatusUpdater DockTileView from replacing the
+  // application Dock tile and flattening macOS IconServices icon styles.
+  if (view && NSApp && self == NSApp.dockTile &&
+      [NSStringFromClass([view class]) isEqualToString:@"DockTileView"]) {
+    return;
+  }
+  if (gOriginalDockTileSetContentViewIMP) {
+    ((void (*)(id, SEL, NSView *))gOriginalDockTileSetContentViewIMP)(self, _cmd, view);
+  }
+}
+
 
 /// Removes persistent site storage (Local/Session Storage, IndexedDB, File System, WebSQL, service workers) when a
 /// previous "Clear Website Data" left a marker. Must run before CefInitialize, while no Chromium process owns the files.
@@ -9270,6 +9284,14 @@ static double SXMaxChannelDelta(NSColor *a, NSColor *b) {
       gOriginalSendEventIMP = method_getImplementation(sendEventMethod);
       if (gOriginalSendEventIMP != (IMP)SXSwizzledSendEvent) {
         method_setImplementation(sendEventMethod, (IMP)SXSwizzledSendEvent);
+      }
+    }
+
+    Method dockSetContentView = class_getInstanceMethod([NSDockTile class], @selector(setContentView:));
+    if (dockSetContentView) {
+      gOriginalDockTileSetContentViewIMP = method_getImplementation(dockSetContentView);
+      if (gOriginalDockTileSetContentViewIMP != (IMP)SXSwizzledDockTileSetContentView) {
+        method_setImplementation(dockSetContentView, (IMP)SXSwizzledDockTileSetContentView);
       }
     }
 

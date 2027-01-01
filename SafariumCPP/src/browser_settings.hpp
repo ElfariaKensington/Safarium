@@ -95,6 +95,7 @@ struct BrowserSettingsData {
     bool useStockSafariAppIcon = false;
 #endif
     bool useSafariAppName = false;
+    bool pullToRefresh = true;
     std::string effectiveAppName() const { return useSafariAppName ? "Safari" : "Safarium"; }
 
     SearchEngineId searchEngine = SearchEngineId::Google;

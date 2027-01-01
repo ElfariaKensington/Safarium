@@ -488,24 +488,29 @@ void SafariumApp::pageScroll(const InputEvent& ev, int x, int y, float detentsY)
         };
         const bool page = v.height > 1 && v.contentHeight > 0 && !internal(slot.url) &&
                           !internal(bar_.tabs[bar_.selected].address);
-        PullRefreshMetrics edge;
-        edge.reloadable = page;
-        edge.scrollY = v.y;
-        edge.canInnerScrollUp = v.innerUp;
-        edge.atTop = v.y <= 1 && !v.innerUp && !elastic_.isOverscrolling();
-        edge.viewportHeight = webBounds().h;
-        edge.nativeElasticity = native;
-        edge.reducedMotion = elastic_.reducedMotion;
-#ifdef __APPLE__
-        edge.smoothedWheel = ev.phase == ScrollPhase::Began && SafariumIsSmoothedWheel();
-#endif
-        auto sample = ev;
         const bool detent = !ev.precise && detentsY && ev.dy;
-        if (detent) {
-            sample.dx *= detentsY / ev.dy;
-            sample.dy = detentsY;
+        PullRefreshResult result{};
+        if (settingsStore_.data().pullToRefresh) {
+            PullRefreshMetrics edge;
+            edge.reloadable = page;
+            edge.scrollY = v.y;
+            edge.canInnerScrollUp = v.innerUp;
+            edge.atTop = v.y <= 1 && !v.innerUp && !elastic_.isOverscrolling();
+            edge.viewportHeight = webBounds().h;
+            edge.nativeElasticity = native;
+            edge.reducedMotion = elastic_.reducedMotion;
+#ifdef __APPLE__
+            edge.smoothedWheel = ev.phase == ScrollPhase::Began && SafariumIsSmoothedWheel();
+#endif
+            auto sample = ev;
+            if (detent) {
+                sample.dx *= detentsY / ev.dy;
+                sample.dy = detentsY;
+            }
+            result = pullRefresh_.input(sample, edge, now);
+        } else if (pullRefresh_.isActive() || pullRefresh_.isOwningGesture()) {
+            pullRefresh_.resetImmediately();
         }
-        const auto result = pullRefresh_.input(sample, edge, now);
         using Action = PullRefreshResult::Kind;
         if (result.kind != Action::passThrough) {
             finishNativeWheel();
@@ -803,6 +808,14 @@ void SafariumApp::configureGestures() {
         if (!cached || activeTabIsStartPage() || activeTabIsHistoryPage())
             swipe_.finishTransitionRevealIfNeeded();
     };
+}
+
+void SafariumApp::cancelPullToRefresh() {
+    if (pullRefresh_.isActive() || pullRefresh_.isOwningGesture()) {
+        refreshRequest_.reset();
+        pullRefresh_.resetImmediately();
+        wakeDisplay();
+    }
 }
 
 void SafariumApp::resetGestures(bool preserveRefresh) {

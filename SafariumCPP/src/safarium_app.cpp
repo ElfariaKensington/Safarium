@@ -8904,7 +8904,7 @@ const char* settingsPaneTitle(int pane) {
 
 float SafariumApp::settingsPaneHeightFor(int pane) const {
     switch (std::clamp(pane, 0, 11)) {
-    case 0: return 508.f + 96.f;
+    case 0: return 542.f + 96.f;
     case 1: return 318.f + 96.f;
     case 2: return 414.f + 96.f;
     case 3: return 456.f + 96.f;
@@ -8916,7 +8916,7 @@ float SafariumApp::settingsPaneHeightFor(int pane) const {
     case 9: return 238.f + 96.f;
     case 10: return aiSettingsPane_.preferredContentHeight(*profile_->aiGate) + 96.f;
     case 11: return profilesSettingsPane_.preferredContentHeight(profile_->profiles) + 96.f;
-    default: return 508.f + 96.f;
+    default: return 542.f + 96.f;
     }
 }
 
@@ -13352,10 +13352,13 @@ void SafariumApp::drawAddressPanelContent(const ElementContext& ctx, DrawList& o
                 for (char& ch : fullQueryLower) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
             }
         }
+        const bool hdrAllowed = !(settingsStore_.data().refractiveGlassToolbar && settingsStore_.data().disableToolbarGlassHDR) && ctx.windowActive && ctx.displayHeadroom > 1.02f;
+        const float topHitExp = hdrAllowed ? std::min(ctx.displayHeadroom, 1.65f) : 1.0f;
+        const float hdrWhite = hdrAllowed ? (1.055f * std::pow(topHitExp, 1.0f / 2.4f) - 0.055f) : 1.0f;
         auto drawHighlightedRuns = [&](const std::string& text, float x, float y, float size,
                                        FontWeight baseWeight, FontWeight hiWeight, Vec4 color,
-                                       bool prefixOnly) {
-            if (text.empty() || tokens.empty() || baseWeight == hiWeight) {
+                                       bool prefixOnly, bool hdrMatches) {
+            if (text.empty() || tokens.empty() || (baseWeight == hiWeight && !hdrMatches)) {
                 putTextCmd(ctx, out, text, x, y, size, baseWeight, color, 0, 2, boxClip);
                 return;
             }
@@ -13389,14 +13392,12 @@ void SafariumApp::drawAddressPanelContent(const ElementContext& ctx, DrawList& o
                 while (j < text.size() && boldMask[j] == hi) ++j;
                 std::string run = text.substr(i, j - i);
                 FontWeight w = hi ? hiWeight : baseWeight;
-                putTextCmd(ctx, out, run, curX, y, size, w, color, 0, 2, boxClip);
+                const Vec4 ink = hi && hdrMatches ? Vec4{hdrWhite, hdrWhite, hdrWhite, color.w} : color;
+                putTextCmd(ctx, out, run, curX, y, size, w, ink, 0, 2, boxClip);
                 curX += rendererRef_->measureTextWidth(run, size, w);
                 i = j;
             }
         };
-        const bool hdrAllowed = !(settingsStore_.data().refractiveGlassToolbar && settingsStore_.data().disableToolbarGlassHDR) && ctx.windowActive && ctx.displayHeadroom > 1.02f;
-        const float topHitExp = hdrAllowed ? std::min(ctx.displayHeadroom, 1.65f) : 1.0f;
-        const float hdrWhite = hdrAllowed ? (1.055f * std::pow(topHitExp, 1.0f / 2.4f) - 0.055f) : 1.0f;
         const bool goldenGate = bar_.goldenGateSuggestions;
         const size_t suggestionTextStart = out.texts.size();
         const Vec4 selBlue = Vec4::rgba(0.11f, 0.45f, 0.96f, 0.96f);
@@ -13421,6 +13422,7 @@ void SafariumApp::drawAddressPanelContent(const ElementContext& ctx, DrawList& o
                                                          pressed(1, i, r) ? Vec4::hex(0x075ABE) : selBlue,
                                                          {}, 0, {}, 0, 0, boxClip));
             const bool primarySuggestion = (i == 0 && top);
+            const bool hdrMatches = hdrAllowed && selected && !primarySuggestion;
             const float labelWhite = (selected && primarySuggestion) ? hdrWhite : 1.0f;
             const Vec4 primary = selected
                 ? Vec4{labelWhite, labelWhite, labelWhite, 1.0f}
@@ -13469,11 +13471,12 @@ void SafariumApp::drawAddressPanelContent(const ElementContext& ctx, DrawList& o
                     const float x = textX + rendererRef_->measureTextWidth(prefix, 13.f, weight);
                     putTextCmd(ctx, out, title.substr(match), x, titleY, 13.f, weight, secondary, 0, 2, boxClip);
                 } else {
-                    putTextCmd(ctx, out, title, textX, titleY, 13.f, weight, primary, 0, 2, boxClip);
+                    drawHighlightedRuns(title, textX, titleY, 13.f, weight, weight, primary, search, hdrMatches);
                 }
                 if (twoLine) {
                     const auto sub = rendererRef_->fitText(item.subtitle, width, 11.f, FontWeight::Regular);
-                    putTextCmd(ctx, out, sub, textX, center + 8.f, 11.f, FontWeight::Regular, secondary, 0, 2, boxClip);
+                    drawHighlightedRuns(sub, textX, center + 8.f, 11.f, FontWeight::Regular, FontWeight::Regular,
+                                        secondary, false, hdrMatches);
                 }
                 continue;
             }
@@ -13482,11 +13485,11 @@ void SafariumApp::drawAddressPanelContent(const ElementContext& ctx, DrawList& o
             const float titleSize = top ? 13.0f : 12.5f;
             auto title = fitToolbarLabel(*rendererRef_, item.title, textW);
             drawHighlightedRuns(title, textX, r.center().y - (twoLine ? 8.f : 0.f), titleSize,
-                                top ? FontWeight::Semibold : FontWeight::Regular, FontWeight::Bold, primary, search);
+                                top ? FontWeight::Semibold : FontWeight::Regular, FontWeight::Bold, primary, search, hdrMatches);
             if (twoLine) {
                 auto sub = fitToolbarLabel(*rendererRef_, item.subtitle, textW);
                 drawHighlightedRuns(sub, textX, r.center().y + 8.5f, 11.0f,
-                                    FontWeight::Regular, FontWeight::Semibold, secondary, false);
+                                    FontWeight::Regular, FontWeight::Semibold, secondary, false, hdrMatches);
             }
             if (selected)
                 putTextCmd(ctx, out, "sf:return", r.right() - 18.f, r.center().y, 11.0f, FontWeight::Medium,
@@ -17172,9 +17175,19 @@ void SafariumApp::buildDrawList(DrawList& out, Renderer& renderer) {
                 out.backdropRects.push_back(fill);
             }
             const bool wallpaper = bool(startWallpaper());
-            const float alpha = refractiveGlass ? .08f : (wallpaper ? .24f : .18f);
-            Vec4 tint = (wallpaper && ctx.darkMode) ? Vec4::hex(0x1c1c1e, alpha) : Vec4::hex(0xdfdfe1, alpha);
+            const size_t firstBackdropGlass = out.glassMain.size();
+            const float alpha = refractiveGlass
+                ? .08f
+                : (ctx.darkMode ? (wallpaper ? .56f : .62f) : (wallpaper ? .68f : .72f));
+            Vec4 tint = ctx.darkMode ? Vec4::hex(0x1c1c1e, alpha) : Vec4::hex(0xececef, alpha);
             drawChrome(tint, fade);
+            if (!refractiveGlass) {
+                // Match macOS 27 Safari Start Page scroll-edge blur radius (sigma ~9pt)
+                // instead of the wide 18pt web blur that smears favorite tiles sideways.
+                for (size_t i = firstBackdropGlass; i < out.glassMain.size(); ++i) {
+                    out.glassMain[i].blurMix = std::min(out.glassMain[i].blurMix, .50f);
+                }
+            }
         }
     }
     if (!webFullscreen_ && overviewBlend < 0.995f && !findBarOpen_ && !findBarHiding_) {
@@ -17352,7 +17365,7 @@ bool SafariumApp::hasActiveCheckboxAnimations() const {
             if (btn->needsAnimation()) return true;
         }
         for (const auto* cb : {
-            &settingsUI_.openSafeFilesCheck, &settingsUI_.samePrivateSearchCheck,
+            &settingsUI_.openSafeFilesCheck, &settingsUI_.pullToRefreshCheck, &settingsUI_.samePrivateSearchCheck,
             &settingsUI_.searchSuggestionsCheck, &settingsUI_.showFavoritesInSearchCheck,
             &settingsUI_.preventTrackingCheck, &settingsUI_.stripParamsCheck,
             &settingsUI_.trimReferrerCheck, &settingsUI_.webrtcIPCheck, &settingsUI_.touchIDCheck,

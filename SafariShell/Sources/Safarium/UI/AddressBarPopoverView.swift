@@ -3824,6 +3824,7 @@ final class PopoverAutocompleteRowView: NSView {
         baseFont: NSFont,
         highlightFont: NSFont,
         color: NSColor,
+        matchColor: NSColor?,
         paragraphStyle: NSParagraphStyle
     ) -> NSAttributedString {
         let attr = NSMutableAttributedString(string: text, attributes: [
@@ -3834,9 +3835,16 @@ final class PopoverAutocompleteRowView: NSView {
         let nsText = text as NSString
         let tokens = query.split(whereSeparator: { $0.isWhitespace }).map(String.init)
         for token in tokens where !token.isEmpty {
-            let range = nsText.range(of: token, options: [.caseInsensitive, .diacriticInsensitive])
-            if range.location != NSNotFound, range.location + range.length <= attr.length {
+            var start = 0
+            while start < nsText.length {
+                let range = nsText.range(of: token, options: [.caseInsensitive, .diacriticInsensitive],
+                                         range: NSRange(location: start, length: nsText.length - start))
+                guard range.location != NSNotFound, range.length > 0 else { break }
                 attr.addAttribute(.font, value: highlightFont, range: range)
+                if let matchColor {
+                    attr.addAttribute(.foregroundColor, value: matchColor, range: range)
+                }
+                start = NSMaxRange(range)
             }
         }
         return attr
@@ -3940,9 +3948,9 @@ final class PopoverAutocompleteRowView: NSView {
         wantsLayer = true
         let hdrEnabled = !BrowserSettings.shared.isToolbarGlassHDRDisabled
         if #available(macOS 26.0, *) {
-            let isPrimaryHDR = hdrEnabled && isSelected && item.style == .topHit
-            layer?.contentsFormat = isPrimaryHDR ? .RGBA16Float : .RGBA8Uint
-            layer?.preferredDynamicRange = isPrimaryHDR ? .high : .standard
+            let useHDR = hdrEnabled && isSelected
+            layer?.contentsFormat = useHDR ? .RGBA16Float : .RGBA8Uint
+            layer?.preferredDynamicRange = useHDR ? .high : .standard
         }
     }
 
@@ -4037,7 +4045,7 @@ final class PopoverAutocompleteRowView: NSView {
         return result
     }
 
-    private static func topHitHDRWhite(alpha: CGFloat) -> NSColor {
+    private static func suggestionHDRWhite(alpha: CGFloat) -> NSColor {
         if #available(macOS 26.0, *), !BrowserSettings.shared.isToolbarGlassHDRDisabled {
             return NSColor(red: 1.0, green: 1.0, blue: 1.0, alpha: alpha, linearExposure: 1.65)
         }
@@ -4070,13 +4078,15 @@ final class PopoverAutocompleteRowView: NSView {
         }
 
         let isHDRTopHit = active && item.style == .topHit
+        let hdrMatches = active && !isHDRTopHit
+        let titleMatchColor = hdrMatches ? Self.suggestionHDRWhite(alpha: 1.0) : nil
         let primaryColor: NSColor = isHDRTopHit
-            ? Self.topHitHDRWhite(alpha: 1.0)
+            ? Self.suggestionHDRWhite(alpha: 1.0)
             : (active
                 ? NSColor(white: 1.0, alpha: 1.0)
                 : (isDark ? NSColor(white: 1.0, alpha: 0.92) : NSColor(white: 0.0, alpha: 0.88)))
         let secondaryColor: NSColor = isHDRTopHit
-            ? Self.topHitHDRWhite(alpha: 0.84)
+            ? Self.suggestionHDRWhite(alpha: 0.84)
             : (active
                 ? NSColor(white: 1.0, alpha: 0.84)
                 : (isDark ? NSColor(white: 1.0, alpha: 0.56) : NSColor(white: 0.0, alpha: 0.46)))
@@ -4183,6 +4193,7 @@ final class PopoverAutocompleteRowView: NSView {
                 baseFont: titleBaseFont,
                 highlightFont: titleHighlightFont,
                 color: primaryColor,
+                matchColor: titleMatchColor,
                 paragraphStyle: pStyle
             )
             let subAttr = Self.highlightedAttributedString(
@@ -4191,6 +4202,7 @@ final class PopoverAutocompleteRowView: NSView {
                 baseFont: subBaseFont,
                 highlightFont: subHighlightFont,
                 color: secondaryColor,
+                matchColor: hdrMatches ? Self.suggestionHDRWhite(alpha: 0.84) : nil,
                 paragraphStyle: pStyle
             )
             let topY: CGFloat = (bounds.height - 32.0) * 0.5
@@ -4204,7 +4216,11 @@ final class PopoverAutocompleteRowView: NSView {
                 .paragraphStyle: pStyle
             ])
             if let prefixLen = Self.boldPrefixLength(title: item.title, query: query), prefixLen <= attr.length {
-                attr.addAttribute(.font, value: NSFont.systemFont(ofSize: 12.5, weight: .bold), range: NSRange(location: 0, length: prefixLen))
+                let prefix = NSRange(location: 0, length: prefixLen)
+                attr.addAttribute(.font, value: NSFont.systemFont(ofSize: 12.5, weight: .bold), range: prefix)
+                if let titleMatchColor {
+                    attr.addAttribute(.foregroundColor, value: titleMatchColor, range: prefix)
+                }
             }
             let sz = attr.size()
             attr.draw(in: NSRect(x: textX, y: (bounds.height - sz.height) * 0.5, width: textW, height: sz.height + 2))

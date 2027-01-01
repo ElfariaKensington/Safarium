@@ -1444,8 +1444,22 @@ final class AddressBarPopoverTests: HermeticTestCase {
             XCTAssertEqual(hdrRow.layer?.contentsFormat, .RGBA16Float)
         }
 
+        let bookmark = Ctl.SuggestionItem(
+            title: "My Example", subtitle: "example.com", iconURLString: "",
+            prefetchedIcon: nil, symbolName: "globe", style: .bookmarkOrHistory, kind: item.kind
+        )
+        hdrRow.reconfigure(frame: hdrRow.frame, item: bookmark, query: "ex", isSelected: true, isDark: false)
+        XCTAssertEqual(hdrRow.layer?.preferredDynamicRange, .high)
+        XCTAssertEqual(hdrRow.layer?.contentsFormat, .RGBA16Float)
+        hdrRow.setSelected(false)
+        XCTAssertEqual(hdrRow.layer?.preferredDynamicRange, .standard)
+        hdrRow.setSelected(true)
+        XCTAssertEqual(hdrRow.layer?.preferredDynamicRange, .high)
         BrowserSettings.shared.disableToolbarGlassHDR = true
         hdrRow.syncDynamicRange()
+        XCTAssertEqual(hdrRow.layer?.preferredDynamicRange, .standard)
+
+        hdrRow.reconfigure(frame: hdrRow.frame, item: item, query: "ex", isSelected: true, isDark: false)
         if #available(macOS 26.0, *) {
             XCTAssertEqual(hdrRow.layer?.preferredDynamicRange, .standard)
             XCTAssertEqual(hdrRow.layer?.contentsFormat, .RGBA8Uint)

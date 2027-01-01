@@ -667,6 +667,11 @@ if(BUILD_TESTING)
             set_tests_properties(SafariumSidebarSyncTests PROPERTIES TIMEOUT 35 RUN_SERIAL TRUE SKIP_RETURN_CODE 77
                 ENVIRONMENT "SAFARIUM_TEST_SIDEBAR_SYNC=1"
                 FAIL_REGULAR_EXPRESSION "Skipping CefShutdown")
+            add_test(NAME SafariumWindowOpacityTests COMMAND SafariumLiveTabTests --test-type)
+            set_tests_properties(SafariumWindowOpacityTests PROPERTIES TIMEOUT 35
+                ENVIRONMENT "SAFARIUM_TEST_WINDOW_OPACITY=1"
+                PASS_REGULAR_EXPRESSION "Window opacity and glass checks completed"
+                FAIL_REGULAR_EXPRESSION "Skipping CefShutdown")
             target_compile_definitions(SafariumLiveTabTests PRIVATE SAFARIUM_HEADLESS_TESTS=1)
             target_include_directories(SafariumLiveTabTests PRIVATE src "${BROWSER_CORE}"
                 "${SAFARIUM_CEF_ROOT}" "${CMAKE_CURRENT_BINARY_DIR}")

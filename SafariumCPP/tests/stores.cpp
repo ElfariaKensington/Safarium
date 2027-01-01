@@ -429,6 +429,8 @@ int main(int argc, char** argv) {
         check(restored.minFontSize==4 && restored.privacyProtectionLevel==1 && restored.globalPrivacyControl,
             "Advanced settings and protection level persist");
     }
+    check(settings.data().pullToRefresh, "Pull-to-refresh defaults to enabled");
+    settings.data().pullToRefresh = false;
     settings.data().tabLayout = "vertical";
     settings.data().cmdNumberSwitch = false;
     settings.data().autoCloseTabs = 2;
@@ -470,6 +472,7 @@ int main(int argc, char** argv) {
     check(reopened.data().startPageOrder == settings.data().startPageOrder && reopened.data().showFrequentlyVisited &&
           !reopened.data().showSuggestionsInStartPage, "Persist order and independently preserve Suggestions sources");
     check(reopened.data().showFullWebsiteAddress, "Full address preference persists");
+    check(!reopened.data().pullToRefresh, "Pull-to-refresh disable preference persists");
     check(!reopened.data().showRecentlyViewed && reopened.data().showBackgroundImage, "Start Page preferences");
 
     check(reopened.data().effectiveSearchEngine(true) == Engine::Yahoo &&

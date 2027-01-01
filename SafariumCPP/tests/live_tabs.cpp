@@ -1335,6 +1335,8 @@ static int exerciseTabs(SafariumApp& app, const fs::path& page, Renderer& render
         if (restingTint(fittedStretch) > .001f) return fail("Resting tint covered the scroll-edge material");
         if (favoriteY(fittedStretch) >= fittedTop - 24.f || !fittedEdge || fittedEdge->transparency > .01f)
             return fail("Start Page lower stretch lost scroll-edge glass while the content fit the viewport");
+        if (fittedEdge->blurMix > .52f || fittedEdge->fillColor.w < .68f || fittedEdge->fillColor.x < .90f)
+            return fail("Start Page scroll-edge blur must use a tight light frosted veil");
         scroll(0, ScrollPhase::Ended);
         settle();
         const auto returned = draw();
@@ -1577,12 +1579,12 @@ static int exerciseTabs(SafariumApp& app, const fs::path& page, Renderer& render
             hdr.draw(context, frame, renderer);
             const auto* pill = selected();
             auto expected = reference.glassMain.back();
-            // The compact light pill has a calibrated 262-nit reflection.
+            // The compact light pill matches the 217-nit face / 260-nit lip PQ reference.
             // Separate and vertical layouts use the stock toolbar surface.
             if (hdr.tabLayout == "compact") {
-                expected.hdrRestingExposure = 1.29f;
+                expected.hdrRestingExposure = 260.3f / 203.f;
                 expected.hdrRestingRimStrength = .96f;
-                expected.hdrRestingSheenOpacity = .20f;
+                expected.hdrRestingSheenOpacity = .26f;
             }
             if (!pill || pill->hdrRestingExposure != expected.hdrRestingExposure ||
                 pill->hdrRestingRimStrength != expected.hdrRestingRimStrength ||
@@ -1613,9 +1615,10 @@ static int exerciseTabs(SafariumApp& app, const fs::path& page, Renderer& render
             hdr.focusAddress();
             frame.clear(); hdr.draw(context, frame, renderer);
             pill = selected();
-            if (!pill || pill->hdrRestingExposure != 1.f || pill->hdrMaxHeadroom != 1.f ||
-                pill->hdrRestingRimStrength != 0.f || pill->hdrRestingSheenOpacity != 0.f)
-                return fail("Focused address field must remain SDR");
+            if (!pill || std::abs(pill->hdrRestingExposure - 260.3f / 203.f) > .01f ||
+                pill->hdrRestingSheenOpacity < .24f || pill->hdrRestingRimStrength < .90f ||
+                pill->hdrMaxHeadroom < 1.114f)
+                return fail("Focused address field must keep calibrated HDR face and lip glow");
             auto escape = InputEvent::signal(InputEvent::KeyDown);
             escape.keyCode = KeyCode::Escape;
             hdr.input(escape);
@@ -4599,72 +4602,73 @@ static bool exerciseParityRegressions() {
         }
         unsetenv("SAFARIUM_PRIVATE_LOCK_DELAY");
 
-        // 2. URL suggestions first-pick hover-only HDR label.
-        {
+        // 2. HDR follows the blue selection. Only Top Hit lights the entire label.
+        for (bool goldenGate : {false, true}) {
             SafariumApp app(false);
             app.setViewport(1200, 800);
             app.setDisplayHeadroom(2.5f);
-            app.bookmarksStore().addBookmark("Example Top Hit", "https://example.com/", "Favorites");
-            app.bookmarksStore().addBookmark("Example Docs", "https://example.com/docs", "Favorites");
+            auto& settings = app.settingsStore().data();
+            settings.goldenGateSuggestionLayout = goldenGate;
+            app.bookmarksStore().addBookmark("Lumen Top Hit", "https://lumen.example/", "Favorites");
+            app.bookmarksStore().addBookmark("My Lumen Guide", "https://docs.example/lumen", "Favorites");
             app.onInput(InputEvent::signal(InputEvent::FocusGained));
             app.toolbar().focusAddress();
             auto typeEv = InputEvent::signal(InputEvent::KeyDown);
-            typeEv.text = "example";
+            typeEv.text = "lumen";
             app.onInput(typeEv);
             for (int i = 0; i < 20; ++i) app.tick(1.f / 60.f);
 
-            auto maxSuggestionTextChannel = [&]() {
+            const auto panel = app.toolbar().addressPanel();
+            float topHitWhite = 0.f;
+            bool sameWhite = true;
+            auto hdrRuns = [&]() {
                 DrawList dl;
                 app.buildDrawList(dl, renderer);
-                float peak = 0.f;
-                const lg::Rect panel = app.toolbar().addressPanel();
+                std::vector<std::string> runs;
                 for (const auto& t : dl.texts) {
-                    if (t.tier == 2 && panel.contains({t.x, t.y}) && !t.text.starts_with("sf:"))
-                        peak = std::max(peak, t.color.x);
+                    if (t.tier != 2 || !panel.contains({t.x, t.y}) || t.color.x <= 1.001f) continue;
+                    if (topHitWhite == 0.f) topHitWhite = t.color.x;
+                    sameWhite &= t.color.x == topHitWhite && t.color.y == topHitWhite && t.color.z == topHitWhite;
+                    runs.push_back(t.text);
                 }
-                return peak;
+                return runs;
             };
-            auto maxSuggestionIconChannel = [&]() {
-                DrawList dl;
-                app.buildDrawList(dl, renderer);
-                float peak = 0.f;
-                const lg::Rect panel = app.toolbar().addressPanel();
-                for (const auto& t : dl.texts) {
-                    if (t.tier == 2 && panel.contains({t.x, t.y}) && t.text.starts_with("sf:"))
-                        peak = std::max(peak, t.color.x);
-                }
-                return peak;
-            };
+            const auto topHit = hdrRuns();
+            if (topHitWhite <= 1.05f || std::any_of(topHit.begin(), topHit.end(), [](const auto& run) { return run.starts_with("sf:"); }))
+                return (std::cerr << "Top Hit did not enable label-only HDR!\n", 1);
 
-            // Blue-highlighted row 0 (default keyboard selection): HDR > 1.05f on text, SDR <= 1.0f on icons!
-            if (maxSuggestionTextChannel() <= 1.05f || maxSuggestionIconChannel() > 1.001f)
-                return (std::cerr << "Blue-highlighted suggestion row did not enable HDR label-only white!\n", 1);
-
-            // Hover second row moves blue highlight to row 1 (> 56pt): BOTH unselected row 0 AND selected row 1+ must render SDR <= 1.001f (HDR text is strictly for the primarily suggested item)!
-            const lg::Rect panel = app.toolbar().addressPanel();
             auto mv = InputEvent::signal(InputEvent::MouseMove);
             mv.x = panel.center().x;
-            mv.y = panel.y + 88.f;
+            mv.y = panel.y + 96.f;
             app.onInput(mv);
-            {
-                if (maxSuggestionTextChannel() > 1.001f || maxSuggestionIconChannel() > 1.001f)
-                    return (std::cerr << "Non-primary suggestion item rendered HDR text when selected!\n", 1);
-            }
+            if (hdrRuns() != std::vector<std::string>{"lumen"})
+                return (std::cerr << "Hover did not isolate the search match!\n", 1);
 
-            // UpArrow back to row 0, then UpArrow past row 0 to -1 (no blue highlight): all rows SDR <= 1.001f!
+            mv.y = panel.bottom() - 28.f;
+            app.onInput(mv);
+            const std::vector<std::string> bookmarkMatches{"Lumen", "lumen"};
+            if (hdrRuns() != bookmarkMatches || !sameWhite)
+                return (std::cerr << "Expected HDR only on the matching bookmark title and URL runs!\n", 1);
+            app.onInput(InputEvent::signal(InputEvent::PointerLeave));
+            if (hdrRuns() != bookmarkMatches)
+                return (std::cerr << "Pointer exit removed HDR from the selected bookmark!\n", 1);
+            app.setDisplayHeadroom(1.f);
+            if (!hdrRuns().empty()) return (std::cerr << "Suggestion matches exceeded SDR headroom!\n", 1);
+            app.setDisplayHeadroom(2.5f);
+            settings.refractiveGlassToolbar = true;
+            settings.disableToolbarGlassHDR = true;
+            if (!hdrRuns().empty()) return (std::cerr << "Suggestion matches ignored disabled glass HDR!\n", 1);
+            settings.disableToolbarGlassHDR = false;
+
             auto up = InputEvent::signal(InputEvent::KeyDown);
             up.keyCode = KeyCode::UpArrow;
             app.onInput(up);
+            if (hdrRuns() != std::vector<std::string>{"lumen"} || !sameWhite)
+                return (std::cerr << "HDR did not follow keyboard selection to the search row!\n", 1);
             app.onInput(up);
-            if (maxSuggestionTextChannel() > 1.001f)
-                return (std::cerr << "Clearing blue highlight via UpArrow past row 0 kept HDR text!\n", 1);
-
-            // DownArrow back into row 0 restores blue highlight -> HDR > 1.05f on text, SDR <= 1.0f on icons!
-            auto down = InputEvent::signal(InputEvent::KeyDown);
-            down.keyCode = KeyCode::DownArrow;
-            app.onInput(down);
-            if (maxSuggestionTextChannel() <= 1.05f || maxSuggestionIconChannel() > 1.001f)
-                return (std::cerr << "DownArrow blue highlight did not restore HDR label-only white!\n", 1);
+            if (hdrRuns() != topHit) return (std::cerr << "Keyboard selection did not restore Top Hit HDR!\n", 1);
+            app.onInput(up);
+            if (!hdrRuns().empty()) return (std::cerr << "Clearing the selection kept HDR text!\n", 1);
         }
 
         // 3. Popovers & Tab Overview match live toolbar theme + macOS Ctrl+<key> & Cmd+M shortcut cleanup.
@@ -11731,6 +11735,58 @@ static bool checkMovingFavoriteTargets(Renderer& renderer, const fs::path& shots
     return ok;
 }
 
+static int exerciseStartPageScrollBlur(const fs::path& shots) {
+    fs::create_directories(shots);
+    SafariumApp app(false);
+    app.settingsStore().data().refractiveGlassToolbar = false;
+    app.bookmarksStore().addBookmark("LinkedIn", "https://linkedin.com/", "Favorites");
+    app.bookmarksStore().addBookmark("Yelp", "https://yelp.com/", "Favorites");
+    app.bookmarksStore().addBookmark("TripAdvisor", "https://tripadvisor.com/", "Favorites");
+    app.bookmarksStore().addBookmark("GitHub", "https://github.com/", "Favorites");
+    app.bookmarksStore().addBookmark("YouTube", "https://youtube.com/", "Favorites");
+    app.bookmarksStore().addBookmark("Facebook", "https://facebook.com/", "Favorites");
+    app.bookmarksStore().addBookmark("Amazon", "https://amazon.com/", "Favorites");
+    app.syncStoresToUi();
+    return runHeadlessSession(app, 2, [&](Renderer& renderer) {
+        app.setViewport(1200, 800);
+        app.onInput(InputEvent::signal(InputEvent::FocusGained));
+        InputEvent esc = InputEvent::signal(InputEvent::KeyDown);
+        esc.keyCode = KeyCode::Escape;
+        app.onInput(esc);
+        // Add a second tab so the compact recessed tab track is drawn.
+        InputEvent newTab = InputEvent::signal(InputEvent::KeyDown);
+        newTab.ch = 't'; newTab.cmd = true;
+        app.onInput(newTab);
+        app.onInput(esc);
+        auto step = [&](int n) {
+            DrawList dl;
+            for (int i = 0; i < n; ++i) { app.tick(1.f / 60.f); app.buildDrawList(dl, renderer); }
+            return dl;
+        };
+        step(10);
+        // Scroll Favorites directly beneath the 0..52pt Start Page toolbar.
+        InputEvent sc = InputEvent::signal(InputEvent::Scroll);
+        sc.x = 600; sc.y = 400; sc.dy = -130.f; sc.phase = ScrollPhase::Began;
+        app.onInput(sc);
+        sc.dy = -40.f; sc.phase = ScrollPhase::Changed;
+        app.onInput(sc);
+        DrawList dl = step(6);
+        const GlassCmdGPU* scrollEdge = nullptr;
+        for (const auto& g : dl.glassMain)
+            if (g.toolbarSurface == 1u && g.refractionHeight == 0.f) { scrollEdge = &g; break; }
+        if (!scrollEdge || scrollEdge->blurMix > .52f || scrollEdge->fillColor.w < .68f || scrollEdge->fillColor.x < .90f) {
+            std::cerr << "Start Page scrolled toolbar must use tight ~9pt blur and light frosted veil\n";
+            return 1;
+        }
+        const auto rawPath = (shots / "startpage_scrolled_metal.png").string();
+        if (!renderer.captureNextFrameToPNG(rawPath) || !renderer.renderImmediate(dl, true)) {
+            std::cerr << "Failed to capture scrolled Start Page Metal frame\n";
+            return 1;
+        }
+        return 0;
+    });
+}
+
 static int exerciseFavoriteMotion(const fs::path& shots) {
     fs::create_directories(shots);
     SafariumApp app(false);
@@ -13310,6 +13366,7 @@ int runMacActivationPeer();
 int exerciseMacActivationClicks(SafariumApp& app, const std::string& url);
 int exerciseMacContextMenu(SafariumApp& app, const std::string& url);
 int exerciseMacSidebarSync(SafariumApp& app, const std::string& darkPageUrl, const std::string& dumpDir);
+int exerciseMacWindowOpacity(SafariumApp& app, const std::string& lightPageUrl, const std::string& darkPageUrl, const std::string& dumpDir);
 
 #ifdef __APPLE__
 static int exerciseMacForceLookUpCaret(SafariumApp& app, const fs::path& dir, Renderer& renderer) {
@@ -13584,6 +13641,11 @@ int main(int argc, char** argv) {
         fs::remove_all(dir);
         return result;
     }
+    if (argc >= 2 && std::string_view(argv[1]) == "--verify-startpage-blur") {
+        const int result = exerciseStartPageScrollBlur(argc >= 3 ? fs::path(argv[2]) : dir / "shots");
+        fs::remove_all(dir);
+        return result;
+    }
     if (argc >= 2 && std::string_view(argv[1]) == "--verify-favorite-motion") {
         const int result = exerciseFavoriteMotion(argc >= 3 ? fs::path(argv[2]) : dir / "shots");
         fs::remove_all(dir);
@@ -13672,6 +13734,29 @@ int main(int argc, char** argv) {
                 "<div class='card'></div><div class='card'></div></body></html>";
             const char* dumpEnv = std::getenv("SAFARIUM_SIDEBAR_SYNC_DUMP_DIR");
             result = exerciseMacSidebarSync(app, "file://" + darkPage.string(), dumpEnv ? dumpEnv : "");
+            engine.shutdown();
+            fs::remove_all(dir);
+            return result;
+        }
+        if (std::getenv("SAFARIUM_TEST_WINDOW_OPACITY")) {
+            auto richPage = dir / "opacity-test.html";
+            std::ofstream(richPage) <<
+                "<!doctype html><html><head><title>OpacityTest</title><style>"
+                "html,body{margin:0;padding:0;min-height:2000px;background:linear-gradient(135deg,#f0f9ff,#bae6fd 45%,#f472b6);font-family:system-ui;color:#0f172a;}"
+                ".hero{padding:76px 32px 24px;}.card{margin:16px 32px;padding:24px;border-radius:16px;background:rgba(255,255,255,.72);}"
+                "</style></head><body><div class='hero'><h1>Safarium Opacity Verification</h1></div>"
+                "<div class='card'>Toolbar backdrop and native window opacity test content</div>"
+                "<div class='card'>Second content card below fold</div></body></html>";
+            auto darkPage = dir / "opacity-dark.html";
+            std::ofstream(darkPage) <<
+                "<!doctype html><html><head><title>OpacityDark</title><style>"
+                "html,body{margin:0;padding:0;min-height:2000px;background:linear-gradient(135deg,#0f172a,#312e81 45%,#831843);font-family:system-ui;color:#f8fafc;}"
+                ".hero{padding:76px 32px 24px;}.card{margin:16px 32px;padding:24px;border-radius:16px;background:rgba(255,255,255,.14);}"
+                "</style></head><body><div class='hero'><h1>Safarium Dark Opacity Verification</h1></div>"
+                "<div class='card'>Dark toolbar backdrop and glass crossfade test content</div>"
+                "<div class='card'>Second dark content card below fold</div></body></html>";
+            const char* dumpEnv = std::getenv("SAFARIUM_WINDOW_OPACITY_DUMP_DIR");
+            result = exerciseMacWindowOpacity(app, "file://" + richPage.string(), "file://" + darkPage.string(), dumpEnv ? dumpEnv : "");
             engine.shutdown();
             fs::remove_all(dir);
             return result;
