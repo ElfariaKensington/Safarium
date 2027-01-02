@@ -252,4 +252,10 @@ void moveWindowToTabDrop(TabWindowHandle handle) {
 #endif
 }
 
+bool animateWindowFromTabDrop(TabWindowHandle, lg::Rect) {
+    return false;
+}
+
+void cancelWindowTabDropAnimation(TabWindowHandle) {}
+
 } // namespace safarium

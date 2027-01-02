@@ -15,6 +15,10 @@
 #include "pip_page_script.hpp"
 #define SX_HAS_PIP_SCRIPT 1
 #endif
+#if __has_include("web_elements_scripts.hpp")
+#include "web_elements_scripts.hpp"
+#define SX_HAS_WEB_ELEMENTS_SCRIPT 1
+#endif
 
 #import <CoreFoundation/CoreFoundation.h>
 #import <Foundation/Foundation.h>
@@ -1558,6 +1562,10 @@ class SXHelperApp : public CefApp,
           return null;
         };
         let sxStillCanvas = null, sxStillLastTime = -1;
+        // Immediate cleanup if a fullscreen request fails asynchronously or fires fullscreenerror.
+        const sxReportEnterFailed = function() {
+          try { reportNativeVideo('fullscreen-enter-failed', '', 0, 0, 0, 0, true, false); } catch (_) {}
+        };
         const sxPosterImage = function(video) {
           try {
             const url = video && video.poster;
@@ -1789,7 +1797,7 @@ class SXHelperApp : public CefApp,
           const check = function() {
             if (performance.now() - t0 > 3000) return;
             const inFs = sxInFs();
-            if (Math.abs(window.innerWidth - expectW) > 2 || inFs !== !!fs) { setTimeout(check, 16); return; }
+            if (Math.abs(window.innerWidth - expectW) > 6 || inFs !== !!fs) { setTimeout(check, 16); return; }
             if (fs) {
               if (sxFsChildWin) {
                 sxWaitChildPaint('paint-fs', expectW, 380, function() {
@@ -1804,7 +1812,8 @@ class SXHelperApp : public CefApp,
             const preVid = sxPreFsVideo;
             sxPreFs = null;
             sxPreFsVideo = null;
-            if (pre && pre.w === window.innerWidth && (Math.abs(window.scrollY - pre.y) > 1 || Math.abs(window.scrollX - pre.x) > 1)) {
+            if (pre && (Math.abs(window.innerWidth - pre.w) <= 6 || (window.scrollY <= 1 && pre.y > 40)) &&
+                (Math.abs(window.scrollY - pre.y) > 1 || Math.abs(window.scrollX - pre.x) > 1)) {
               window.scrollTo({ left: pre.x, top: pre.y, behavior: 'instant' });
             }
             settle(pre, preVid);
@@ -1953,6 +1962,7 @@ class SXHelperApp : public CefApp,
         }, true);
         let sxPendingExitProceed = null;
         let sxPendingExitTimer = 0;
+        let sxPendingExitPromise = null;
         Object.defineProperty(window, '__sxProceedExitFullscreen', { value: function() {
           if (sxPendingExitTimer) { clearTimeout(sxPendingExitTimer); sxPendingExitTimer = 0; }
           const fn = sxPendingExitProceed;
@@ -1970,16 +1980,17 @@ class SXHelperApp : public CefApp,
             const poster = (v && (!v.videoWidth || !v.videoHeight)) ? sxPosterImage(v) : null;
             const vw = (v && v.videoWidth) ? v.videoWidth : (poster ? poster.naturalWidth : 0);
             const vh = (v && v.videoHeight) ? v.videoHeight : (poster ? poster.naturalHeight : 0);
-            if (sxPendingExitProceed) {
-              return orig.apply(doc, args);
+            if (sxPendingExitProceed && sxPendingExitPromise) {
+              return sxPendingExitPromise;
             }
-            return new Promise(function(resolve, reject) {
+            sxPendingExitPromise = new Promise(function(resolve, reject) {
               let done = false;
               const finish = function() {
                 if (done) return;
                 done = true;
                 if (sxPendingExitTimer) { clearTimeout(sxPendingExitTimer); sxPendingExitTimer = 0; }
                 if (sxPendingExitProceed === finish) sxPendingExitProceed = null;
+                sxPendingExitPromise = null;
                 try {
                   const res = orig.apply(doc, args);
                   if (res && typeof res.then === 'function') res.then(resolve, reject);
@@ -1990,28 +2001,59 @@ class SXHelperApp : public CefApp,
               sxPendingExitTimer = setTimeout(finish, 420);
               try { reportNativeVideo('fullscreen-will-exit', '', 0, 0, vw, vh, true, false); } catch (_) { finish(); }
             });
+            return sxPendingExitPromise;
           } })[name];
           try {
             Object.defineProperty(Document.prototype, name, { value: wrapped, writable: true, configurable: true, enumerable: true });
           } catch (_) {}
         });
         let sxPendingEnterProceed = null;
+        let sxPendingEnterCancel = null;
         let sxPendingEnterTimer = 0;
+        let sxPendingEnterPromise = null;
         Object.defineProperty(window, '__sxProceedEnterFullscreen', { value: function() {
           if (sxPendingEnterTimer) { clearTimeout(sxPendingEnterTimer); sxPendingEnterTimer = 0; }
           const fn = sxPendingEnterProceed;
           sxPendingEnterProceed = null;
+          sxPendingEnterCancel = null;
+          if (fn) fn();
+        }, configurable: true });
+        Object.defineProperty(window, '__sxCancelEnterFullscreen', { value: function() {
+          if (sxPendingEnterTimer) { clearTimeout(sxPendingEnterTimer); sxPendingEnterTimer = 0; }
+          sxPendingEnterProceed = null;
+          sxPendingEnterPromise = null;
+          const fn = sxPendingEnterCancel;
+          sxPendingEnterCancel = null;
           if (fn) fn();
         }, configurable: true });
         const sxReportFsSource = function(el) {
           try {
-            if (!el || document.fullscreenElement || document.webkitFullscreenElement) return true;
+            if (!el || !el.isConnected || document.fullscreenElement || document.webkitFullscreenElement) return true;
             const vw = window.innerWidth, vh = window.innerHeight;
+            const isDocEl = (el === document.documentElement || el === document.body);
             const info = sxLargestVideoInfo(el);
-            const best = info ? info.video : null;
+            let best = info ? info.video : null;
+            if (best && isDocEl) {
+              const bArea = Math.max(0, info.w * info.h);
+              const dominant = (bArea >= 0.20 * vw * vh) ||
+                               (info.w >= 320 && info.h >= 180 && !best.paused);
+              if (!dominant) best = null;
+            } else if (best && el !== best && !capturePlayer) {
+              const er = el.getBoundingClientRect();
+              const eVisW = Math.max(0, Math.min(vw, er.right) - Math.max(0, er.left));
+              const eVisH = Math.max(0, Math.min(vh, er.bottom) - Math.max(0, er.top));
+              const eArea = eVisW * eVisH;
+              const bArea = Math.max(0, info.w * info.h);
+              if (eArea > 0 && bArea < 0.35 * eArea) best = null;
+            }
             if (isTopFrame) {
               sxFsChildWin = null;
-              sxSnapPreFs(best);
+              sxSnapPreFs(best || (isDocEl ? null : el));
+            }
+            if (!best && isTopFrame && isDocEl) {
+              reportNativeVideo('fullscreen-source', 'document', 0, 0, vw, vh, true, false);
+              reportNativeVideo('fullscreen-gate', 'ready', window.scrollY || 0, 0, 0, 0, true, false);
+              return false;
             }
             // The fullscreen element owns the controls and overlays. The OSR
             // shell captures its composited frame before releasing the gate.
@@ -2030,8 +2072,6 @@ class SXHelperApp : public CefApp,
                 const cw = natW * s, ch = natH * s;
                 if (fit !== 'cover') { x += (w - cw) / 2; y += (h - ch) / 2; w = cw; h = ch; }
               }
-            } else if (!best && isTopFrame && (el === document.documentElement || el === document.body)) {
-              return true;
             }
             const clipL = (!capturePlayer && info && isFinite(info.clipL)) ? info.clipL : 0;
             const clipT = (!capturePlayer && info && isFinite(info.clipT)) ? info.clipT : 0;
@@ -2039,7 +2079,27 @@ class SXHelperApp : public CefApp,
             const clipB = (!capturePlayer && info && isFinite(info.clipB)) ? info.clipB : vh;
             const cx = Math.max(clipL, x), cy = Math.max(clipT, y);
             const cw2 = Math.min(clipR, x + w) - cx, ch2 = Math.min(clipB, y + h) - cy;
-            if (!(cw2 > 40 && ch2 > 40)) return best && !capturePlayer ? (sxStillLastTime = -1, sxGrabVideoFrame(best, 'enter', false)) : true;
+            if (!(cw2 > 40 && ch2 > 40)) {
+              const stillSent = best && !capturePlayer ? (sxStillLastTime = -1, sxGrabVideoFrame(best, 'enter', !isTopFrame)) : true;
+              if (!isTopFrame) {
+                try {
+                  window.parent.postMessage({
+                    __sxFsMsg: 'source',
+                    kind: kind,
+                    x: 0, y: 0, w: 0, h: 0,
+                    iw: vw, ih: vh,
+                    natW: natW, natH: natH,
+                    stillSent: !!stillSent
+                  }, '*');
+                  return false;
+                } catch (_) {
+                  return true;
+                }
+              }
+              reportNativeVideo('fullscreen-source', 'document', 0, 0, vw, vh, true, false);
+              reportNativeVideo('fullscreen-gate', stillSent ? 'ready' : 'tainted', window.scrollY || 0, 0, 0, 0, true, false);
+              return false;
+            }
             if (!isTopFrame) {
               const stillSent = best && !capturePlayer ? (sxStillLastTime = -1, sxGrabVideoFrame(best, 'enter', true)) : true;
               try {
@@ -2076,7 +2136,8 @@ class SXHelperApp : public CefApp,
           if (restore) restore();
         };
         Object.defineProperty(window, '__sxRestorePlayerCorners', { value: sxClearPlayerCorners, configurable: true });
-        document.addEventListener('fullscreenerror', sxClearPlayerCorners, true);
+        document.addEventListener('fullscreenerror', function() { sxClearPlayerCorners(); sxReportEnterFailed(); }, true);
+        document.addEventListener('webkitfullscreenerror', function() { sxClearPlayerCorners(); sxReportEnterFailed(); }, true);
         document.addEventListener('fullscreenchange', function() {
           if (!capturePlayer || !sxRestorePlayerCorners || sxInFs()) return;
           // The exit animation also needs a square windowed player while Blink settles.
@@ -2126,26 +2187,56 @@ class SXHelperApp : public CefApp,
           return true;
         };
         const sxEnterAfterPlayerPaint = function(origFn, target, args) {
-          const proceedNow = sxReportFsSource(target);
-          if (proceedNow || sxPendingEnterProceed) {
-            return origFn.apply(target, args);
+          if (sxPendingEnterProceed && sxPendingEnterPromise) {
+            return sxPendingEnterPromise;
           }
-          return new Promise(function(resolve, reject) {
+          const proceedNow = sxReportFsSource(target);
+          if (proceedNow) {
+            try {
+              const res = origFn.apply(target, args);
+              if (res && typeof res.catch === 'function') {
+                return res.catch(function(err) { sxClearPlayerCorners(); sxReportEnterFailed(); throw err; });
+              }
+              return res;
+            } catch (e) {
+              sxClearPlayerCorners();
+              sxReportEnterFailed();
+              throw e;
+            }
+          }
+          sxPendingEnterPromise = new Promise(function(resolve, reject) {
             let done = false;
             const finish = function() {
               if (done) return;
               done = true;
               if (sxPendingEnterTimer) { clearTimeout(sxPendingEnterTimer); sxPendingEnterTimer = 0; }
               if (sxPendingEnterProceed === finish) sxPendingEnterProceed = null;
+              sxPendingEnterCancel = null;
+              sxPendingEnterPromise = null;
               try {
                 const res = origFn.apply(target, args);
-                if (res && typeof res.then === 'function') res.then(resolve, reject);
-                else resolve(res);
-              } catch (e) { sxClearPlayerCorners(); reject(e); }
+                if (res && typeof res.then === 'function') {
+                  res.then(resolve, function(err) { sxClearPlayerCorners(); sxReportEnterFailed(); reject(err); });
+                } else {
+                  resolve(res);
+                }
+              } catch (e) { sxClearPlayerCorners(); sxReportEnterFailed(); reject(e); }
+            };
+            const cancel = function() {
+              if (done) return;
+              done = true;
+              if (sxPendingEnterTimer) { clearTimeout(sxPendingEnterTimer); sxPendingEnterTimer = 0; }
+              sxPendingEnterProceed = null;
+              sxPendingEnterCancel = null;
+              sxPendingEnterPromise = null;
+              sxClearPlayerCorners();
+              reject(new DOMException('Fullscreen aborted', 'AbortError'));
             };
             sxPendingEnterProceed = finish;
+            sxPendingEnterCancel = cancel;
             sxPendingEnterTimer = setTimeout(finish, 700);
           });
+          return sxPendingEnterPromise;
         };
         const sxInvokeEnterFullscreen = function(origFn, target, args) {
           if (!sxSquarePlayerForCapture(target)) return sxEnterAfterPlayerPaint(origFn, target, args);
@@ -2247,6 +2338,27 @@ class SXHelperApp : public CefApp,
 #endif
   }
 
+  void InstallIsolatedWorldPictureInPictureBridgeIfNeeded(CefRefPtr<CefBrowser> browser,
+                                                         CefRefPtr<CefFrame> frame,
+                                                         CefRefPtr<CefV8Context> context) {
+#if defined(SX_HAS_PIP_SCRIPT)
+    if (!browser || !frame || !context) return;
+    if (popup_contexts_.find(browser->GetIdentifier()) != popup_contexts_.end()) return;
+    const std::string url = frame->GetURL().ToString();
+    if (url.rfind("chrome://", 0) == 0 || url.rfind("devtools://", 0) == 0 ||
+        url.rfind("chrome-extension://", 0) == 0) {
+      return;
+    }
+    if (!context->Enter()) return;
+    CefRefPtr<CefV8Value> result;
+    CefRefPtr<CefV8Exception> ex;
+    context->Eval(safarium::pipIsolatedWorldBridgeScript(), CefString(), 0, result, ex);
+    context->Exit();
+#else
+    (void)browser; (void)frame; (void)context;
+#endif
+  }
+
   void OnContextCreated(CefRefPtr<CefBrowser> browser,
                         CefRefPtr<CefFrame> frame,
                         CefRefPtr<CefV8Context> context) override {
@@ -2268,12 +2380,34 @@ class SXHelperApp : public CefApp,
       InstallAudibleTrackerIfNeeded(browser, frame, context);
       InstallFullscreenHooksIfNeeded(browser, frame, context);
       InstallPictureInPictureHooksIfNeeded(browser, frame, context);
+    } else {
+      InstallIsolatedWorldPictureInPictureBridgeIfNeeded(browser, frame, context);
     }
 
     if (!frame->IsMain()) {
+      const std::string subURL = frame->GetURL().ToString();
+      if (isMainWorld &&
+          popup_contexts_.find(browser->GetIdentifier()) == popup_contexts_.end() &&
+          subURL.rfind("chrome://", 0) != 0 &&
+          subURL.rfind("devtools://", 0) != 0 &&
+          subURL.rfind("chrome-extension://", 0) != 0) {
+#if defined(SX_HAS_WEB_ELEMENTS_SCRIPT)
+        if (context->Enter()) {
+          CefRefPtr<CefV8Value> installer;
+          CefRefPtr<CefV8Exception> ex;
+          if (context->Eval(safarium::webElementsScript(), CefString(), 0, installer, ex) &&
+              installer && installer->IsFunction()) {
+            CefV8ValueList args;
+            args.push_back(CefV8Value::CreateFunction("reportNativeVideo",
+                                                      new SXTelemetryV8Handler(browser, frame)));
+            installer->ExecuteFunction(nullptr, args);
+          }
+          context->Exit();
+        }
+#endif
+      }
       // Keep wheel scrolling inside chrome-extension:// overlay iframes (e.g. Bitwarden inline autofill list)
       // from chaining out to the host page while still letting the list itself scroll freely.
-      const std::string subURL = frame->GetURL().ToString();
       if (subURL.rfind("chrome-extension://", 0) == 0 &&
           isMainWorld &&
           context->Enter()) {
@@ -4739,6 +4873,13 @@ class SXHelperApp : public CefApp,
                   object-fit: contain !important;
                   background: #000 !important;
                 }
+                .sx-vp-host.sx-vp-fs-only[data-sx-vp-host]:not(:fullscreen):not(:-webkit-full-screen) {
+                  display: contents !important;
+                }
+                .sx-vp-host.sx-vp-fs-only[data-sx-vp-host]:fullscreen > video[data-sx-vp="1"],
+                .sx-vp-host.sx-vp-fs-only[data-sx-vp-host]:-webkit-full-screen > video[data-sx-vp="1"] {
+                  inset: 0 !important;
+                }
               `;
               }
               if (style.parentNode !== parent || parent.firstChild !== style) {
@@ -5219,6 +5360,22 @@ class SXHelperApp : public CefApp,
             if (!forceForFullscreen && !video.hasAttribute("controls")) { installBareTranscodeFallback(video); return null; }
             if (!video.parentNode) return null;
             injectNativeControlStyles();
+            try {
+              const root = video.getRootNode && video.getRootNode();
+              if (root && root.nodeType === 11 && typeof ShadowRoot !== 'undefined' && root instanceof ShadowRoot) {
+                if (!root.getElementById || !root.getElementById('__sx_vp_shadow_host_style__')) {
+                  const s = document.createElement('style');
+                  s.id = '__sx_vp_shadow_host_style__';
+                  s.textContent =
+                    '.sx-vp-host{position:relative!important;line-height:0!important;overflow:hidden!important;box-sizing:border-box!important;max-width:100%;}' +
+                    '.sx-vp-host>video[data-sx-vp="1"]{display:block!important;margin:0!important;max-width:100%;}' +
+                    '.sx-vp-host.sx-vp-fs-only[data-sx-vp-host]:not(:fullscreen):not(:-webkit-full-screen){display:contents!important;}' +
+                    '.sx-vp-host:fullscreen,.sx-vp-host:-webkit-full-screen{width:100vw!important;height:100vh!important;max-width:100vw!important;max-height:100vh!important;margin:0!important;border-radius:0!important;background:#000!important;display:flex!important;align-items:center!important;justify-content:center!important;}' +
+                    '.sx-vp-host:fullscreen>video[data-sx-vp="1"],.sx-vp-host:-webkit-full-screen>video[data-sx-vp="1"]{width:100%!important;height:100%!important;max-width:100%!important;max-height:100%!important;object-fit:contain!important;background:#000!important;inset:0!important;}';
+                  root.appendChild(s);
+                }
+              }
+            } catch (_) {}
             embeddedVideos.add(video);
             if (video.hasAttribute("controls")) controlsHostedVideos.add(video);
 
@@ -5614,8 +5771,9 @@ class SXHelperApp : public CefApp,
             btnFwd.addEventListener("click", function(e) { e.stopPropagation(); seekToSeconds(getEffectiveTime() + 15); scheduleAutoHide(2200); });
             btnFs.addEventListener("click", function(e) {
               e.stopPropagation();
-              if (document.fullscreenElement) {
-                document.exitFullscreen().catch(function() {});
+              if (document.fullscreenElement || document.webkitFullscreenElement) {
+                const ex = document.exitFullscreen || document.webkitExitFullscreen || document.webkitCancelFullScreen;
+                if (typeof ex === 'function') { const p = ex.call(document); if (p && p.catch) p.catch(function() {}); }
               } else if (host.requestFullscreen) {
                 host.requestFullscreen().catch(function() {
                   if (video.requestFullscreen) video.requestFullscreen().catch(function() {});
@@ -5664,8 +5822,9 @@ class SXHelperApp : public CefApp,
             });
             backdrop.addEventListener("dblclick", function(e) {
               e.stopPropagation();
-              if (document.fullscreenElement) {
-                document.exitFullscreen().catch(function() {});
+              if (document.fullscreenElement || document.webkitFullscreenElement) {
+                const ex = document.exitFullscreen || document.webkitExitFullscreen || document.webkitCancelFullScreen;
+                if (typeof ex === 'function') { const p = ex.call(document); if (p && p.catch) p.catch(function() {}); }
               } else if (host.requestFullscreen) {
                 host.requestFullscreen().catch(function() {});
               }
@@ -5712,6 +5871,11 @@ class SXHelperApp : public CefApp,
               }
               scheduleAutoHide(2000);
             });
+            scrubSlider.addEventListener("pointercancel", function() {
+              isScrubbing = false;
+              scrubPendingSec = null;
+              scheduleAutoHide(2000);
+            });
 
             function applyVolEvent(e) {
               const r = volSlider.getBoundingClientRect();
@@ -5736,6 +5900,10 @@ class SXHelperApp : public CefApp,
             volSlider.addEventListener("pointerup", function(e) {
               if (!isDraggingVol) return;
               e.stopPropagation();
+              isDraggingVol = false;
+              scheduleAutoHide(2000);
+            });
+            volSlider.addEventListener("pointercancel", function() {
               isDraggingVol = false;
               scheduleAutoHide(2000);
             });
@@ -5980,7 +6148,7 @@ class SXHelperApp : public CefApp,
               for (let i = 0; i < vc; i++) watchVideoAttrs(liveVideos[i]);
             };
             syncObservedVideos();
-            sxTopInset.onDomChildMutation = function(addedNodes) {
+            const handleAddedNodes = function(addedNodes) {
               const vc = liveVideos.length;
               const sc = liveShreddit1 ? (liveShreddit1.length + liveShreddit2.length) : 0;
               if (vc === 0 && sc === 0 && lastVideoCount === 0 && lastShredditCount === 0) return;
@@ -5991,6 +6159,7 @@ class SXHelperApp : public CefApp,
                 if (!scanRaf) scanRaf = requestAnimationFrame(function() { scanRaf = 0; scanVideos(); });
                 return;
               }
+              if (!addedNodes) return;
               for (let k = 0; k < addedNodes.length; k++) {
                 const n = addedNodes[k];
                 if (!n || n.nodeType !== 1) continue;
@@ -6003,6 +6172,21 @@ class SXHelperApp : public CefApp,
                 }
               }
             };
+            if (typeof sxTopInset !== "undefined" && sxTopInset && typeof sxTopInset.probeNow === "function") {
+              sxTopInset.onDomChildMutation = handleAddedNodes;
+            } else if (typeof MutationObserver !== "undefined") {
+              const attachSubframeObserver = function() {
+                if (!document.documentElement) return;
+                const mo = new MutationObserver(function(muts) {
+                  for (let i = 0; i < muts.length; i++) {
+                    handleAddedNodes(muts[i].addedNodes);
+                  }
+                });
+                mo.observe(document.documentElement, { childList: true, subtree: true });
+              };
+              if (document.documentElement) attachSubframeObserver();
+              else document.addEventListener("DOMContentLoaded", attachSubframeObserver, { once: true, passive: true });
+            }
           } catch (_) {}
         })();
 

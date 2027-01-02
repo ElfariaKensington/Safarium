@@ -567,29 +567,67 @@ static BOOL SXFrameLooksUnpainted(const uint8_t* bgra, int w, int h, NSRect vide
 // MARK: - Live CEF OSR WebView Surface inside Dedicated Fullscreen Window
 
 static int SXMapMacKeyToWindowsVK(uint16_t kc, unichar ch) {
+    (void)ch;
     switch (kc) {
-        case 51:  return 0x08; // Backspace
-        case 48:  return 0x09; // Tab
+        // ANSI letters
+        case 0:   return 'A'; case 1:   return 'S'; case 2:   return 'D'; case 3:   return 'F';
+        case 4:   return 'H'; case 5:   return 'G'; case 6:   return 'Z'; case 7:   return 'X';
+        case 8:   return 'C'; case 9:   return 'V'; case 11:  return 'B'; case 12:  return 'Q';
+        case 13:  return 'W'; case 14:  return 'E'; case 15:  return 'R'; case 16:  return 'Y';
+        case 17:  return 'T'; case 31:  return 'O'; case 32:  return 'U'; case 34:  return 'I';
+        case 35:  return 'P'; case 37:  return 'L'; case 38:  return 'J'; case 40:  return 'K';
+        case 45:  return 'N'; case 46:  return 'M';
+        // Digits
+        case 18:  return '1'; case 19:  return '2'; case 20:  return '3'; case 21:  return '4';
+        case 23:  return '5'; case 22:  return '6'; case 26:  return '7'; case 28:  return '8';
+        case 25:  return '9'; case 29:  return '0';
+        // OEM punctuation (fixes ./,/-/=/' colliding with VK_DELETE/VK_SNAPSHOT/VK_INSERT/Arrow keys)
+        case 24:  return 0xBB; // VK_OEM_PLUS (=)
+        case 27:  return 0xBD; // VK_OEM_MINUS (-)
+        case 30:  return 0xDD; // VK_OEM_6 (])
+        case 33:  return 0xDB; // VK_OEM_4 ([)
+        case 39:  return 0xDE; // VK_OEM_7 (')
+        case 41:  return 0xBA; // VK_OEM_1 (;)
+        case 42:  return 0xDC; // VK_OEM_5 (\)
+        case 43:  return 0xBC; // VK_OEM_COMMA (,)
+        case 44:  return 0xBF; // VK_OEM_2 (/)
+        case 47:  return 0xBE; // VK_OEM_PERIOD (.)
+        case 50:  return 0xC0; // VK_OEM_3 (`)
+        // Control & navigation
         case 36:
         case 76:  return 0x0D; // Return / KeypadEnter
+        case 48:  return 0x09; // Tab
+        case 49:  return 0x20; // Space
+        case 51:  return 0x08; // Backspace
         case 53:  return 0x1B; // Escape
-        case 116: return 0x21; // PageUp
-        case 121: return 0x22; // PageDown
-        case 119: return 0x23; // End
         case 115: return 0x24; // Home
+        case 116: return 0x21; // PageUp
+        case 117: return 0x2E; // ForwardDelete
+        case 119: return 0x23; // End
+        case 121: return 0x22; // PageDown
         case 123: return 0x25; // Left
-        case 126: return 0x26; // Up
         case 124: return 0x27; // Right
         case 125: return 0x28; // Down
-        case 117: return 0x2E; // ForwardDelete
-        case 49:  return 0x20; // Space
+        case 126: return 0x26; // Up
+        // Function keys F1-F12
+        case 122: return 0x70; case 120: return 0x71; case 99:  return 0x72; case 118: return 0x73;
+        case 96:  return 0x74; case 97:  return 0x75; case 98:  return 0x76; case 100: return 0x77;
+        case 101: return 0x78; case 109: return 0x79; case 103: return 0x7A; case 111: return 0x7B;
+        // Numpad
+        case 65:  return 0x6E; // Decimal
+        case 67:  return 0x6A; // Multiply
+        case 69:  return 0x6B; // Add
+        case 71:  return 0x90; // Clear / NumLock
+        case 75:  return 0x6F; // Divide
+        case 78:  return 0x6D; // Subtract
+        case 82:  return 0x60; case 83:  return 0x61; case 84:  return 0x62; case 85:  return 0x63;
+        case 86:  return 0x64; case 87:  return 0x65; case 88:  return 0x66; case 89:  return 0x67;
+        case 91:  return 0x68; case 92:  return 0x69;
         default: break;
     }
-    if (ch == ' ') return 0x20;
     if (ch >= 'a' && ch <= 'z') return (int)('A' + (ch - 'a'));
     if ((ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9')) return (int)ch;
-    if (ch != 0 && ch < 128) return (int)ch;
-    return (int)kc;
+    return 0;
 }
 
 static uint32_t SXMapMacSpecialChar(uint16_t kc, unichar ch) {
@@ -619,15 +657,73 @@ static uint32_t SXMapCefModifiers(NSEventModifierFlags flags) {
     if (flags & NSEventModifierFlagControl) m |= 4u;
     if (flags & NSEventModifierFlagOption)  m |= 8u;
     if (flags & NSEventModifierFlagCommand) m |= 128u;
+    if (flags & NSEventModifierFlagCapsLock) m |= 1u;
     return m;
+}
+
+static uint32_t SXMapCefMouseModifiers(NSEventModifierFlags flags, NSUInteger pressedButtons) {
+    uint32_t m = SXMapCefModifiers(flags);
+    if (pressedButtons & (1u << 0)) m |= 16u; // Left
+    if (pressedButtons & (1u << 1)) m |= 64u; // Right
+    if (pressedButtons & (1u << 2)) m |= 32u; // Middle
+    return m;
+}
+
+static NSCursor* SXHiddenCursor(void) {
+    static NSCursor* cursor = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSImage* img = [[NSImage alloc] initWithSize:NSMakeSize(1, 1)];
+        [img lockFocus];
+        [NSColor.clearColor setFill];
+        NSRectFill(NSMakeRect(0, 0, 1, 1));
+        [img unlockFocus];
+        cursor = [[NSCursor alloc] initWithImage:img hotSpot:NSZeroPoint];
+    });
+    return cursor;
+}
+
+static NSCursor* SXCursorForCefType(int cefCursorType) {
+    // Matches Chromium/CEF cef_cursor_type_t values.
+    switch (cefCursorType) {
+        case 2:  return NSCursor.crosshairCursor;          // CT_CROSS
+        case 3:  return NSCursor.pointingHandCursor;       // CT_HAND
+        case 4:                                            // CT_IBEAM
+        case 30: return NSCursor.IBeamCursor;              // CT_VERTICALTEXT
+        case 6:                                            // CT_EASTRESIZE
+        case 13:                                           // CT_WESTRESIZE
+        case 15:                                           // CT_EASTWESTRESIZE
+        case 18: return NSCursor.resizeLeftRightCursor;    // CT_COLUMNRESIZE
+        case 7:                                            // CT_NORTHRESIZE
+        case 10:                                           // CT_SOUTHRESIZE
+        case 14:                                           // CT_NORTHSOUTHRESIZE
+        case 19: return NSCursor.resizeUpDownCursor;       // CT_ROWRESIZE
+        case 34:                                           // CT_NOTALLOWED
+        case 35: return NSCursor.operationNotAllowedCursor;// CT_NODROP
+        case 37: return SXHiddenCursor();                  // CT_NONE
+        case 41: return NSCursor.openHandCursor;           // CT_GRAB
+        case 42: return NSCursor.closedHandCursor;         // CT_GRABBING
+        default: return NSCursor.arrowCursor;
+    }
+}
+
+static lg::ScrollPhase SXMapScrollPhase(NSEventPhase phase) {
+    if (phase & NSEventPhaseMayBegin)  return lg::ScrollPhase::MayBegin;
+    if (phase & NSEventPhaseBegan)     return lg::ScrollPhase::Began;
+    if (phase & NSEventPhaseChanged)   return lg::ScrollPhase::Changed;
+    if (phase & NSEventPhaseEnded)     return lg::ScrollPhase::Ended;
+    if (phase & NSEventPhaseCancelled) return lg::ScrollPhase::Cancelled;
+    return lg::ScrollPhase::Unspecified;
 }
 
 @interface SXFullscreenLiveWebView : NSView
 @property (nonatomic, assign, nullable) safarium::WebTab* tab;
+@property (nonatomic, assign) BOOL inputDisabled;
 @property (nonatomic, copy, nullable) void (^onRequestExitShortcut)(void);
 - (void)presentNativeFrame:(std::shared_ptr<lg::NativeImageSurface>)frame;
 - (void)presentBGRAFrame:(const uint8_t*)bgra width:(int)width height:(int)height;
 - (void)syncTabSizeToBounds;
+- (void)restoreActiveCursor;
 - (void)clearSurfaces;
 @end
 
@@ -639,6 +735,9 @@ static uint32_t SXMapCefModifiers(NSEventModifierFlags flags) {
     int _surfH;
     int _nextIndex;
     NSTrackingArea* _trackingArea;
+    NSCursor* _currentCursor;
+    BOOL _leftButtonDown;
+    BOOL _rightButtonDown;
     int _lastSentW;
     int _lastSentH;
     float _lastSentScale;
@@ -650,6 +749,7 @@ static uint32_t SXMapCefModifiers(NSEventModifierFlags flags) {
         self.wantsLayer = YES;
         self.allowedTouchTypes = NSTouchTypeMaskIndirect;
         self.wantsRestingTouches = YES;
+        _currentCursor = NSCursor.arrowCursor;
         self.layer.masksToBounds = NO;
         self.layer.contentsGravity = kCAGravityResize;
         self.layer.opaque = NO;
@@ -665,11 +765,46 @@ static uint32_t SXMapCefModifiers(NSEventModifierFlags flags) {
 }
 
 - (void)dealloc {
+    if (_tab) {
+        _tab->setFullscreenCursorObserver({});
+    }
     if (_attachedNativeContainer != 0) {
         safarium::detachMacNativeTabContainerFromFullscreenView(_attachedNativeContainer, (__bridge void*)self);
         _attachedNativeContainer = 0;
     }
+    [NSCursor.arrowCursor set];
     [self clearSurfaces];
+}
+
+- (void)applyCursorType:(int)cefCursorType {
+    NSCursor* next = SXCursorForCefType(cefCursorType);
+    if (!next) next = NSCursor.arrowCursor;
+    _currentCursor = next;
+    if (self.window.isKeyWindow && !_inputDisabled) {
+        [_currentCursor set];
+    }
+}
+
+- (void)restoreActiveCursor {
+    if (_inputDisabled) {
+        [NSCursor.arrowCursor set];
+        return;
+    }
+    [(_currentCursor ?: NSCursor.arrowCursor) set];
+}
+
+- (void)setInputDisabled:(BOOL)inputDisabled {
+    _inputDisabled = inputDisabled;
+    if (inputDisabled) {
+        _leftButtonDown = NO;
+        _rightButtonDown = NO;
+        [NSCursor.arrowCursor set];
+    }
+}
+
+- (void)clearButtonState {
+    _leftButtonDown = NO;
+    _rightButtonDown = NO;
 }
 
 - (void)setTab:(safarium::WebTab* _Nullable)tab {
@@ -679,6 +814,12 @@ static uint32_t SXMapCefModifiers(NSEventModifierFlags flags) {
         }
         return;
     }
+    if (_tab) {
+        _tab->setFullscreenCursorObserver({});
+    }
+    _currentCursor = NSCursor.arrowCursor;
+    _leftButtonDown = NO;
+    _rightButtonDown = NO;
     if (_attachedNativeContainer != 0) {
         safarium::detachMacNativeTabContainerFromFullscreenView(_attachedNativeContainer, (__bridge void*)self);
         _attachedNativeContainer = 0;
@@ -687,12 +828,26 @@ static uint32_t SXMapCefModifiers(NSEventModifierFlags flags) {
     _lastSentW = 0;
     _lastSentH = 0;
     _lastSentScale = 0.0f;
-    if (_tab && _tab->hasNativeChildView()) {
-        _attachedNativeContainer = _tab->nativeChildViewHandle();
-        if (_attachedNativeContainer != 0) {
-            [self clearSurfaces];
-            safarium::attachMacNativeTabContainerToFullscreenView(_attachedNativeContainer, (__bridge void*)self);
+    if (_tab) {
+        __weak SXFullscreenLiveWebView* weakSelf = self;
+        _tab->setFullscreenCursorObserver([weakSelf](int cefCursorType) {
+            if ([NSThread isMainThread]) {
+                [weakSelf applyCursorType:cefCursorType];
+            } else {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    [weakSelf applyCursorType:cefCursorType];
+                });
+            }
+        });
+        if (_tab->hasNativeChildView()) {
+            _attachedNativeContainer = _tab->nativeChildViewHandle();
+            if (_attachedNativeContainer != 0) {
+                [self clearSurfaces];
+                safarium::attachMacNativeTabContainerToFullscreenView(_attachedNativeContainer, (__bridge void*)self);
+            }
         }
+    } else {
+        [NSCursor.arrowCursor set];
     }
 }
 
@@ -798,84 +953,153 @@ static uint32_t SXMapCefModifiers(NSEventModifierFlags flags) {
         _trackingArea = nil;
     }
     NSTrackingAreaOptions opts = NSTrackingMouseMoved | NSTrackingMouseEnteredAndExited |
-                                 NSTrackingActiveAlways | NSTrackingInVisibleRect;
+                                 NSTrackingCursorUpdate | NSTrackingActiveAlways | NSTrackingInVisibleRect;
     _trackingArea = [[NSTrackingArea alloc] initWithRect:self.bounds options:opts owner:self userInfo:nil];
     [self addTrackingArea:_trackingArea];
 }
 
+- (void)cursorUpdate:(NSEvent*)event {
+    (void)event;
+    if (_inputDisabled) {
+        [NSCursor.arrowCursor set];
+        return;
+    }
+    [(_currentCursor ?: NSCursor.arrowCursor) set];
+}
+
 - (BOOL)acceptsFirstResponder { return YES; }
+- (BOOL)acceptsFirstMouse:(NSEvent*)event { (void)event; return YES; }
 
 - (NSPoint)topDownPointForEvent:(NSEvent*)event {
-    NSPoint local = [self convertPoint:event.locationInWindow fromView:nil];
+    NSPoint winPt = event.locationInWindow;
+    if (event.window && self.window && event.window != self.window) {
+        winPt = [self.window convertPointFromScreen:[event.window convertPointToScreen:winPt]];
+    }
+    NSPoint local = [self convertPoint:winPt fromView:nil];
     return NSMakePoint(local.x, self.bounds.size.height - local.y);
 }
 
-- (void)mouseMoved:(NSEvent*)event {
-    if (!_tab) return;
+- (void)mouseEntered:(NSEvent*)event {
+    if (!_tab || _inputDisabled) return;
     NSPoint pt = [self topDownPointForEvent:event];
-    _tab->sendMouseMove((int)llround(pt.x), (int)llround(pt.y), false, SXMapCefModifiers(event.modifierFlags));
+    _tab->sendMouseMove((int)llround(pt.x), (int)llround(pt.y), false,
+                        SXMapCefMouseModifiers(event.modifierFlags, NSEvent.pressedMouseButtons));
+}
+
+- (void)mouseMoved:(NSEvent*)event {
+    if (!_tab || _inputDisabled) return;
+    NSPoint pt = [self topDownPointForEvent:event];
+    const NSUInteger buttons = NSEvent.pressedMouseButtons;
+    const uint32_t mods = SXMapCefMouseModifiers(event.modifierFlags, buttons);
+    if (_rightButtonDown && !(buttons & (1u << 1))) {
+        _rightButtonDown = NO;
+        _tab->sendMouseClick((int)llround(pt.x), (int)llround(pt.y), 1, true, 1, mods & ~64u);
+    }
+    if (_leftButtonDown && !(buttons & (1u << 0))) {
+        _leftButtonDown = NO;
+        _tab->sendMouseClick((int)llround(pt.x), (int)llround(pt.y), 0, true, 1, mods & ~16u);
+    }
+    _tab->sendMouseMove((int)llround(pt.x), (int)llround(pt.y), false, mods);
 }
 
 - (void)mouseExited:(NSEvent*)event {
-    if (!_tab) return;
+    if (!_tab || _inputDisabled) return;
     NSPoint pt = [self topDownPointForEvent:event];
-    _tab->sendMouseMove((int)llround(pt.x), (int)llround(pt.y), true, SXMapCefModifiers(event.modifierFlags));
+    _tab->sendMouseMove((int)llround(pt.x), (int)llround(pt.y), true,
+                        SXMapCefMouseModifiers(event.modifierFlags, NSEvent.pressedMouseButtons));
 }
 
 - (void)mouseDown:(NSEvent*)event {
     [self.window makeFirstResponder:self];
-    if (!_tab) return;
+    if (!_tab || _inputDisabled) return;
     _tab->setFocus(true);
+    _leftButtonDown = YES;
     NSPoint pt = [self topDownPointForEvent:event];
-    _tab->sendMouseMove((int)llround(pt.x), (int)llround(pt.y), false, SXMapCefModifiers(event.modifierFlags));
-    _tab->sendMouseClick((int)llround(pt.x), (int)llround(pt.y), 0, false, (int)MAX(1, event.clickCount));
+    const uint32_t mods = SXMapCefMouseModifiers(event.modifierFlags, NSEvent.pressedMouseButtons);
+    _tab->sendMouseMove((int)llround(pt.x), (int)llround(pt.y), false, mods & ~16u);
+    _tab->sendMouseClick((int)llround(pt.x), (int)llround(pt.y), 0, false, (int)MAX(1, event.clickCount), mods);
 }
 
 - (void)mouseUp:(NSEvent*)event {
-    if (!_tab) return;
+    _leftButtonDown = NO;
+    if (!_tab || _inputDisabled) return;
     NSPoint pt = [self topDownPointForEvent:event];
-    _tab->sendMouseClick((int)llround(pt.x), (int)llround(pt.y), 0, true, (int)MAX(1, event.clickCount));
+    const uint32_t mods = SXMapCefMouseModifiers(event.modifierFlags, NSEvent.pressedMouseButtons);
+    _tab->sendMouseClick((int)llround(pt.x), (int)llround(pt.y), 0, true, (int)MAX(1, event.clickCount), mods);
 }
 
 - (void)mouseDragged:(NSEvent*)event {
-    if (!_tab) return;
+    if (!_tab || _inputDisabled) return;
     NSPoint pt = [self topDownPointForEvent:event];
-    _tab->sendMouseMove((int)llround(pt.x), (int)llround(pt.y), false, SXMapCefModifiers(event.modifierFlags) | 16u);
+    _tab->sendMouseMove((int)llround(pt.x), (int)llround(pt.y), false,
+                        SXMapCefMouseModifiers(event.modifierFlags, NSEvent.pressedMouseButtons) | 16u);
 }
 
 - (void)rightMouseDown:(NSEvent*)event {
-    if (!_tab) return;
+    [self.window makeFirstResponder:self];
+    if (!_tab || _inputDisabled) return;
+    _tab->setFocus(true);
+    _rightButtonDown = YES;
     NSPoint pt = [self topDownPointForEvent:event];
-    _tab->sendMouseClick((int)llround(pt.x), (int)llround(pt.y), 1, false, (int)MAX(1, event.clickCount));
+    const uint32_t mods = SXMapCefMouseModifiers(event.modifierFlags, NSEvent.pressedMouseButtons);
+    _tab->sendMouseMove((int)llround(pt.x), (int)llround(pt.y), false, mods & ~64u);
+    _tab->sendMouseClick((int)llround(pt.x), (int)llround(pt.y), 1, false, (int)MAX(1, event.clickCount), mods);
 }
 
 - (void)rightMouseUp:(NSEvent*)event {
-    if (!_tab) return;
+    _rightButtonDown = NO;
+    if (!_tab || _inputDisabled) return;
     NSPoint pt = [self topDownPointForEvent:event];
-    _tab->sendMouseClick((int)llround(pt.x), (int)llround(pt.y), 1, true, (int)MAX(1, event.clickCount));
+    const uint32_t mods = SXMapCefMouseModifiers(event.modifierFlags, NSEvent.pressedMouseButtons);
+    _tab->sendMouseClick((int)llround(pt.x), (int)llround(pt.y), 1, true, (int)MAX(1, event.clickCount), mods);
+}
+
+- (void)rightMouseDragged:(NSEvent*)event {
+    if (!_tab || _inputDisabled) return;
+    NSPoint pt = [self topDownPointForEvent:event];
+    _tab->sendMouseMove((int)llround(pt.x), (int)llround(pt.y), false,
+                        SXMapCefMouseModifiers(event.modifierFlags, NSEvent.pressedMouseButtons) | 64u);
 }
 
 - (void)otherMouseDown:(NSEvent*)event {
-    if (!_tab || event.buttonNumber != 2) return;
+    if (!_tab || _inputDisabled || event.buttonNumber != 2) return;
+    [self.window makeFirstResponder:self];
+    _tab->setFocus(true);
     NSPoint pt = [self topDownPointForEvent:event];
-    _tab->sendMouseClick((int)llround(pt.x), (int)llround(pt.y), 2, false, (int)MAX(1, event.clickCount));
+    const uint32_t mods = SXMapCefMouseModifiers(event.modifierFlags, NSEvent.pressedMouseButtons);
+    _tab->sendMouseMove((int)llround(pt.x), (int)llround(pt.y), false, mods & ~32u);
+    _tab->sendMouseClick((int)llround(pt.x), (int)llround(pt.y), 2, false, (int)MAX(1, event.clickCount), mods);
 }
 
 - (void)otherMouseUp:(NSEvent*)event {
-    if (!_tab || event.buttonNumber != 2) return;
+    if (!_tab || _inputDisabled || event.buttonNumber != 2) return;
     NSPoint pt = [self topDownPointForEvent:event];
-    _tab->sendMouseClick((int)llround(pt.x), (int)llround(pt.y), 2, true, (int)MAX(1, event.clickCount));
+    const uint32_t mods = SXMapCefMouseModifiers(event.modifierFlags, NSEvent.pressedMouseButtons);
+    _tab->sendMouseClick((int)llround(pt.x), (int)llround(pt.y), 2, true, (int)MAX(1, event.clickCount), mods);
+}
+
+- (void)otherMouseDragged:(NSEvent*)event {
+    if (!_tab || _inputDisabled || event.buttonNumber != 2) return;
+    NSPoint pt = [self topDownPointForEvent:event];
+    _tab->sendMouseMove((int)llround(pt.x), (int)llround(pt.y), false,
+                        SXMapCefMouseModifiers(event.modifierFlags, NSEvent.pressedMouseButtons) | 32u);
 }
 
 - (void)scrollWheel:(NSEvent*)event {
-    if (!_tab) return;
+    if (!_tab || _inputDisabled) return;
     NSPoint pt = [self topDownPointForEvent:event];
-    CGFloat dx = event.scrollingDeltaX;
-    CGFloat dy = event.scrollingDeltaY;
-    if (!event.hasPreciseScrollingDeltas) {
-        dx *= 32.0;
-        dy *= 32.0;
+    if (event.hasPreciseScrollingDeltas) {
+        const NSEventPhase mom = event.momentumPhase;
+        lg::ScrollPhase phase = SXMapScrollPhase(event.phase);
+        if (mom & NSEventPhaseBegan)       phase = lg::ScrollPhase::MomentumBegan;
+        else if (mom & NSEventPhaseChanged) phase = lg::ScrollPhase::MomentumChanged;
+        else if (mom & NSEventPhaseEnded)   phase = lg::ScrollPhase::MomentumEnded;
+        _tab->sendTrackpadScroll((int)llround(pt.x), (int)llround(pt.y),
+                                 (float)event.scrollingDeltaX, (float)event.scrollingDeltaY, phase);
+        return;
     }
+    const CGFloat dx = event.scrollingDeltaX * 32.0;
+    const CGFloat dy = event.scrollingDeltaY * 32.0;
     _tab->sendMouseWheel((int)llround(pt.x), (int)llround(pt.y), (int)llround(dx), (int)llround(dy));
 }
 
@@ -888,8 +1112,9 @@ static uint32_t SXMapCefModifiers(NSEventModifierFlags flags) {
         if (self.onRequestExitShortcut) self.onRequestExitShortcut();
         return;
     }
-    if (!_tab) return;
-    const uint32_t cefMods = SXMapCefModifiers(mods);
+    if (!_tab || _inputDisabled) return;
+    uint32_t cefMods = SXMapCefModifiers(mods);
+    if (event.isARepeat) cefMods |= (1u << 13); // EVENTFLAG_IS_REPEAT
     const int vk = SXMapMacKeyToWindowsVK(event.keyCode, ch0);
     const uint32_t keyChar = SXMapMacSpecialChar(event.keyCode, ch0);
     _tab->sendKeyEvent(vk, keyChar, true, cefMods, (int)event.keyCode);
@@ -1093,6 +1318,7 @@ static NSRect SXFullScreenFrameForScreen(NSScreen* screen) {
 - (instancetype)initWithScreen:(NSScreen*)screen;
 - (void)receiveVideoStill:(CGImageRef)image isHDR:(BOOL)isHDR;
 - (void)notePagePaintedAtFullscreenSize;
+- (void)noteFallbackStillTainted;
 - (void)hideExitOverlay;
 - (void)beginEnterWithTab:(safarium::WebTab*)tab
                    screen:(NSScreen*)screen
@@ -1130,6 +1356,7 @@ static NSRect SXFullScreenFrameForScreen(NSScreen* screen) {
     BOOL _isExiting;
     BOOL _pendingExitAfterEnter;
     BOOL _hasReturnedTab;
+    BOOL _preparedWindowedReturn;
 
     CALayer* _exitStillLayer;
     CALayer* _enterStillLayer;
@@ -1151,6 +1378,7 @@ static NSRect SXFullScreenFrameForScreen(NSScreen* screen) {
     BOOL _latestStillIsHDR;
     CFTimeInterval _latestStillAt;
     void (^_stillWaiter)(CGImageRef _Nullable image);
+    void (^_fallbackSurfaceTrigger)(void);
 }
 
 static NSString* const kSXTransformAnimKey = @"sxVideoFSTransform";
@@ -1487,6 +1715,12 @@ static const NSTimeInterval kSXSameSpaceExitDuration = 0.38;
     });
 }
 
+- (void)noteFallbackStillTainted {
+    auto trigger = _fallbackSurfaceTrigger;
+    _fallbackSurfaceTrigger = nil;
+    if (trigger) trigger();
+}
+
 - (void)hideExitOverlay {
     NSWindow* win = self.window;
     if (!_didPreShrinkExit || !win || !win.isVisible) return;
@@ -1537,6 +1771,7 @@ static const NSTimeInterval kSXSameSpaceExitDuration = 0.38;
     _isExiting = NO;
     _pendingExitAfterEnter = NO;
     _hasReturnedTab = NO;
+    _preparedWindowedReturn = NO;
     _didStartCustomEnterAnimation = NO;
     _didStartCustomExitAnimation = NO;
     _enterAnimationFinished = NO;
@@ -1565,6 +1800,7 @@ static const NSTimeInterval kSXSameSpaceExitDuration = 0.38;
     _zoomView.frame = [self contentRectInRoot];
     _contentHostView.frame = _zoomView.bounds;
     _liveWebView.frame = _contentHostView.bounds;
+    _liveWebView.inputDisabled = NO;
     _liveWebView.tab = tab;
 
     NSRect initialSourceRect = [self resolvedSourceScreenRectForWindow:win];
@@ -1694,8 +1930,9 @@ static const NSTimeInterval kSXSameSpaceExitDuration = 0.38;
         [_enterStillLayer removeAllAnimations];
         [self setStill:coverStill onLayer:_enterStillLayer logicalWidth:NSWidth(localSourceRect)];
         // A native tab animates one video crop. Scale it with the layer bounds.
-        if (nativeVideo) _enterStillLayer.contentsGravity = kCAGravityResizeAspectFill;
         id destination = !nativeVideo && _hasEnterPainted ? [self copyFullscreenPlayerStill] : nil;
+        if (nativeVideo) _enterStillLayer.contentsGravity = kCAGravityResizeAspectFill;
+        else _enterStillLayer.contentsGravity = destination ? kCAGravityCenter : kCAGravityResizeAspect;
         [self prepareDestinationStill:destination isHDR:NO frame:localSourceRect
                          logicalWidth:NSWidth(localPicRect) above:_enterStillLayer];
         _enterStillLayer.opacity = 1.0f;
@@ -1752,7 +1989,13 @@ static const NSTimeInterval kSXSameSpaceExitDuration = 0.38;
             NSWindow* w = weakWin;
             if (!s || !w || s->_transitionToken != zoomToken || s->_isExiting) return;
             s->_enterAnimationFinished = YES;
-            if (!s->_pendingExitAfterEnter && s->_hasEnterPainted && s->_hostedTab && s->_hostedTab->hasNativeChildView())
+            if (s->_pendingExitAfterEnter) {
+                s->_pendingExitAfterEnter = NO;
+                s->_isExiting = YES;
+                [s finishExitAndClose];
+                return;
+            }
+            if (s->_hasEnterPainted && s->_hostedTab && s->_hostedTab->hasNativeChildView())
                 [s revealLiveContentAfterEnterStill];
             s->_isCustomAnimationActive = YES;
             [w toggleFullScreen:nil];
@@ -2036,9 +2279,6 @@ static const NSTimeInterval kSXSameSpaceExitDuration = 0.38;
             [CATransaction commit];
             [CATransaction flush];
             if (afterFreeze) afterFreeze();
-            if (s->_hostedTab && s.onPrepareTabForWindowedReturn) {
-                s.onPrepareTabForWindowedReturn(s->_hostedTab);
-            }
             [s preShrinkExitForWindow:w still:(__bridge id)stillRef isHDR:stillIsHDR
                         windowedStill:nil windowedHDR:NO token:token];
         } else {
@@ -2069,7 +2309,10 @@ static const NSTimeInterval kSXSameSpaceExitDuration = 0.38;
             if (fired) return;
             fired = YES;
             SXHTMLVideoFullscreenWindowController* sInner = weakSelf;
-            if (sInner) sInner->_stillWaiter = nil;
+            if (sInner) {
+                sInner->_stillWaiter = nil;
+                sInner->_fallbackSurfaceTrigger = nil;
+            }
             freezeAndShrink(img, NO);
         };
         __block BOOL surfaceStarted = NO;
@@ -2107,6 +2350,7 @@ static const NSTimeInterval kSXSameSpaceExitDuration = 0.38;
             });
         };
         s->_stillWaiter = finishFallback;
+        s->_fallbackSurfaceTrigger = triggerSurfaceFallback;
         if (s.onRequestFallbackExitStill) s.onRequestFallbackExitStill();
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.05 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), triggerSurfaceFallback);
@@ -2159,9 +2403,6 @@ static const NSTimeInterval kSXSameSpaceExitDuration = 0.38;
         if (self.onExitHDRStillCaptured) {
             self.onExitHDRStillCaptured((__bridge CGImageRef)_latestStill, _latestStillIsHDR);
         }
-        if (self.onPrepareTabForWindowedReturn && _hostedTab) {
-            self.onPrepareTabForWindowedReturn(_hostedTab);
-        }
         [self preShrinkExitForWindow:win still:_latestStill isHDR:_latestStillIsHDR
                        windowedStill:nil windowedHDR:NO token:token];
         return;
@@ -2191,9 +2432,6 @@ static const NSTimeInterval kSXSameSpaceExitDuration = 0.38;
             if (!s || !w || s->_transitionToken != token || !s->_isExiting) return;
             if (cropped) {
                 if (s.onExitHDRStillCaptured) s.onExitHDRStillCaptured(cropped, NO);
-                if (s.onPrepareTabForWindowedReturn && s->_hostedTab) {
-                    s.onPrepareTabForWindowedReturn(s->_hostedTab);
-                }
                 [s preShrinkExitForWindow:w still:(__bridge id)cropped isHDR:NO
                             windowedStill:nil windowedHDR:NO token:token];
                 return;
@@ -2288,9 +2526,15 @@ static const NSTimeInterval kSXSameSpaceExitDuration = 0.38;
     [CATransaction commit];
     [CATransaction flush];
 
-    // The still now owns the animation. Release the native view so Chromium
-    // can lay out the windowed page behind it during the Space transition.
+    // The still now owns the animation. Detach and reattach the native view into
+    // the browser window before resizing so Chromium lays out the windowed page
+    // behind the opaque placeholder during the Space transition.
+    _liveWebView.inputDisabled = YES;
     if (_hostedTab && _hostedTab->hasNativeChildView()) _liveWebView.tab = nullptr;
+    if (!_preparedWindowedReturn && _hostedTab && self.onPrepareTabForWindowedReturn) {
+        _preparedWindowedReturn = YES;
+        self.onPrepareTabForWindowedReturn(_hostedTab);
+    }
 
     const NSTimeInterval duration = _sameSpace ? kSXSameSpaceExitDuration : 0.32;
     CAMediaTimingFunction* timing = [CAMediaTimingFunction functionWithControlPoints:0.25f :0.1f :0.25f :1.0f];
@@ -2494,6 +2738,7 @@ static const NSTimeInterval kSXSameSpaceExitDuration = 0.38;
     self.onExitHDRStillCaptured = nil;
     self.onRequestFallbackExitStill = nil;
     _stillWaiter = nil;
+    _fallbackSurfaceTrigger = nil;
     _latestStill = nil;
     self.copyWindowedPlayerStill = nil;
     self.onWindowedPlayerStillCaptured = nil;
@@ -2693,10 +2938,38 @@ static const NSTimeInterval kSXSameSpaceExitDuration = 0.38;
     [self finalizeEnterIfReady];
 }
 
+- (void)windowDidResize:(NSNotification*)note {
+    (void)note;
+    NSWindow* win = self.window;
+    if (!win || _isExiting || ![self isShownFullScreen]) return;
+    _fullScreenTargetFrame = win.frame;
+    if (win.screen) {
+        SXObservedFullScreenFrames()[SXScreenKey(win.screen)] = [NSValue valueWithRect:win.frame];
+    }
+    _zoomView.frame = [self contentRectInRoot];
+    _contentHostView.frame = _zoomView.bounds;
+    _liveWebView.frame = _contentHostView.bounds;
+    [_liveWebView syncTabSizeToBounds];
+}
+
+- (void)windowDidChangeScreen:(NSNotification*)note {
+    (void)note;
+    [self windowDidResize:note];
+}
+
+- (void)windowDidChangeBackingProperties:(NSNotification*)note {
+    (void)note;
+    if (!_isExiting) [_liveWebView syncTabSizeToBounds];
+}
+
 - (void)windowDidFailToEnterFullScreen:(NSWindow*)window {
     (void)window;
     _isTransitionInFlight = NO;
     _isCustomAnimationActive = NO;
+    if (!_isExiting) {
+        _isExiting = YES;
+        if (self.onUserInitiatedExit) self.onUserInitiatedExit();
+    }
     [self finishExitAndClose];
 }
 
@@ -2749,9 +3022,24 @@ static const NSTimeInterval kSXSameSpaceExitDuration = 0.38;
     [self finalizeExitIfReady];
 }
 
+- (void)windowDidBecomeKey:(NSNotification*)note {
+    (void)note;
+    if (_hostedTab && !_isExiting) {
+        if (self.window.firstResponder != _liveWebView) {
+            [self.window makeFirstResponder:_liveWebView];
+        }
+        _hostedTab->setFocus(true);
+        [_liveWebView restoreActiveCursor];
+    }
+}
+
 - (void)windowDidResignKey:(NSNotification*)note {
     (void)note;
+    [_liveWebView clearButtonState];
     [_videoZoom endPhysicalGestureIfNeeded];
+    if (_hostedTab && !_isExiting) {
+        _hostedTab->setFocus(false);
+    }
 }
 
 - (void)windowDidResignMain:(NSNotification*)note {
@@ -2761,6 +3049,10 @@ static const NSTimeInterval kSXSameSpaceExitDuration = 0.38;
 
 - (void)windowDidFailToExitFullScreen:(NSWindow*)window {
     (void)window;
+    if (!_isExiting) {
+        _isExiting = YES;
+        if (self.onUserInitiatedExit) self.onUserInitiatedExit();
+    }
     [self finishExitAndClose];
 }
 @end
@@ -2780,6 +3072,53 @@ static const NSTimeInterval kSXSameSpaceExitDuration = 0.38;
     if (self.onPick) self.onPick(self.rate, self.isStatsToggle);
 }
 @end
+
+@interface SXContextMenuTarget : NSObject
+@property (nonatomic, assign) int actionId;
+@property (nonatomic, copy, nullable) void (^onPick)(int actionId);
+- (void)picked:(id)sender;
+@end
+
+@implementation SXContextMenuTarget
+- (void)picked:(id)sender {
+    (void)sender;
+    if (self.onPick) self.onPick(self.actionId);
+}
+@end
+
+static void SXPopulateContextMenu(NSMenu* menu,
+                                  const std::vector<safarium::FullscreenMenuItem>& items,
+                                  NSMutableArray<SXContextMenuTarget*>* targets,
+                                  void (^onPick)(int actionId)) {
+    for (const auto& it : items) {
+        if (it.separator) {
+            [menu addItem:[NSMenuItem separatorItem]];
+            continue;
+        }
+        NSString* title = [NSString stringWithUTF8String:it.label.c_str()] ?: @"";
+        NSMenuItem* mi = [[NSMenuItem alloc] initWithTitle:title action:nil keyEquivalent:@""];
+        if (!it.children.empty()) {
+            NSMenu* sub = [[NSMenu alloc] initWithTitle:title];
+            sub.autoenablesItems = NO;
+            sub.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
+            SXPopulateContextMenu(sub, it.children, targets, onPick);
+            mi.submenu = sub;
+            mi.enabled = it.enabled ? YES : NO;
+        } else if (it.actionId > 0 && it.enabled) {
+            SXContextMenuTarget* t = [[SXContextMenuTarget alloc] init];
+            t.actionId = it.actionId;
+            t.onPick = onPick;
+            [targets addObject:t];
+            mi.target = t;
+            mi.action = @selector(picked:);
+            mi.enabled = YES;
+        } else {
+            mi.enabled = NO;
+        }
+        mi.state = it.checked ? NSControlStateValueOn : NSControlStateValueOff;
+        [menu addItem:mi];
+    }
+}
 
 static void SXShowNativeVideoMenu(NSView* hostView,
                                   NSPoint appKitPoint,
@@ -3300,12 +3639,14 @@ struct FullscreenHost::Impl {
 
     void launchDedicatedFullscreen(uint64_t tabSlotId, WebTab* tab, NSWindow* win, NSScreen* screen) {
         if (!tab || !win || !screen) return;
-        installBrowserPlaceholder(tabSlotId, tab, win);
-
         if (fsController) {
-            [fsController cancelImmediately];
+            SXHTMLVideoFullscreenWindowController* oldCtrl = fsController;
             fsController = nil;
+            activeControllerSlotId = 0;
+            [oldCtrl clearCallbacks];
+            [oldCtrl cancelImmediately];
         }
+        installBrowserPlaceholder(tabSlotId, tab, win);
         SXHTMLVideoFullscreenWindowController* ctrl = [[SXHTMLVideoFullscreenWindowController alloc] initWithScreen:screen];
         if (cb.tabTitle) {
             std::string title = cb.tabTitle(tabSlotId);
@@ -3424,7 +3765,22 @@ struct FullscreenHost::Impl {
             windowedPlayerResizeAt = CACurrentMediaTime();
             NSWindow* browser = resolveBrowserWindow();
             const NSRect webLocal = webContentAppKitRectInWindow(browser);
-            if (returnedTab && NSWidth(webLocal) > 10.0) {
+            if (returnedTab && browser && NSWidth(webLocal) > 10.0) {
+                if (returnedTab->hasNativeChildView()) {
+                    returnedTab->prepareExitNativeFullscreen(false);
+                    const float topY = NSHeight(browser.contentView.bounds) - NSMaxY(webLocal);
+                    const float inset = (float)returnedTab->nativeTopContentInset();
+                    const float clipY = std::max(0.f, topY - inset);
+                    const float frameY = topY - inset;
+                    const float frameH = NSHeight(webLocal) + inset;
+                    const float clipH = NSHeight(webLocal) + (topY - clipY);
+                    reattachMacNativeTabContainerToWindow(
+                        returnedTab->nativeChildViewHandle(),
+                        static_cast<uintptr_t>(browser.windowNumber),
+                        NSMinX(webLocal), clipY, NSWidth(webLocal), clipH,
+                        NSMinX(webLocal), frameY, NSWidth(webLocal), frameH,
+                        fullscreenTabSelected);
+                }
                 const int width = (int)lround(NSWidth(webLocal));
                 returnedTab->resize(width, (int)lround(NSHeight(webLocal)), fmax(1.0, browser.backingScaleFactor));
                 // The probe consumes the saved player rect. For native tabs
@@ -3436,20 +3792,40 @@ struct FullscreenHost::Impl {
         ctrl.onReturnTabToBrowser = ^(WebTab* returnedTab) {
             if (!aliveFlag->load(std::memory_order_acquire)) return;
             hideTabOverlay();
-            if (cb.onRestoreWindowedWebSize) cb.onRestoreWindowedWebSize();
-            hasPaintedSignal = false;
             NSWindow* bw = resolveBrowserWindow();
             const NSRect webLocal = bw ? webContentAppKitRectInWindow(bw) : NSZeroRect;
+            if (returnedTab && bw && NSWidth(webLocal) > 10.0 && returnedTab->hasNativeChildView()) {
+                returnedTab->prepareExitNativeFullscreen(false);
+                const float topY = NSHeight(bw.contentView.bounds) - NSMaxY(webLocal);
+                const float inset = (float)returnedTab->nativeTopContentInset();
+                const float clipY = std::max(0.f, topY - inset);
+                const float frameY = topY - inset;
+                const float frameH = NSHeight(webLocal) + inset;
+                const float clipH = NSHeight(webLocal) + (topY - clipY);
+                reattachMacNativeTabContainerToWindow(
+                    returnedTab->nativeChildViewHandle(),
+                    static_cast<uintptr_t>(bw.windowNumber),
+                    NSMinX(webLocal), clipY, NSWidth(webLocal), clipH,
+                    NSMinX(webLocal), frameY, NSWidth(webLocal), frameH,
+                    fullscreenTabSelected);
+                returnedTab->resize((int)lround(NSWidth(webLocal)), (int)lround(NSHeight(webLocal)),
+                                    fmax(1.0, bw.backingScaleFactor));
+            }
+            if (cb.onRestoreWindowedWebSize) cb.onRestoreWindowedWebSize();
+            if (!fullscreenTabSelected) {
+                removeBrowserPlaceholder(false);
+                return;
+            }
+            hasPaintedSignal = false;
             if (returnedTab && NSWidth(webLocal) > 10.0) requestWindowedPaint(returnedTab, NSWidth(webLocal));
             schedulePlaceholderRemoval(tabSlotId, returnedTab);
         };
         ctrl.onDidFinishExit = ^{
             if (!aliveFlag->load(std::memory_order_acquire)) return;
             hideTabOverlay();
-            if (fsController == weakCtrl) {
-                fsController = nil;
-                activeControllerSlotId = 0;
-            }
+            if (fsController != weakCtrl) return;
+            fsController = nil;
+            activeControllerSlotId = 0;
             fsTab = nullptr;
             hasSavedSourceLocalRect = false;
             savedSourceLocalRect = NSZeroRect;
@@ -3679,10 +4055,51 @@ struct FullscreenHost::Impl {
             return;
         }
         if (ev.id == "fullscreen-frame") {
+            if (ev.srcUrl == "tainted") {
+                if (fsController && (fsTabSlotId == tabSlotId || activeControllerSlotId == tabSlotId)) {
+                    [fsController noteFallbackStillTainted];
+                }
+                if (tab->hasNativeChildView()) {
+                    NSWindow* win = resolveBrowserWindow();
+                    if (win) {
+                        const NSRect webLocal = webContentAppKitRectInWindow(win);
+                        if (!hasSavedSourceLocalRect) (void)sourceScreenRectForTab(tabSlotId, win);
+                        const NSRect playerRect = hasSavedSourceLocalRect
+                            ? NSOffsetRect(savedSourceLocalRect, -NSMinX(webLocal), -NSMinY(webLocal))
+                            : NSMakeRect(0, 0, NSWidth(webLocal), NSHeight(webLocal));
+                        const NSSize hostSize = webLocal.size;
+                        auto aliveFlag = alive;
+                        tab->captureLiveFrameFast([this, aliveFlag, tabSlotId, hostSize, playerRect](
+                            std::shared_ptr<lg::NativeImageSurface> surf, int, int) {
+                            if (!aliveFlag->load(std::memory_order_acquire) || !surf || !surf->nativeHandle()) return;
+                            surf->waitReady();
+                            id ioSurf = (__bridge id)surf->nativeHandle();
+                            preEnterSurfaceByTab[tabSlotId] = { ioSurf, CACurrentMediaTime() };
+                            CGImageRef cropped = SXCropIOSurfaceToCGImage((__bridge IOSurfaceRef)ioSurf, hostSize, playerRect);
+                            if (cropped) {
+                                receiveCapturedVideoStill(tabSlotId, cropped, false);
+                                CGImageRelease(cropped);
+                            }
+                        });
+                    }
+                }
+                return;
+            }
             CGImageRef img = SXDecodeDataURLToCGImage(ev.srcUrl);
             if (img) {
                 receiveCapturedVideoStill(tabSlotId, img, false);
                 CGImageRelease(img);
+            }
+            return;
+        }
+        if (ev.id == "fullscreen-enter-failed") {
+            if (enterGateSlotId == tabSlotId) {
+                ++enterGateToken;
+                enterGateSlotId = 0;
+            }
+            restoreEnterFocus();
+            if (!isHTMLFullscreenActive && !fsController && placeholderTabSlotId == tabSlotId) {
+                removeBrowserPlaceholder(false);
             }
             return;
         }
@@ -3724,6 +4141,16 @@ struct FullscreenHost::Impl {
             return;
         }
         if (ev.id == "fullscreen-source") {
+            if (ev.srcUrl == "document") {
+                lastVideoRectByTab.erase(tabSlotId);
+                sourceFillTabs.erase(tabSlotId);
+                videoAspectByTab.erase(tabSlotId);
+                if (!isHTMLFullscreenActive) {
+                    hasSavedSourceLocalRect = false;
+                    savedSourceLocalRect = NSZeroRect;
+                }
+                return;
+            }
             if (ev.w <= 40.0f || ev.h <= 40.0f) return;
             if (!isHTMLFullscreenActive) hasSavedSourceLocalRect = false;
             lastVideoRectByTab[tabSlotId] = { NSMakeRect(ev.x, ev.y, ev.w, ev.h), CACurrentMediaTime() };
@@ -3818,10 +4245,12 @@ struct FullscreenHost::Impl {
             [fsController beginExit];
         } else if (inWindowFullscreenActive) {
             inWindowFullscreenActive = false;
+            if (tab) tab->prepareExitNativeFullscreen();
             if (cb.onInWindowFullscreenChanged) cb.onInWindowFullscreenChanged(false);
             if (cb.onRestoreWindowedWebSize) cb.onRestoreWindowedWebSize();
             if (cb.onDidFinishExit) cb.onDidFinishExit();
         } else {
+            if (tab) tab->prepareExitNativeFullscreen();
             removeBrowserPlaceholder(false);
             if (cb.onRestoreWindowedWebSize) cb.onRestoreWindowedWebSize();
             if (cb.onDidFinishExit) cb.onDidFinishExit();
@@ -3829,12 +4258,30 @@ struct FullscreenHost::Impl {
     }
 
     void requestUserExit(WebTab* tab) {
+        if (enterGateSlotId != 0) {
+            ++enterGateToken;
+            enterGateSlotId = 0;
+            restoreEnterFocus();
+            removeBrowserPlaceholder(false);
+            if (tab) {
+                tab->executeJavaScriptInAllFrames(
+                    "window.__sxCancelEnterFullscreen && window.__sxCancelEnterFullscreen();");
+            }
+        }
+        if (launchPending) {
+            launchPending = false;
+            animToken += 1;
+            removeBrowserPlaceholder(false);
+        }
         if (fsController) {
             [fsController userRequestedExit];
             return;
         }
         if (isHTMLFullscreenActive) {
-            if (tab) tab->exitHTMLFullscreen();
+            if (tab) {
+                tab->exitHTMLFullscreen();
+                tab->prepareExitNativeFullscreen();
+            }
             handleFullscreenModeChange(fsTabSlotId, tab, false);
         }
     }
@@ -3865,21 +4312,48 @@ struct FullscreenHost::Impl {
 
     void showVideoPlayerMenu(WebTab* tab, double rate, bool showStats, float webX, float webY) {
         if (!tab) return;
+        const float zoom = cb.pageZoomFactor ? std::max(0.25f, cb.pageZoomFactor()) : 1.0f;
+        const float scaledX = webX * zoom;
+        const float scaledY = webY * zoom;
         // If this tab is currently inside the dedicated fullscreen window, anchor the NSMenu there!
         if (fsController && fsController.window.isVisible && fsController.liveWebView) {
             NSView* v = fsController.liveWebView;
-            NSPoint pt = NSMakePoint(webX, v.bounds.size.height - webY);
+            NSPoint pt = NSMakePoint(scaledX, v.bounds.size.height - scaledY);
             SXShowNativeVideoMenu(v, pt, tab, rate, showStats);
             return;
         }
         NSWindow* win = resolveBrowserWindow();
         if (win && win.contentView) {
             NSRect webLocal = webContentAppKitRectInWindow(win);
-            NSPoint pt = NSMakePoint(webLocal.origin.x + webX, NSMaxY(webLocal) - webY);
+            const CGFloat ptY = win.contentView.isFlipped
+                ? (win.contentView.bounds.size.height - NSMaxY(webLocal) + scaledY)
+                : (NSMaxY(webLocal) - scaledY);
+            NSPoint pt = NSMakePoint(webLocal.origin.x + scaledX, ptY);
             SXShowNativeVideoMenu(win.contentView, pt, tab, rate, showStats);
             return;
         }
-        if (cb.onShowVideoMenuFallback) cb.onShowVideoMenuFallback(rate, showStats, webX, webY);
+        if (cb.onShowVideoMenuFallback) cb.onShowVideoMenuFallback(rate, showStats, scaledX, scaledY);
+    }
+
+    bool showNativeContextMenu(const std::vector<FullscreenMenuItem>& items, float webX, float webY,
+                               std::function<void(int)> onAction) {
+        if (!(fsController && fsController.window.isVisible && fsController.liveWebView)) return false;
+        NSView* v = fsController.liveWebView;
+        NSMenu* menu = [[NSMenu alloc] initWithTitle:@""];
+        menu.autoenablesItems = NO;
+        menu.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
+        NSMutableArray<SXContextMenuTarget*>* targets = [NSMutableArray array];
+        __block bool picked = false;
+        auto cbCopy = std::move(onAction);
+        SXPopulateContextMenu(menu, items, targets, ^(int actionId) {
+            picked = true;
+            if (cbCopy) cbCopy(actionId);
+        });
+        NSPoint pt = NSMakePoint(webX, v.bounds.size.height - webY);
+        [menu popUpMenuPositioningItem:nil atLocation:pt inView:v];
+        (void)targets;
+        if (!picked && cbCopy) cbCopy(0);
+        return true;
     }
 };
 
@@ -3982,6 +4456,7 @@ bool FullscreenHost::isFullscreenActive() const {
 
 bool FullscreenHost::hasActiveSession() const {
     return impl_ && (impl_->isHTMLFullscreenActive || impl_->launchPending ||
+                     impl_->enterGateSlotId != 0 ||
                      impl_->fsController != nil || impl_->inWindowFullscreenActive);
 }
 
@@ -3995,6 +4470,11 @@ uint64_t FullscreenHost::fullscreenTabSlotId() const {
 
 void FullscreenHost::showVideoPlayerMenu(WebTab* tab, double rate, bool showStats, float webX, float webY) {
     impl_->showVideoPlayerMenu(tab, rate, showStats, webX, webY);
+}
+
+bool FullscreenHost::showNativeContextMenu(const std::vector<FullscreenMenuItem>& items, float webX, float webY,
+                                           std::function<void(int)> onAction) {
+    return impl_ && impl_->showNativeContextMenu(items, webX, webY, std::move(onAction));
 }
 
 } // namespace safarium

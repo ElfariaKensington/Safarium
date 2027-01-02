@@ -438,9 +438,41 @@ inline constexpr const char* pipPageControllerScript() {
     } catch (_) {}
   }
 
+  const SxPictureInPictureWindow = (typeof EventTarget === 'function')
+    ? class SxPictureInPictureWindow extends EventTarget {
+        constructor() {
+          super();
+          this.width = 514;
+          this.height = 289;
+          this._onresize = null;
+        }
+        get onresize() { return this._onresize; }
+        set onresize(fn) {
+          if (this._onresize) this.removeEventListener('resize', this._onresize);
+          this._onresize = (typeof fn === 'function') ? fn : null;
+          if (this._onresize) this.addEventListener('resize', this._onresize);
+        }
+      }
+    : null;
+
+  function makePipWindow() {
+    const pipWin = SxPictureInPictureWindow ? new SxPictureInPictureWindow() : {};
+    pipWin.width = 514;
+    pipWin.height = 289;
+    pipWin.onresize = null;
+    return pipWin;
+  }
+
+  function makePipEvent(type, pipWin) {
+    const ev = new Event(type, { bubbles: true });
+    try { Object.defineProperty(ev, 'pictureInPictureWindow', { value: pipWin || null, enumerable: true }); } catch (_) {}
+    return ev;
+  }
+
   function detachActiveVideo(notifyBrowser, reason, pauseVideo) {
     const v = activeVideo;
     if (!v) return;
+    const pipWin = activePipWin;
     activeVideo = null;
     activePipWin = null;
     if (rvfcId && typeof v.cancelVideoFrameCallback === 'function') {
@@ -460,7 +492,7 @@ inline constexpr const char* pipPageControllerScript() {
       try { v.pause(); } catch (_) {}
     }
     try {
-      v.dispatchEvent(new Event('leavepictureinpicture', { bubbles: true }));
+      v.dispatchEvent(makePipEvent('leavepictureinpicture', pipWin));
     } catch (_) {}
     if (notifyBrowser) {
       try {
@@ -481,10 +513,7 @@ inline constexpr const char* pipPageControllerScript() {
     lastCapturedMediaTime = -1;
     forceNextCapture = true;
 
-    const pipWin = (typeof EventTarget !== 'undefined') ? new EventTarget() : {};
-    pipWin.width = 514;
-    pipWin.height = 289;
-    pipWin.onresize = null;
+    const pipWin = makePipWindow();
     activePipWin = pipWin;
 
     const onMeta = function() { forceNextCapture = true; captureFrameNow(true); sendState('state', true); };
@@ -527,9 +556,7 @@ inline constexpr const char* pipPageControllerScript() {
     }, 33);
 
     try {
-      const ev = new Event('enterpictureinpicture', { bubbles: true });
-      try { Object.defineProperty(ev, 'pictureInPictureWindow', { value: pipWin, enumerable: true }); } catch (_) {}
-      v.dispatchEvent(ev);
+      v.dispatchEvent(makePipEvent('enterpictureinpicture', pipWin));
     } catch (_) {}
 
     lastHasVideo = true;
@@ -538,11 +565,53 @@ inline constexpr const char* pipPageControllerScript() {
   }
 
   // Override standard Web Picture-in-Picture API so YouTube, HTML5 HUD, and web players use LiquidGlass PiP.
+  )JS" R"JS(
   try {
+    if (typeof window.PictureInPictureWindow === 'undefined' && SxPictureInPictureWindow) {
+      Object.defineProperty(window, 'PictureInPictureWindow', {
+        value: SxPictureInPictureWindow,
+        writable: true,
+        configurable: true
+      });
+    }
+    if (typeof window.PictureInPictureEvent === 'undefined' && typeof Event === 'function') {
+      class PictureInPictureEvent extends Event {
+        constructor(type, eventInitDict) {
+          super(type, eventInitDict);
+          this.pictureInPictureWindow = (eventInitDict && eventInitDict.pictureInPictureWindow) || null;
+        }
+      }
+      Object.defineProperty(window, 'PictureInPictureEvent', {
+        value: PictureInPictureEvent,
+        writable: true,
+        configurable: true
+      });
+    }
     if (typeof HTMLVideoElement !== 'undefined') {
+      const defineEventProp = function(proto, propName, evName) {
+        const map = new WeakMap();
+        Object.defineProperty(proto, propName, {
+          get: function() { return map.get(this) || null; },
+          set: function(fn) {
+            const prev = map.get(this);
+            if (prev) this.removeEventListener(evName, prev);
+            const next = (typeof fn === 'function') ? fn : null;
+            if (next) {
+              map.set(this, next);
+              this.addEventListener(evName, next);
+            } else {
+              map.delete(this);
+            }
+          },
+          configurable: true
+        });
+      };
       Object.defineProperty(HTMLVideoElement.prototype, 'requestPictureInPicture', {
         value: function requestPictureInPicture() {
           try {
+            if (!this || this.tagName !== 'VIDEO') {
+              return Promise.reject(new DOMException('Element is not a video.', 'InvalidStateError'));
+            }
             const win = enterPipForVideo(this);
             if (win) return Promise.resolve(win);
             return Promise.reject(new DOMException('Video is not ready for Picture-in-Picture.', 'InvalidStateError'));
@@ -553,6 +622,24 @@ inline constexpr const char* pipPageControllerScript() {
         writable: true,
         configurable: true
       });
+      Object.defineProperty(HTMLVideoElement.prototype, 'disablePictureInPicture', {
+        get: function() { return this.hasAttribute('disablepictureinpicture'); },
+        set: function(val) {
+          if (val) this.setAttribute('disablepictureinpicture', '');
+          else this.removeAttribute('disablepictureinpicture');
+        },
+        configurable: true
+      });
+      Object.defineProperty(HTMLVideoElement.prototype, 'autoPictureInPicture', {
+        get: function() { return this.hasAttribute('autopictureinpicture'); },
+        set: function(val) {
+          if (val) this.setAttribute('autopictureinpicture', '');
+          else this.removeAttribute('autopictureinpicture');
+        },
+        configurable: true
+      });
+      defineEventProp(HTMLVideoElement.prototype, 'onenterpictureinpicture', 'enterpictureinpicture');
+      defineEventProp(HTMLVideoElement.prototype, 'onleavepictureinpicture', 'leavepictureinpicture');
     }
     if (typeof Document !== 'undefined') {
       Object.defineProperty(Document.prototype, 'pictureInPictureEnabled', {
@@ -576,6 +663,19 @@ inline constexpr const char* pipPageControllerScript() {
       });
     }
   } catch (_) {}
+
+  document.addEventListener('__sx_pip_request', function(e) {
+    try {
+      const target = (e && e.composedPath && e.composedPath()[0]) || (e && e.target);
+      if (target && target.tagName === 'VIDEO') enterPipForVideo(target);
+    } catch (_) {}
+  }, true);
+  document.addEventListener('__sx_pip_exit', function() {
+    try {
+      if (activeVideo) detachActiveVideo(true, 'api', false);
+    } catch (_) {}
+  }, true);
+  )JS" R"JS(
 
   window.__sxPip = {
     enterFromBrowser: function() {
@@ -676,6 +776,56 @@ inline constexpr const char* pipPageControllerScript() {
   });
   scheduleAvailabilityScan(150);
 })
+)JS";
+}
+
+inline constexpr const char* pipIsolatedWorldBridgeScript() {
+    return R"JS(
+(function() {
+  if (window.__sxPipIsoInstalled) return;
+  window.__sxPipIsoInstalled = true;
+  try {
+    if (typeof HTMLVideoElement !== 'undefined') {
+      Object.defineProperty(HTMLVideoElement.prototype, 'requestPictureInPicture', {
+        value: function requestPictureInPicture() {
+          try {
+            if (!this || this.tagName !== 'VIDEO') {
+              return Promise.reject(new DOMException('Element is not a video.', 'InvalidStateError'));
+            }
+            this.dispatchEvent(new CustomEvent('__sx_pip_request', { bubbles: true, composed: true }));
+            const win = (typeof EventTarget !== 'undefined') ? new EventTarget() : {};
+            win.width = 514;
+            win.height = 289;
+            win.onresize = null;
+            return Promise.resolve(win);
+          } catch (e) {
+            return Promise.reject(e);
+          }
+        },
+        writable: true,
+        configurable: true
+      });
+    }
+    if (typeof Document !== 'undefined') {
+      Object.defineProperty(Document.prototype, 'pictureInPictureEnabled', {
+        get: function() { return true; },
+        configurable: true
+      });
+      Object.defineProperty(Document.prototype, 'exitPictureInPicture', {
+        value: function exitPictureInPicture() {
+          try {
+            document.dispatchEvent(new CustomEvent('__sx_pip_exit'));
+            return Promise.resolve();
+          } catch (e) {
+            return Promise.reject(e);
+          }
+        },
+        writable: true,
+        configurable: true
+      });
+    }
+  } catch (_) {}
+})();
 )JS";
 }
 

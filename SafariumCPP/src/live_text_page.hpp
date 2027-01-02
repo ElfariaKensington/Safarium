@@ -2,8 +2,8 @@
 
 namespace safarium {
 
-// Run in an isolated world. Only visible element geometry crosses back to
-// the browser. The page never supplies a fetch URL or sees recognized text.
+// Run in an isolated world. The page never supplies a fetch URL or sees
+// the captured pixels or recognized text.
 inline constexpr auto liveTextPage = R"JS(
 ((x, y) => {
     globalThis.safariumMedia?.dispose();
@@ -65,6 +65,37 @@ inline constexpr auto liveTextPage = R"JS(
         intersection.disconnect();
         attributes.disconnect();
     }
+    // A page screenshot temporarily flattens the native HDR video layer.
+    // Read the paused frame offscreen so hovering doesn't change its brightness.
+    async function hdrStill(node, box) {
+        let frame;
+        try {
+            frame = new VideoFrame(node);
+            if (!['pq', 'hlg'].includes(frame.colorSpace.transfer)) return;
+            const style = getComputedStyle(node);
+            const fit = style.objectFit;
+            if (!['contain', 'cover', 'fill'].includes(fit) || style.objectPosition !== '50% 50%' ||
+                style.transform !== 'none' || style.padding !== '0px' || style.borderWidth !== '0px') return;
+            // Match the displayed image, including letterboxing or cropping.
+            // The controls strip is excluded from the output, not the fit.
+            const w = box.width, h = node.getBoundingClientRect().height;
+            const scale = Math.min(box.scale, 2048 / Math.max(w, h));
+            const canvas = new OffscreenCanvas(Math.round(w * scale), Math.round(box.height * scale));
+            const ctx = canvas.getContext('2d', {alpha:false});
+            ctx.scale(scale, scale);
+            let dw = w, dh = h;
+            if (fit !== 'fill') {
+                const ratio = (fit === 'cover' ? Math.max : Math.min)(w / frame.displayWidth, h / frame.displayHeight);
+                dw = frame.displayWidth * ratio;
+                dh = frame.displayHeight * ratio;
+            }
+            ctx.drawImage(frame, (w - dw) / 2, (h - dh) / 2, dw, dh);
+            const blob = await canvas.convertToBlob({type:'image/jpeg', quality:0.94});
+            return new Uint8Array(await blob.arrayBuffer()).toBase64();
+        } finally {
+            frame?.close();
+        }
+    }
     function inspect() {
         if (lifetime.signal.aborted) return;
         const node = atPoint();
@@ -77,7 +108,13 @@ inline constexpr auto liveTextPage = R"JS(
         resize.observe(node);
         intersection.observe(node);
         attributes.observe(node, {attributes:true, attributeFilter:['src','srcset','sizes','poster','controls']});
-        emit(box);
+        if (video(node) && matchMedia('(video-dynamic-range: high)').matches) {
+            // Cross-origin frames may be unreadable. Keep the normal capture
+            // for those, and discard any result invalidated by a seek or resize.
+            hdrStill(node, box).catch(() => null).then(still => {
+                if (rect === box) emit(still ? {...box, still} : box);
+            });
+        } else emit(box);
     }
     function schedule() {
         clearTimeout(timer);

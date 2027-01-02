@@ -584,6 +584,43 @@ int main(int argc, char** argv) {
         const auto target = safarium::tabDropWindowFrame({940, 78}, {800, 540}, {0, 40, 1500, 900}, 12, 26);
         check(target.x == 540 && target.y == 52 && target.w == 800 && target.h == 540,
               "A single tab reuses the window size and lands under the pointer");
+
+        // Tab drop zoom easing and geometry checks (reference 0.265s ease-out curve).
+        check(safarium::tabDropZoomEase(-0.2f) == 0.f && safarium::tabDropZoomEase(0.f) == 0.f,
+              "Tab drop zoom ease clamps lower endpoint to 0");
+        check(safarium::tabDropZoomEase(1.f) == 1.f && safarium::tabDropZoomEase(1.5f) == 1.f,
+              "Tab drop zoom ease clamps upper endpoint to 1");
+        check(safarium::tabDropZoomEase(0.5f) > 0.5f,
+              "Tab drop zoom ease is front-loaded (ease-out)");
+        float prevEase = 0.f;
+        bool monotonic = true;
+        for (int step = 1; step <= 20; ++step) {
+            const float curEase = safarium::tabDropZoomEase(float(step) / 20.f);
+            if (curEase < prevEase - 1e-5f) monotonic = false;
+            prevEase = curEase;
+        }
+        check(monotonic, "Tab drop zoom ease is monotonically increasing");
+
+        const lg::Rect preview{600, 200, 160, 100};
+        const lg::Rect endWin{100, 120, 1200, 800};
+        const lg::Rect zStart = safarium::tabDropZoomRect(preview, endWin, 0.f);
+        const lg::Rect zMid = safarium::tabDropZoomRect(preview, endWin, 0.5f);
+        const lg::Rect zEnd = safarium::tabDropZoomRect(preview, endWin, 1.f);
+        const float targetAspect = endWin.w / endWin.h;
+        check(std::fabs(zStart.center().x - preview.center().x) < 0.1f &&
+              std::fabs(zStart.center().y - preview.center().y) < 0.1f,
+              "Tab drop zoom starts centered on the dragged preview card");
+        check(std::fabs((zStart.w / zStart.h) - targetAspect) < 0.001f &&
+              std::fabs((zMid.w / zMid.h) - targetAspect) < 0.001f,
+              "Tab drop zoom preserves target window aspect ratio throughout");
+        check(std::fabs(zEnd.x - endWin.x) < 0.01f && std::fabs(zEnd.y - endWin.y) < 0.01f &&
+              std::fabs(zEnd.w - endWin.w) < 0.01f && std::fabs(zEnd.h - endWin.h) < 0.01f,
+              "Tab drop zoom lands exactly on target window frame");
+        const lg::Rect zFallback = safarium::tabDropZoomRect({500, 300, 0, 0}, endWin, 0.f);
+        check(std::fabs(zFallback.center().x - 500.f) < 0.1f &&
+              std::fabs(zFallback.center().y - 300.f) < 0.1f &&
+              zFallback.w >= endWin.w * 0.12f - 0.1f,
+              "Empty preview rect falls back to default preview dimensions centered on pointer");
     }
     {
         BrowserToolbar progress;
@@ -3517,6 +3554,48 @@ int main(int argc, char** argv) {
                         auto cOverlayInit = freshOverlay.resolve(darkScrim, 5, 0.f, true, 15.0, lightPage);
                         check(std::abs(cOverlayInit.r - 1.f) < .001f && std::abs(cOverlayInit.g - 1.f) < .001f,
                               "Initial overlay frame seeds toolbar color from underlying page background instead of dark scrim");
+
+                        // Contrast guard: cached appearance never leaves black ink on a dark backdrop
+                        // or white ink on a light backdrop, while preserving mid-luma hysteresis.
+                        check(safarium::resolveToolbarDarkAppearance(Vec4::hex(0x000000), false),
+                              "Pure black backdrop forces dark toolbar appearance even if cached appearance was light");
+                        check(safarium::resolveToolbarDarkAppearance(Vec4::hex(0x1c1c1e), false),
+                              "Dark #1c1c1e backdrop forces dark toolbar appearance even if cached appearance was light");
+                        check(!safarium::resolveToolbarDarkAppearance(Vec4::hex(0xffffff), true),
+                              "Pure white backdrop forces light toolbar appearance even if cached appearance was dark");
+                        check(!safarium::resolveToolbarDarkAppearance(Vec4::hex(0xf2f2f7), true),
+                              "Light #f2f2f7 backdrop forces light toolbar appearance even if cached appearance was dark");
+                        check(safarium::resolveToolbarDarkAppearance(Vec4::hex(0x7e7e7e), true) &&
+                              !safarium::resolveToolbarDarkAppearance(Vec4::hex(0x7e7e7e), false),
+                              "Mid-luma backdrop preserves cached fixed toolbar appearance");
+                        check(safarium::resolveToolbarDarkAppearance(Vec4::hex(0x606060), std::nullopt) &&
+                              !safarium::resolveToolbarDarkAppearance(Vec4::hex(0x909090), std::nullopt),
+                              "Unset fixed appearance matches perceived luminance threshold");
+
+                        // Private mode 2-tab toolbar on a #000000 backdrop with guarded appearance
+                        // must emit crisp light ink for Private label, right-side icons, and unselected tab text.
+                        BrowserToolbar privBar;
+                        privBar.privateMode = true;
+                        privBar.tabs = {
+                            {"Google", "https://www.google.com/", {}},
+                            {"Dark Overlay Page", "https://example.com/", {}}
+                        };
+                        privBar.selected = 1;
+                        privBar.layout(1200.f, 800.f);
+                        ElementContext privCtx{};
+                        privCtx.darkMode = safarium::resolveToolbarDarkAppearance(Vec4::hex(0x000000), false);
+                        privCtx.adaptToBackdrop(Vec4::hex(0x000000));
+                        DrawList privDl;
+                        Renderer privRenderer;
+                        privBar.draw(privCtx, privDl, privRenderer, nullptr, false);
+                        auto isLightInk = [](Vec4 col) { return col.x > 0.7f && col.y > 0.7f && col.z > 0.7f && col.w > 0.3f; };
+                        bool sawLightPrivate = false, sawLightUnselected = false;
+                        for (const auto& t : privDl.texts) {
+                            if (t.text == "Private" && isLightInk(t.color)) sawLightPrivate = true;
+                            if (t.text.find("Google") != std::string::npos && isLightInk(t.color)) sawLightUnselected = true;
+                        }
+                        check(sawLightPrivate && sawLightUnselected,
+                              "Private mode toolbar on #000000 backdrop renders light ink for Private label and unselected tab");
                     }
 
                     // 6) FullscreenZoom 1:1 parity with Swift FullscreenVideoZoom.swift:

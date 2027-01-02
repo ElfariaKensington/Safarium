@@ -35,30 +35,7 @@ function(safarium_glass_setting original replacement)
 endfunction()
 
 if(APPLE)
-    # AppKit uses the original mouse-down to make the hit window key, even
-    # after NSApplicationDidBecomeActive. Consuming it earlier can leave the
-    # app active with no key window. Decline only delivery to the content view.
     file(READ "${LG_SOURCE_DIR}/src/platform_macos.mm" source_text)
-    # AppKit may already have changed keyWindow when it asks acceptsFirstMouse:.
-    # Remember only the specific press that started in another browser window.
-    safarium_glass_setting([=[@property (strong) NSMutableArray<NSEvent*>* firstClick;]=]
-[=[@property (strong) NSMutableArray<NSEvent*>* firstClick;
-@property (weak) NSEvent* browserSwitchClick;]=])
-    safarium_glass_setting([=[            if (event.type == NSEventTypeLeftMouseDown) {
-                auto p = [view ptFromEvent:event];]=]
-[=[            if (event.type == NSEventTypeLeftMouseDown) {
-                NSWindow* key = NSApp.keyWindow;
-                view.browserSwitchClick = NSApp.isActive && key != self &&
-                    [key.contentView isKindOfClass:GlassMetalView.class] ? event : nil;
-                auto p = [view ptFromEvent:event];]=])
-    safarium_glass_setting([=[- (BOOL)acceptsFirstMouse:(NSEvent*)event { return YES; }]=]
-[=[- (BOOL)acceptsFirstMouse:(NSEvent*)event {
-    if (event.type != NSEventTypeLeftMouseDown || (event.modifierFlags & NSEventModifierFlagControl)) return YES;
-    if (event == self.browserSwitchClick) return YES;
-    if (!self.app || !self.app->windowConfig().movableByTitlebar) return NO;
-    const auto point = [self ptFromEvent:event];
-    return self.app->isEmptyTitlebar(point.x, point.y);
-}]=])
     # Live web pages use BackdropStyle::BehindWindowBlur solely to keep the top
     # toolbar inset clear in the Metal scene so SXNativeToolbarBackdropView shows
     # through over the opaque CEF underlay. Enabling NSVisualEffectView behind-window
@@ -196,7 +173,19 @@ if(APPLE)
         [CATransaction flush];
         metalLayer.presentsWithTransaction = prevPresents;
     }]=])
-    string(REPLACE "// Keep our click-through behavior on the actual first responder.\n" "" source_text "${source_text}")
+    safarium_glass_setting([=[- (void)cancelDragSource {
+    _dragSourceCompletion = {};
+    _dragSourceAllowedOps = lg::DragOperation::None;
+}]=]
+[=[- (void)cancelDragSource {
+    _dragSourceCompletion = {};
+    _dragSourceAllowedOps = lg::DragOperation::None;
+}
+
+- (void)cancelNativeDragTracking {
+    self.trackedButton = 0;
+    if (self.app) self.app->onInput(lg::InputEvent::signal(lg::InputEvent::Cancel));
+}]=])
     file(CONFIGURE OUTPUT "${_glass_dir}/src/platform_macos.mm" CONTENT "@source_text@" @ONLY)
 
     # Present transaction-synchronized frames through a sibling IOSurface CALayer.

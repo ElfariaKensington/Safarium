@@ -571,11 +571,21 @@ public:
                           CefRefPtr<CefFrame> frame,
                           CefRefPtr<CefV8Context> context) override {
         if (!browser || !frame || !context) return;
-        CefRefPtr<CefV8Context> mainCtx = frame->GetV8Context();
-        if (!mainCtx || !mainCtx->IsSame(context)) return;
         const std::string url = frame->GetURL().ToString();
         if (url.starts_with("chrome-extension://") || url.starts_with("devtools://") ||
             url.starts_with("chrome://")) return;
+        CefRefPtr<CefV8Context> mainCtx = frame->GetV8Context();
+        const bool isMainWorld = mainCtx && mainCtx->IsSame(context);
+        if (!isMainWorld) {
+            if (extensionPopupBrowsers_.find(browser->GetIdentifier()) == extensionPopupBrowsers_.end() &&
+                context->Enter()) {
+                CefRefPtr<CefV8Value> result;
+                CefRefPtr<CefV8Exception> ex;
+                context->Eval(pipIsolatedWorldBridgeScript(), CefString(), 0, result, ex);
+                context->Exit();
+            }
+            return;
+        }
 
         installPrivacyProtectionsIfNeeded(browser, frame, context);
 
@@ -743,8 +753,10 @@ public:
                 installer->ExecuteFunction(nullptr, args);
             }
         }
-        if (frame->IsMain()) {
+        if (extensionPopupBrowsers_.find(browser->GetIdentifier()) == extensionPopupBrowsers_.end()) {
             invokeWithFn(webElementsScript(), "reportNativeVideo");
+        }
+        if (frame->IsMain()) {
 #if defined(__APPLE__)
             if (extensionPopupBrowsers_.find(browser->GetIdentifier()) == extensionPopupBrowsers_.end()) {
                 constexpr auto kSuppressRootOverscrollJS = R"JS((function() {

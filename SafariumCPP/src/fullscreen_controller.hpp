@@ -6,8 +6,18 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <vector>
 
 namespace safarium {
+
+struct FullscreenMenuItem {
+    std::string label;
+    int actionId = 0;
+    bool enabled = true;
+    bool separator = false;
+    bool checked = false;
+    std::vector<FullscreenMenuItem> children;
+};
 
 #ifdef __APPLE__
 void installBrowserFullscreenToolbarHandling();
@@ -69,6 +79,9 @@ public:
 
     // Shows Playback Speed + Media Statistics menu for the Liquid Glass <video> HUD.
     void showVideoPlayerMenu(WebTab* tab, double rate, bool showStats, float webX, float webY);
+    // Shows a native context menu inside the dedicated fullscreen window if active.
+    bool showNativeContextMenu(const std::vector<FullscreenMenuItem>& items, float webX, float webY,
+                               std::function<void(int)> onAction);
 
 private:
     struct Impl;

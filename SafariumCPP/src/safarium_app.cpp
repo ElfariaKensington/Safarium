@@ -820,7 +820,9 @@ void SafariumApp::setWindowOccluded(bool occluded) {
     windowOccluded_ = occluded;
     const bool suppress = occluded && !isPictureInPictureActive() && !webFullscreen_;
     for (int i = 0; i < int(webTabs_.size()); ++i) {
-        if (webTabs_[i].tab) webTabs_[i].tab->setHostWindowOccluded(suppress);
+        if (!webTabs_[i].tab) continue;
+        const bool tabSuppress = suppress && !isTabInDedicatedFullscreen(webTabs_[i].slotId);
+        webTabs_[i].tab->setHostWindowOccluded(tabSuppress);
     }
     setMacNativeWindowOccluded(tabWindowHandle_, suppress);
     if (suppress) syncMacNativeCaret(tabWindowHandle_, {});
@@ -2214,7 +2216,11 @@ void SafariumApp::setupToolbar() {
                 const bool canSwapLive = prevHadUnderlayPunchout_ && selSlot.tab &&
                     selSlot.tab->hasEverBeenActivated();
 #ifdef __APPLE__
-                if (selSlot.tab) selSlot.tab->setHostWindowOccluded(windowOccluded_ && !isPictureInPictureActive() && !webFullscreen_);
+                if (selSlot.tab) {
+                    const bool tabSuppress = windowOccluded_ && !isPictureInPictureActive() &&
+                        !webFullscreen_ && !isTabInDedicatedFullscreen(selSlot.slotId);
+                    selSlot.tab->setHostWindowOccluded(tabSuppress);
+                }
 #endif
                 if (selSlot.tab) selSlot.tab->setTabActive(true);
                 selSlot.lastActive = notificationTime();
@@ -3556,6 +3562,7 @@ void SafariumApp::ensureFullscreenHost() {
     cbs.isWindowFullscreen = [this]() { return isWindowFullscreen(); };
     cbs.onWillEnterFullscreen = [this]() {
         privateResignTime_.reset();
+        if (bar_.editing()) bar_.input(InputEvent::signal(InputEvent::Cancel));
         bar_.dismissTabPreview();
         dismissPopovers();
         elastic_.resetImmediately();
@@ -3565,7 +3572,13 @@ void SafariumApp::ensureFullscreenHost() {
             slot.lastResizeW = 0;
             slot.lastResizeH = 0;
         }
+#ifdef __APPLE__
+        if (!windowOccluded_ && bar_.selected >= 0 && bar_.selected < int(webTabs_.size()) && webTabs_[bar_.selected].tab) {
+            webTabs_[bar_.selected].tab->setHostWindowOccluded(false);
+        }
+#endif
         resizeWebTabs();
+        wakeDisplay();
     };
     cbs.onDidFinishExit = [this]() {
         privateResignTime_.reset();
@@ -3865,14 +3878,13 @@ void SafariumApp::syncWindowButtons(bool fullscreen) {
 #endif
 
 void SafariumApp::onWindowFullscreenChanged(bool fullscreen) {
-#if !defined(__APPLE__)
     if (!fullscreen && webFullscreen_ && fullscreenHost_ && fullscreenHost_->isFullscreenActive()) {
         int idx = findTabIndexBySlotId(fullscreenHost_->fullscreenTabSlotId());
         if (idx < 0) idx = bar_.selected;
         WebTab* tab = (idx >= 0 && idx < int(webTabs_.size())) ? webTabs_[idx].tab.get() : nullptr;
         fullscreenHost_->requestUserExit(tab);
     }
-#else
+#ifdef __APPLE__
     syncWindowButtons(fullscreen);
 #endif
 }
@@ -3912,6 +3924,7 @@ void SafariumApp::setWebFullscreen(bool fs) {
     syncWindowButtons(isWindowFullscreen());
 #endif
     if (fs) {
+        if (bar_.editing()) bar_.input(InputEvent::signal(InputEvent::Cancel));
         findMatchPopup_.blur();
         bar_.dismissTabPreview();
         dismissPopovers();
@@ -4200,6 +4213,29 @@ void SafariumApp::openWebContextMenu(const WebContextMenuParams& params) {
     items.push_back({});
     items.push_back({"Inspect Element", 110, true});
 
+    if (fullscreenHost_ && fullscreenHost_->isDedicatedSpaceFullscreen()) {
+        std::function<std::vector<FullscreenMenuItem>(const std::vector<ContextMenu::Item>&)> convertMenu;
+        convertMenu = [&](const std::vector<ContextMenu::Item>& src) -> std::vector<FullscreenMenuItem> {
+            std::vector<FullscreenMenuItem> out;
+            out.reserve(src.size());
+            for (const auto& it : src) {
+                if (it.hidden) continue;
+                FullscreenMenuItem dst;
+                dst.label = it.label;
+                dst.actionId = it.id;
+                dst.enabled = it.enabled && !it.isSectionHeader;
+                dst.separator = it.label.empty() && it.children.empty() && !it.isSectionHeader && !it.customContent;
+                dst.checked = it.checked || it.symbol == "sf:checkmark";
+                if (!it.children.empty()) dst.children = convertMenu(it.children);
+                out.push_back(std::move(dst));
+            }
+            return out;
+        };
+        if (fullscreenHost_->showNativeContextMenu(convertMenu(items), float(params.x), float(params.y),
+                                                   [this](int id) { triggerWebContextMenuAction(id); })) {
+            return;
+        }
+    }
     if (bar_.selected >= 0 && bar_.selected < int(webTabs_.size()) && webTabs_[bar_.selected].tab)
         webTabs_[bar_.selected].tab->requestBackgroundSnapshot();
     showWebMenu(std::move(items), point);
@@ -5880,6 +5916,7 @@ WebTabCallbacks SafariumApp::callbacksForTab(uint64_t sid) {
             closePictureInPicture(/*pauseVideo=*/false, /*notifyPage=*/true, /*focusSourceTab=*/false, false);
         }
         fullscreenHost_->handleFullscreenModeChange(sid, webTabs_[idx].tab.get(), fs);
+        if (!fs) wakeDisplay();
     };
 #ifdef __APPLE__
     cbs.onFullscreenEscape = [this, sid]() {
@@ -6017,7 +6054,18 @@ WebTabCallbacks SafariumApp::callbacksForTab(uint64_t sid) {
     };
     cbs.onPageBackground = [this,sid](float r,float g,float b) {
         int index = findTabIndexBySlotId(sid);
-        if (index >= 0) { webTabs_[index].pageBackground = Vec4::rgba(r,g,b,1); wakeDisplay(); }
+        if (index >= 0) {
+            auto& slot = webTabs_[index];
+            const bool hadBg = slot.pageBackground.w > 0.f;
+            const Vec4 nextBg = Vec4::rgba(r, g, b, 1.f);
+            if (!hadBg || safarium::toolbarUsesDarkAppearance(nextBg) !=
+                              safarium::toolbarUsesDarkAppearance(slot.pageBackground)) {
+                slot.toolbarDark.reset();
+            }
+            if (!hadBg) slot.overlayChrome.reset();
+            slot.pageBackground = nextBg;
+            wakeDisplay();
+        }
     };
     cbs.onFixedHeaderColor = [this, sid](bool hasFixed, float r, float g, float b, float a, bool overlay,
                                        bool fullWidthOpaqueTop, bool extendColor) {
@@ -6316,7 +6364,8 @@ void SafariumApp::ensureWebTabFor(int index, const std::string& url, bool browse
         }
         slot.tab = WebEngine::shared().createTab(url, w, h, webDeviceScale(), std::move(cbs));
 #ifdef __APPLE__
-        if (slot.tab && windowOccluded_ && !isPictureInPictureActive() && !webFullscreen_)
+        if (slot.tab && windowOccluded_ && !isPictureInPictureActive() &&
+            !webFullscreen_ && !isTabInDedicatedFullscreen(slot.slotId))
             slot.tab->setHostWindowOccluded(true);
 #endif
         slot.privateExtensionHostId = slot.tab ? wantedExtHost : std::string{};
@@ -6567,9 +6616,11 @@ void SafariumApp::restoreZoomForActiveTab() {
     }
 }
 
-void SafariumApp::moveTabsToWindow(const std::set<int>& indices, bool placeAtCursor) {
+void SafariumApp::moveTabsToWindow(const std::set<int>& indices, bool placeAtCursor,
+                                   std::optional<lg::Rect> dropPreviewRelative) {
     if (indices.empty() || *indices.begin() < 0 || *indices.rbegin() >= int(bar_.tabs.size()) ||
         indices.size() >= bar_.tabs.size()) return;
+    const bool animateDrop = placeAtCursor && dropPreviewRelative.has_value() && !prefersReducedMotion();
     auto child = std::make_shared<SafariumApp>(privateMode_, profile_, activeProfileId_);
     child->setDarkMode(darkMode_, true);
     // Match source window dimensions so the transferred CEF WebContents needs zero resize/re-layout.
@@ -6578,9 +6629,11 @@ void SafariumApp::moveTabsToWindow(const std::set<int>& indices, bool placeAtCur
         child->windowCfg_.defaultHeight = vpH_;
     }
     child->windowCfg_.openAtCursor = placeAtCursor;
+    if (animateDrop) child->windowCfg_.animateWindowVisibility = false;
     // Only relinquish ownership after the platform has accepted the window.
     if (!openWindow(child, WindowKind::Independent)) return;
     child->ensureOwnTabWindowHandle();
+    if (animateDrop && child->tabWindowHandle_) setTabWindowOpacity(child->tabWindowHandle_, 0.f);
 
     syncHistoriesSize();
     syncWebTabsSize();
@@ -6646,7 +6699,17 @@ void SafariumApp::moveTabsToWindow(const std::set<int>& indices, bool placeAtCur
     if (railWidth_ > 0) verticalRail_.beginDropReflow(std::move(remainingVertical));
     child->selectTab(childSelection);
     child->setViewport(child->vpW_, child->vpH_);
-    child->requestImmediateFrame();
+    if (animateDrop && child->tabWindowHandle_) {
+        // Retire the source's floating drag preview and finish painting the
+        // child window before starting the uniform zoom bloom.
+        requestImmediateFrame();
+        child->requestImmediateFrame({.waitForCompletion = true, .allowWhileHidden = true});
+        if (!animateWindowFromTabDrop(child->tabWindowHandle_, *dropPreviewRelative)) {
+            setTabWindowOpacity(child->tabWindowHandle_, 1.f);
+        }
+    } else {
+        child->requestImmediateFrame();
+    }
 }
 
 int SafariumApp::singleTabDropIndex(Vec2 point, bool pinned) const {
@@ -6943,6 +7006,7 @@ void SafariumApp::dropDetachedTab(int index) {
         restoreSingleTabWindow();
         return;
     }
+    const Rect previewRel = bar_.detachedPreviewRelative();
     const bool singleTab = bar_.tabs.size() == 1;
     int targetIndex = -1;
     Vec2 localPt{};
@@ -6954,13 +7018,20 @@ void SafariumApp::dropDetachedTab(int index) {
 
     if (singleTab) {
         // No destination tab strip: retire the child preview before moving
-        // its parent window to the drop point.
+        // its parent window to the drop point and blooming it from the preview.
         if (singleTabGhosted_) requestImmediateFrame({.allowWhileHidden=true});
         if (tabWindowHandle_) moveWindowToTabDrop(tabWindowHandle_);
-        restoreSingleTabWindow();
+        if (tabWindowHandle_ && !prefersReducedMotion() &&
+            animateWindowFromTabDrop(tabWindowHandle_, previewRel)) {
+            singleTabFade_ = 0.f;
+            singleTabGhosted_ = false;
+            singleTabPopupReady_ = false;
+        } else {
+            restoreSingleTabWindow();
+        }
         if (tabWindowHandle_ && focusedTabWindow() != tabWindowHandle_) activateWindow();
     } else {
-        moveTabsToWindow({index}, true);
+        moveTabsToWindow({index}, true, previewRel);
     }
 }
 
@@ -9492,12 +9563,20 @@ void SafariumApp::setViewport(float widthPt, float heightPt) {
     resizeWebTabs();
     syncDevToolsWindows();
 #ifdef __APPLE__
-    if (tabWindowHandle_ != 0 && !webFullscreen_) {
-        const Rect web = webBounds();
-        const bool useNativeTopInset = macSupportsNativeTopContentInset();
-        const Rect clip = useNativeTopInset ? Rect{web.x, 0.f, web.w, web.bottom()} : web;
-        syncMacNativeViewsForResize(tabWindowHandle_, clip.x, clip.y, clip.w, clip.h,
-                                    web.x, web.w, toolbarBackdropBottom());
+    if (tabWindowHandle_ != 0 && auxiliaryWindow_ == AuxiliaryWindow::None) {
+        if (blocksContentDrop()) {
+            syncMacNativeChromeDropZone(tabWindowHandle_, 0.f, 0.f, vpW_, vpH_, true);
+        } else if (webFullscreen_) {
+            syncMacNativeChromeDropZone(tabWindowHandle_, 0.f, 0.f, 0.f, 0.f, false);
+        } else {
+            const Rect web = webBounds();
+            const bool useNativeTopInset = macSupportsNativeTopContentInset();
+            const Rect clip = useNativeTopInset ? Rect{web.x, 0.f, web.w, web.bottom()} : web;
+            syncMacNativeViewsForResize(tabWindowHandle_, clip.x, clip.y, clip.w, clip.h,
+                                        web.x, web.w, toolbarBackdropBottom());
+            const float topH = std::max(0.f, web.y);
+            syncMacNativeChromeDropZone(tabWindowHandle_, 0.f, 0.f, vpW_, topH, topH > 0.5f);
+        }
     }
 #endif
 }
@@ -9636,8 +9715,15 @@ float SafariumApp::webDeviceScale() const {
     const auto window = reinterpret_cast<HWND>(tabWindowHandle_);
     const UINT dpi = window ? GetDpiForWindow(window) : GetDpiForSystem();
     if (dpi) return std::max(1.f, float(dpi) / 96.f);
+#elif defined(__APPLE__)
+    if (tabWindowHandle_) return macWindowBackingScaleFactor(tabWindowHandle_);
 #endif
     return 2.f;
+}
+
+bool SafariumApp::isTabInDedicatedFullscreen(uint64_t slotId) const {
+    return slotId != 0 && fullscreenHost_ && fullscreenHost_->hasActiveSession() &&
+           !webFullscreen_ && fullscreenHost_->fullscreenTabSlotId() == slotId;
 }
 
 void SafariumApp::resizeWebTabs() {
@@ -9666,7 +9752,8 @@ void SafariumApp::resizeWebTabs() {
     }();
     const bool refGlass = settingsStore_.data().refractiveGlassToolbar;
     for (auto& slot : webTabs_) {
-        if (dedicatedFsSlot != 0 && slot.slotId == dedicatedFsSlot) continue;
+        if ((dedicatedFsSlot != 0 && slot.slotId == dedicatedFsSlot) ||
+            isTabInDedicatedFullscreen(slot.slotId)) continue;
         const bool selected = bar_.selected >= 0 && bar_.selected < int(webTabs_.size()) &&
                               &slot == &webTabs_[bar_.selected];
         // Defer hidden background tab resizes until activation or snapshot capture
@@ -12652,10 +12739,10 @@ void SafariumApp::onInput(const InputEvent& raw) {
                 finishDistractionControl(false);
                 return;
             }
-            if ((fullscreenHost_ && fullscreenHost_->isFullscreenActive()) || webFullscreen_) {
+            if ((fullscreenHost_ && fullscreenHost_->hasActiveSession()) || webFullscreen_) {
                 WebTab* activeTab = (bar_.selected >= 0 && bar_.selected < (int)webTabs_.size())
                     ? webTabs_[bar_.selected].tab.get() : nullptr;
-                if (fullscreenHost_ && fullscreenHost_->isFullscreenActive()) {
+                if (fullscreenHost_ && fullscreenHost_->hasActiveSession()) {
                     fullscreenHost_->requestUserExit(activeTab);
                 } else {
                     setWebFullscreen(false);
@@ -14766,8 +14853,10 @@ void SafariumApp::drawWebView(const ElementContext& ctx, DrawList& out, std::opt
 #ifdef __APPLE__
             const bool holdOverviewExitCover = overviewExitCoverFrames_ > 0 &&
                 !webFullscreen_ && !swipe_.visuals() && !slot.failure.error();
-            const bool useNativeTopInset = nativeChild && !webFullscreen_ && macSupportsNativeTopContentInset();
-            if (nativeChild && slot.tab) {
+            const bool slotInDedicatedFs = isTabInDedicatedFullscreen(slot.slotId);
+            const bool useNativeTopInset = nativeChild && !webFullscreen_ && !slotInDedicatedFs &&
+                macSupportsNativeTopContentInset();
+            if (nativeChild && slot.tab && !slotInDedicatedFs) {
                 const int targetInset = useNativeTopInset ? int(std::lround(toolbarBackdropBottom())) : 0;
                 slot.tab->setNativeTopContentInset(targetInset, settingsStore_.data().refractiveGlassToolbar);
             }
@@ -14846,7 +14935,11 @@ void SafariumApp::drawWebView(const ElementContext& ctx, DrawList& out, std::opt
                 else if (!keepEdge) {
                     auto& reflection = toolbarReflection_;
                     reflection.beginDocument(slotTopEdgeKey(this, slot.slotId, slot.navigationRevision));
-                    reflection.update(time_, chromeColor, fixedToolbarAppearance(slot));
+                    const auto fixed = fixedToolbarAppearance(slot);
+                    const std::optional<bool> safeFixed = fixed
+                        ? std::optional<bool>(safarium::resolveToolbarDarkAppearance(chromeColor, fixed))
+                        : std::nullopt;
+                    reflection.update(time_, chromeColor, safeFixed);
                 }
                 edgeColor.displayed = nativeChild ? chromeColor : pageFill;
                 topColor = chromeColor;
@@ -14874,7 +14967,9 @@ void SafariumApp::drawWebView(const ElementContext& ctx, DrawList& out, std::opt
                     nativeLayoutW * scale,
                     nativeLayoutH * scale
                 };
-                if (holdReloadCover || holdOverviewExitCover) {
+                if (slotInDedicatedFs) {
+                    // Dedicated Space fullscreen owns this native tab container.
+                } else if (holdReloadCover || holdOverviewExitCover) {
                     // Keep the native CEF child sized and alive behind Metal while
                     // Metal covers the white reload/overview-exit flash with the last good frame.
                     const Rect layout{nativeDest.x, nativeDest.y, nativeLayoutW, nativeLayoutH};
@@ -14923,9 +15018,12 @@ void SafariumApp::drawWebView(const ElementContext& ctx, DrawList& out, std::opt
                 pageBg = slot.readerMode ? readerSurround() : slot.pageBackground;
                 out.backdropRects.back().fillColor = pageBg;
             }
-            const bool useNativeTopInset = !webFullscreen_ && macSupportsNativeTopContentInset();
-            const int targetInset = useNativeTopInset ? int(std::lround(toolbarBackdropBottom())) : 0;
-            slot.tab->setNativeTopContentInset(targetInset, settingsStore_.data().refractiveGlassToolbar);
+            const bool slotInDedicatedFs = isTabInDedicatedFullscreen(slot.slotId);
+            const bool useNativeTopInset = !webFullscreen_ && !slotInDedicatedFs && macSupportsNativeTopContentInset();
+            if (!slotInDedicatedFs) {
+                const int targetInset = useNativeTopInset ? int(std::lround(toolbarBackdropBottom())) : 0;
+                slot.tab->setNativeTopContentInset(targetInset, settingsStore_.data().refractiveGlassToolbar);
+            }
             const int nativeTopInset = useNativeTopInset ? slot.tab->nativeTopContentInset() : 0;
             const float insetF = float(nativeTopInset);
             const float pixelScale = slot.lastResizeScale > 0 ? slot.lastResizeScale : webDeviceScale();
@@ -14971,7 +15069,9 @@ void SafariumApp::drawWebView(const ElementContext& ctx, DrawList& out, std::opt
             const Rect frameDest{webR.x + (overshootAnchor_.x - webR.x) * (1.f - scale),
                                  nativeTopY + shiftY + (overshootAnchor_.y - nativeTopY) * (1.f - scale),
                                  webR.w * scale, nativeLayoutH * scale};
-            if (holdCover) {
+            if (slotInDedicatedFs) {
+                // Dedicated Space fullscreen owns this native tab container.
+            } else if (holdCover) {
                 const Rect layout{frameDest.x, frameDest.y, webR.w, nativeLayoutH};
                 slot.tab->syncNativeChildView(tabWindowHandle_, frameClip, layout,
                                               frameClip.w > .5f && frameClip.h > .5f, pageBg, scale);
@@ -16790,6 +16890,9 @@ void SafariumApp::buildDrawList(DrawList& out, Renderer& renderer) {
     struct ScopedMacUnderlaySync {
         DrawList& dl;
         uintptr_t winHandle;
+        uintptr_t dropWinHandle;
+        Rect dropRect;
+        bool dropVisible;
         bool& prevPunchout;
         uintptr_t previousPreview;
         uintptr_t& currentPreview;
@@ -16804,6 +16907,10 @@ void SafariumApp::buildDrawList(DrawList& out, Renderer& renderer) {
             const bool hasPunchout = dl.underlayPunchoutRect.w > 0.f && dl.underlayPunchoutRect.h > 0.f;
             if (!hasPunchout && winHandle != 0) {
                 hideMacNativeWebUnderlay(winHandle);
+            }
+            if (dropWinHandle != 0) {
+                syncMacNativeChromeDropZone(dropWinHandle, dropRect.x, dropRect.y,
+                                            dropRect.w, dropRect.h, dropVisible);
             }
             prevPunchout = hasPunchout;
             if (!inOverview) {
@@ -16840,9 +16947,23 @@ void SafariumApp::buildDrawList(DrawList& out, Renderer& renderer) {
     // pinches straight back into the grid. Its live child must not show
     // through the translucent overview after the entry handoff.
     const bool keepPageBehindCover = !inOverviewNow && (swipe_.visuals() || holdingReloadCover);
+    const uintptr_t dropWindow = auxiliaryWindow_ == AuxiliaryWindow::None ? tabWindowHandle_ : 0;
+    Rect dropRect{};
+    bool dropVisible = false;
+    if (dropWindow != 0) {
+        if (blocksContentDrop()) {
+            dropRect = {0.f, 0.f, vpW_, vpH_};
+            dropVisible = true;
+        } else if (!webFullscreen_) {
+            const float topH = std::max(0.f, webBounds().y);
+            dropRect = {0.f, 0.f, vpW_, topH};
+            dropVisible = topH > 0.5f;
+        }
+    }
     ScopedMacUnderlaySync macUnderlayGuard{
         out,
         (auxiliaryWindow_ != AuxiliaryWindow::None || keepPageBehindCover || holdOverviewUnderlay) ? 0 : tabWindowHandle_,
+        dropWindow, dropRect, dropVisible,
         prevHadUnderlayPunchout_, std::exchange(nativePreviewWindow_, 0), nativePreviewWindow_,
         lastUnderlayPunchoutRect_, lastUnderlayBackdropStyle_, lastUnderlayBackdropDark_, inOverviewNow};
 #endif
@@ -17055,8 +17176,12 @@ void SafariumApp::buildDrawList(DrawList& out, Renderer& renderer) {
         if (toolbarReflection_.active()) pageToolbarCtx.darkMode = toolbarReflection_.dark();
         if (sampleIsWeb && sampleIdx < int(webTabs_.size()) && !swipe_.visuals()) {
             auto& slot = webTabs_[sampleIdx];
-            if (auto fixed = fixedToolbarAppearance(slot)) pageToolbarCtx.darkMode = *fixed;
-            if (!slot.readerMode) slot.toolbarDark = pageToolbarCtx.darkMode;
+            if (auto fixed = fixedToolbarAppearance(slot)) {
+                pageToolbarCtx.darkMode = safarium::resolveToolbarDarkAppearance(rawPageTop, fixed);
+            }
+            if (!slot.readerMode && (slot.pageBackground.w > 0.f || !slot.isLoading)) {
+                slot.toolbarDark = pageToolbarCtx.darkMode;
+            }
             slot.darkPage = pageToolbarCtx.darkMode;
         }
     }

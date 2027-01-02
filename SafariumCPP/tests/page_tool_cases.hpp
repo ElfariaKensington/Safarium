@@ -1,5 +1,6 @@
 #pragma once
 #include "safarium_app.hpp"
+#include "tab_drop_window.hpp"
 #include <algorithm>
 #include <chrono>
 #include <cstdlib>
@@ -76,15 +77,124 @@ inline int exercisePageTool(SafariumApp& app, const std::filesystem::path& page,
         app.navigateActiveTab(url);
         if (!waitFor([&] { return title() == "Playing" && app.activeTabHasPlayableVideo(); }))
             return fail("Local Picture in Picture video did not play");
+        auto pumpMs = [&](int ms) {
+            const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
+            while (std::chrono::steady_clock::now() < end) pumpTestPage();
+        };
+        const char* captureDirEnv = std::getenv("SAFARIUM_PIP_CAPTURE_DIR");
+        const std::filesystem::path captureDir = captureDirEnv && *captureDirEnv ? captureDirEnv : "";
+        if (!captureDir.empty()) std::filesystem::create_directories(captureDir);
+
+        auto noNativePipWindow = [&]() {
+            return findTabWindowByTitle("Picture in Picture") == 0;
+        };
+
         app.toolbar().onPageItem(15);
         if (!waitFor([&] { return app.isPictureInPictureActive() && title() == "Detached"; }))
             return fail("Picture in Picture did not open");
+        if (!noNativePipWindow())
+            return fail("Native Chromium Picture in Picture window opened");
         app.toolbar().onPageItem(15);
         if (!waitFor([&] { return !app.isPictureInPictureActive() && title() == "Returned"; }))
             return fail("Picture in Picture did not return to the tab");
         app.executeActiveTabJs(R"JS(document.title = !player.paused && !document.pictureInPictureElement &&
             !document.querySelector('[data-sx-pip-hidden],[data-sx-pip-placeholder]') ? 'Inline' : 'Not restored')JS");
-        return waitFor([&] { return title() == "Inline"; }) ? 0 : fail("Video did not resume inline");
+        if (!waitFor([&] { return title() == "Inline"; }))
+            return fail("Video did not resume inline");
+
+        // Player-initiated requestPictureInPicture() with Blink's native PiP disabled
+        app.executeActiveTabJs(R"JS((() => {
+            const ok = document.pictureInPictureEnabled === true &&
+                typeof window.PictureInPictureWindow === 'function' &&
+                typeof window.PictureInPictureEvent === 'function' &&
+                ('disablePictureInPicture' in player) &&
+                ('autoPictureInPicture' in player);
+            if (!ok) { document.title = 'MissingApi'; return; }
+            player.requestPictureInPicture()
+                .then(win => {
+                    document.title = (win && typeof win.width === 'number') ? 'PlayerDetached' : 'BadPipWin';
+                })
+                .catch(() => { document.title = 'PlayerRejected'; });
+        })())JS");
+        if (!waitFor([&] { return app.isPictureInPictureActive() && title() == "PlayerDetached"; }))
+            return fail("Player requestPictureInPicture did not open custom PiP");
+        if (!noNativePipWindow())
+            return fail("Native Chromium PiP window opened for player requestPictureInPicture");
+        if (!captureDir.empty()) {
+            pumpMs(400);
+            if (!app.capturePictureInPictureToPNG((captureDir / "player_main_pip.png").string()))
+                return fail("Failed to capture player_main_pip.png");
+        }
+        app.executeActiveTabJs(R"JS(document.exitPictureInPicture()
+            .then(() => { document.title = 'PlayerExited'; })
+            .catch(() => { document.title = 'ExitRejected'; });)JS");
+        if (!waitFor([&] { return !app.isPictureInPictureActive() && title() == "PlayerExited"; }))
+            return fail("document.exitPictureInPicture did not close custom PiP");
+
+        // Isolated-world bridge event routing into custom PiP
+        app.executeActiveTabJs(R"JS(player.dispatchEvent(new CustomEvent('__sx_pip_request', { bubbles: true, composed: true }));)JS");
+        if (!waitFor([&] { return app.isPictureInPictureActive(); }))
+            return fail("Isolated-world __sx_pip_request bridge did not open custom PiP");
+        if (!noNativePipWindow())
+            return fail("Native Chromium PiP window opened for isolated-world bridge");
+        app.executeActiveTabJs(R"JS(document.dispatchEvent(new CustomEvent('__sx_pip_exit'));)JS");
+        if (!waitFor([&] { return !app.isPictureInPictureActive(); }))
+            return fail("Isolated-world __sx_pip_exit bridge did not close custom PiP");
+
+        // Subframe <video controls> gets Liquid Glass HUD and routes requestPictureInPicture() to custom PiP
+        app.executeActiveTabJs(R"JS((() => {
+            const ifr = document.createElement('iframe');
+            ifr.id = 'subpip';
+            ifr.width = '360';
+            ifr.height = '220';
+            ifr.srcdoc = '<!doctype html><video id="iv" controls muted autoplay playsinline width="320" height="180"></video>' +
+                '<script>' +
+                'const c = document.createElement("canvas"), g = c.getContext("2d");' +
+                'c.width = 320; c.height = 180;' +
+                'setInterval(() => { g.fillStyle = "#1b4d3e"; g.fillRect(0,0,320,180); g.fillStyle = "#ffd166"; g.fillRect((performance.now()/6)%320,40,28,100); }, 33);' +
+                'iv.addEventListener("playing", () => { window.__ivReady = true; }, { once: true });' +
+                'iv.srcObject = c.captureStream(30);' +
+                '<\/script>';
+            document.body.appendChild(ifr);
+            document.title = 'SubframeAdded';
+        })())JS");
+        if (!waitFor([&] {
+            app.executeActiveTabJs(R"JS((() => {
+                const ifr = document.getElementById('subpip');
+                const iv = ifr && ifr.contentDocument && ifr.contentDocument.getElementById('iv');
+                if (ifr && ifr.contentWindow && ifr.contentWindow.__ivReady && iv && iv.getAttribute('data-sx-vp') === '1') {
+                    document.title = 'SubframeHudReady';
+                }
+            })())JS");
+            return title() == "SubframeHudReady";
+        })) return fail("Subframe <video controls> did not attach Liquid Glass HUD");
+
+        app.executeActiveTabJs(R"JS((() => {
+            const ifr = document.getElementById('subpip');
+            const iv = ifr.contentDocument.getElementById('iv');
+            iv.requestPictureInPicture()
+                .then(win => {
+                    document.title = (win && typeof win.width === 'number') ? 'SubframeDetached' : 'SubframeBadWin';
+                })
+                .catch(() => { document.title = 'SubframeRejected'; });
+        })())JS");
+        if (!waitFor([&] { return app.isPictureInPictureActive() && title() == "SubframeDetached"; }))
+            return fail("Subframe requestPictureInPicture did not open custom PiP");
+        if (!noNativePipWindow())
+            return fail("Native Chromium PiP window opened for subframe requestPictureInPicture");
+        if (!captureDir.empty()) {
+            pumpMs(400);
+            if (!app.capturePictureInPictureToPNG((captureDir / "player_iframe_pip.png").string()))
+                return fail("Failed to capture player_iframe_pip.png");
+        }
+        app.executeActiveTabJs(R"JS((() => {
+            const ifr = document.getElementById('subpip');
+            ifr.contentDocument.exitPictureInPicture()
+                .then(() => { document.title = 'SubframeExited'; })
+                .catch(() => { document.title = 'SubframeExitRejected'; });
+        })())JS");
+        return waitFor([&] { return !app.isPictureInPictureActive() && title() == "SubframeExited"; })
+            ? 0 : fail("Subframe exitPictureInPicture did not close custom PiP");
     }
 
     if (const char* fixture = std::getenv("SAFARIUM_FIXTURE_URL")) {

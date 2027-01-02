@@ -248,6 +248,9 @@ public:
                                              std::shared_ptr<lg::NativeImageSurface> surface)>;
     using LiveFrameCallback = std::function<void(std::shared_ptr<lg::NativeImageSurface> surface, int widthPx, int heightPx)>;
     virtual void setFrameObserver(FrameObserver) {}
+    virtual void setFullscreenCursorObserver(std::function<void(int cefCursorType)> observer) {
+        (void)observer;
+    }
     virtual void captureLiveFrameFast(LiveFrameCallback done) {
         if (done) done(nullptr, 0, 0);
     }
@@ -263,6 +266,7 @@ public:
             "var fn=document.exitFullscreen||document.webkitExitFullscreen||document.webkitCancelFullScreen;"
             "if(typeof fn==='function'){var p=fn.call(document);if(p&&p.catch)p.catch(function(){});}}");
     }
+    virtual void prepareExitNativeFullscreen(bool applyImmediately = true) { (void)applyImmediately; }
     virtual bool hasPlayableVideo() const { return false; }
     virtual void setPictureInPictureActive(bool active) { (void)active; }
     virtual void enterPictureInPicture(std::optional<lg::Vec2> point = {}) { (void)point; }

@@ -2,6 +2,7 @@
 #include "cef_surface_mac.hpp"
 #include "json_lite.hpp"
 #include "live_text_page.hpp"
+#include "include/cef_parser.h"
 
 #include <algorithm>
 #include <cmath>
@@ -48,9 +49,21 @@ class LiveTextSession : public std::enable_shared_from_this<LiveTextSession> {
         const double y = result.get("top").asDouble() * scale;
         const double l = std::max(0., x);
         const double t = std::max(double(top_ - web_.y), y);
-        const double r = std::min(double(web_.w), x + result.get("width").asDouble() * scale);
-        const double b = std::min(double(web_.h), y + result.get("height").asDouble() * scale);
+        const double width = result.get("width").asDouble() * scale;
+        const double height = result.get("height").asDouble() * scale;
+        const double r = std::min(double(web_.w), x + width);
+        const double b = std::min(double(web_.h), y + height);
         if (!(r - l >= 32 && b - t >= 16)) return;
+        // A paused HDR still covers the media box, not the whole viewport.
+        const auto& still = result.get("still");
+        if (still.isString() && !still.sval.empty()) {
+            if (auto jpeg = CefBase64Decode(still.sval); jpeg && jpeg->GetSize()) {
+                SafariumAnalyzeLiveText(presentation_, window_, static_cast<const uint8_t*>(jpeg->GetRawData()),
+                                        jpeg->GetSize(), web_.x + l, web_.y + t, r - l, b - t,
+                                        (l - x) / width, (t - y) / height, (r - l) / width, (b - t) / height);
+                return;
+            }
+        }
         tab->captureLiveFrameFast([weak = weak_from_this(), generation = generation_, l,t,r,b](
                                       std::shared_ptr<lg::NativeImageSurface> surface, int, int) {
             auto self = weak.lock();

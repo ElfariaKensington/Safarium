@@ -54,6 +54,7 @@ static void sxApplyNativeTopInsetRecursive(NSView* root, CGFloat inset) {
 @property (nonatomic, assign) int topContentInsetPt;
 @property (nonatomic, assign) int appliedTopContentInsetPt;
 @property (nonatomic, assign) BOOL hostedInFullscreen;
+@property (nonatomic, assign) BOOL fullscreenInsetSuppressed;
 @property (nonatomic, assign) BOOL requestingFullscreenFocus;
 @property (nonatomic, assign) BOOL wantsWebFocus;
 - (void)focusWebResponder:(NSResponder*)responder;
@@ -85,7 +86,7 @@ static void sxApplyNativeTopInsetRecursive(NSView* root, CGFloat inset) {
     return nil;
 }
 - (void)focusCurrentWebResponderIfNeeded {
-    if (!_wantsWebFocus || _hostedInFullscreen || !self.window.isKeyWindow ||
+    if (!_wantsWebFocus || !self.window.isKeyWindow ||
         self.isHiddenOrHasHiddenAncestor) return;
     NSResponder* current = _focusedWidget.anyObject;
     if ([current isKindOfClass:NSView.class]) {
@@ -95,7 +96,7 @@ static void sxApplyNativeTopInsetRecursive(NSView* root, CGFloat inset) {
     if (NSView* rwhv = [self currentRenderWidgetView]) [self focusWebResponder:rwhv];
 }
 - (void)focusWebResponder:(NSResponder*)responder {
-    if (!_wantsWebFocus || _hostedInFullscreen || !self.window.isKeyWindow ||
+    if (!_wantsWebFocus || !self.window.isKeyWindow ||
         self.isHiddenOrHasHiddenAncestor || self.window.firstResponder == responder ||
         _focusedWidget.anyObject == responder) return;
     if (!_focusedWidget) _focusedWidget = [[NSHashTable weakObjectsHashTable] retain];
@@ -169,7 +170,7 @@ static void sxApplyNativeTopInsetRecursive(NSView* root, CGFloat inset) {
         }
         [CATransaction commit];
     }
-    const int desiredInset = std::max(0, _topContentInsetPt);
+    const int desiredInset = (_hostedInFullscreen || _fullscreenInsetSuppressed) ? 0 : std::max(0, _topContentInsetPt);
     if (desiredInset != 0 || _appliedTopContentInsetPt != 0) {
         sxApplyNativeTopInsetRecursive(self, (CGFloat)desiredInset);
         _appliedTopContentInsetPt = desiredInset;
@@ -950,6 +951,81 @@ static CGImageRef sxMakeBlurMaskImage(double h, double solidEnd, double fadeEnd)
 - (BOOL)isFlipped { return YES; }
 - (NSView*)hitTest:(NSPoint)point { (void)point; return nil; }
 - (BOOL)mouseDownCanMoveWindow { return NO; }
+@end
+
+static bool sxDragDebugEnabled() {
+    static const bool enabled = (std::getenv("SAFARIUM_DRAG_DEBUG") != nullptr);
+    return enabled;
+}
+
+@interface SXNativeChromeDropView : NSView <NSDraggingDestination>
+@end
+
+@implementation SXNativeChromeDropView
+- (BOOL)isFlipped { return YES; }
+- (NSView*)hitTest:(NSPoint)point { (void)point; return nil; }
+- (BOOL)mouseDownCanMoveWindow { return NO; }
+- (BOOL)wantsPeriodicDraggingUpdates { return NO; }
+
+- (NSDragOperation)draggingEntered:(id<NSDraggingInfo>)sender {
+    NSView* dst = self.superview;
+    if (![dst respondsToSelector:@selector(draggingEntered:)]) return NSDragOperationNone;
+    const NSDragOperation op = [(id<NSDraggingDestination>)dst draggingEntered:sender];
+    if (sxDragDebugEnabled()) {
+        const NSPoint loc = sender.draggingLocation;
+        NSLog(@"[SXChromeDrop] entered loc=(%.1f,%.1f) op=0x%lx", loc.x, loc.y, (unsigned long)op);
+    }
+    return op;
+}
+
+- (NSDragOperation)draggingUpdated:(id<NSDraggingInfo>)sender {
+    NSView* dst = self.superview;
+    if (![dst respondsToSelector:@selector(draggingUpdated:)]) return NSDragOperationNone;
+    const NSDragOperation op = [(id<NSDraggingDestination>)dst draggingUpdated:sender];
+    if (sxDragDebugEnabled()) {
+        const NSPoint loc = sender.draggingLocation;
+        NSLog(@"[SXChromeDrop] updated loc=(%.1f,%.1f) op=0x%lx", loc.x, loc.y, (unsigned long)op);
+    }
+    return op;
+}
+
+- (void)draggingExited:(id<NSDraggingInfo>)sender {
+    NSView* dst = self.superview;
+    if ([dst respondsToSelector:@selector(draggingExited:)]) {
+        [(id<NSDraggingDestination>)dst draggingExited:sender];
+    }
+}
+
+- (BOOL)prepareForDragOperation:(id<NSDraggingInfo>)sender {
+    NSView* dst = self.superview;
+    if (![dst respondsToSelector:@selector(prepareForDragOperation:)]) return NO;
+    return [(id<NSDraggingDestination>)dst prepareForDragOperation:sender];
+}
+
+- (BOOL)performDragOperation:(id<NSDraggingInfo>)sender {
+    NSView* dst = self.superview;
+    if (![dst respondsToSelector:@selector(performDragOperation:)]) return NO;
+    const BOOL accepted = [(id<NSDraggingDestination>)dst performDragOperation:sender];
+    if (sxDragDebugEnabled()) {
+        const NSPoint loc = sender.draggingLocation;
+        NSLog(@"[SXChromeDrop] perform loc=(%.1f,%.1f) accepted=%d", loc.x, loc.y, accepted ? 1 : 0);
+    }
+    return accepted;
+}
+
+- (void)concludeDragOperation:(id<NSDraggingInfo>)sender {
+    NSView* dst = self.superview;
+    if ([dst respondsToSelector:@selector(concludeDragOperation:)]) {
+        [(id<NSDraggingDestination>)dst concludeDragOperation:sender];
+    }
+}
+
+- (void)draggingEnded:(id<NSDraggingInfo>)sender {
+    NSView* dst = self.superview;
+    if ([dst respondsToSelector:@selector(draggingEnded:)]) {
+        [(id<NSDraggingDestination>)dst draggingEnded:sender];
+    }
+}
 @end
 
 namespace safarium {
@@ -2781,10 +2857,150 @@ void focusMacNativeTabForFullscreen(WebTab& tab) {
     }
 }
 
+namespace {
+using BeginDraggingSessionIMP = id (*)(id, SEL, NSArray<NSDraggingItem*>*, NSEvent*, id<NSDraggingSource>);
+BeginDraggingSessionIMP originalWebContentsBeginDrag = nullptr;
+bool webContentsDragHookInstalled = false;
+
+bool isValidDragTriggerEvent(NSEvent* event) {
+    if (!event) return false;
+    switch (event.type) {
+        case NSEventTypeLeftMouseDown:
+        case NSEventTypeRightMouseDown:
+        case NSEventTypeOtherMouseDown:
+        case NSEventTypeLeftMouseDragged:
+        case NSEventTypeRightMouseDragged:
+        case NSEventTypeOtherMouseDragged:
+            return true;
+        default:
+            return false;
+    }
+}
+
+id sxCppWebContentsBeginDraggingSession(NSView* self, SEL _cmd,
+                                        NSArray<NSDraggingItem*>* items,
+                                        NSEvent* event,
+                                        id<NSDraggingSource> source) {
+    NSWindow* win = self.window;
+    NSView* root = win.contentView;
+    NSEvent* trigger = event;
+    if (!isValidDragTriggerEvent(trigger)) {
+        SEL lastPtrSel = NSSelectorFromString(@"lastPointerEvent");
+        if (root && [root respondsToSelector:lastPtrSel]) {
+            NSEvent* candidate = ((NSEvent* (*)(id, SEL))objc_msgSend)(root, lastPtrSel);
+            if (isValidDragTriggerEvent(candidate)) trigger = candidate;
+        }
+        if (!isValidDragTriggerEvent(trigger) && win) {
+            trigger = [NSEvent mouseEventWithType:NSEventTypeLeftMouseDragged
+                                         location:[win mouseLocationOutsideOfEventStream]
+                                    modifierFlags:NSEvent.modifierFlags
+                                        timestamp:NSProcessInfo.processInfo.systemUptime
+                                     windowNumber:win.windowNumber
+                                          context:nil
+                                      eventNumber:0
+                                       clickCount:1
+                                         pressure:1.0];
+        }
+    }
+    if (sxDragDebugEnabled()) {
+        NSLog(@"[SXWebDrag] begin items=%lu origType=%ld usedType=%ld",
+              (unsigned long)items.count,
+              event ? (long)event.type : -1L,
+              trigger ? (long)trigger.type : -1L);
+    }
+    id session = originalWebContentsBeginDrag
+        ? originalWebContentsBeginDrag(self, _cmd, items, trigger, source)
+        : nil;
+    if (session && root) {
+        SEL cancelSel = NSSelectorFromString(@"cancelNativeDragTracking");
+        if ([root respondsToSelector:cancelSel]) {
+            ((void (*)(id, SEL))objc_msgSend)(root, cancelSel);
+        }
+    }
+    return session;
+}
+
+void installWebContentsDragHookIfNeeded() {
+    if (webContentsDragHookInstalled) return;
+    Class cls = NSClassFromString(@"WebContentsViewCocoa");
+    if (!cls) return;
+    SEL sel = @selector(beginDraggingSessionWithItems:event:source:);
+    Method m = class_getInstanceMethod(cls, sel);
+    if (!m) return;
+    IMP inherited = method_getImplementation(m);
+    if (inherited == reinterpret_cast<IMP>(sxCppWebContentsBeginDraggingSession)) {
+        webContentsDragHookInstalled = true;
+        return;
+    }
+    const char* enc = method_getTypeEncoding(m);
+    if (class_addMethod(cls, sel, reinterpret_cast<IMP>(sxCppWebContentsBeginDraggingSession), enc)) {
+        originalWebContentsBeginDrag = reinterpret_cast<BeginDraggingSessionIMP>(inherited);
+    } else {
+        originalWebContentsBeginDrag = reinterpret_cast<BeginDraggingSessionIMP>(
+            method_setImplementation(m, reinterpret_cast<IMP>(sxCppWebContentsBeginDraggingSession)));
+    }
+    webContentsDragHookInstalled = true;
+}
+
+SXNativeChromeDropView* ensureChromeDropViewForWindow(NSWindow* window, BOOL createIfMissing) {
+    installWebContentsDragHookIfNeeded();
+    if (!window || !window.contentView) return nil;
+    NSView* root = window.contentView;
+    SXNativeChromeDropView* dropView = nil;
+    NSInteger dropIndex = -1;
+    NSInteger lastUnderlayIndex = -1;
+    NSArray<NSView*>* subs = root.subviews;
+    for (NSUInteger i = 0; i < subs.count; ++i) {
+        NSView* sub = subs[i];
+        if ([sub isKindOfClass:[SXNativeChromeDropView class]]) {
+            dropView = static_cast<SXNativeChromeDropView*>(sub);
+            dropIndex = static_cast<NSInteger>(i);
+        } else if ([sub isKindOfClass:[SXNativeWebUnderlayView class]]) {
+            lastUnderlayIndex = static_cast<NSInteger>(i);
+        }
+    }
+    if (!dropView) {
+        if (!createIfMissing) return nil;
+        dropView = [[[SXNativeChromeDropView alloc] initWithFrame:NSZeroRect] autorelease];
+        dropView.hidden = YES;
+        NSArray<NSPasteboardType>* types = root.registeredDraggedTypes;
+        if (!types.count) {
+            types = @[NSPasteboardTypeFileURL, NSPasteboardTypeURL, NSPasteboardTypeHTML,
+                      NSPasteboardTypeString, NSPasteboardTypePNG, NSPasteboardTypeTIFF];
+        }
+        [dropView registerForDraggedTypes:types];
+        [root addSubview:dropView positioned:NSWindowAbove relativeTo:nil];
+    } else if (lastUnderlayIndex > dropIndex) {
+        [root addSubview:dropView positioned:NSWindowAbove relativeTo:nil];
+    }
+    return dropView;
+}
+} // namespace
+
 void syncMacNativeTabChildView(uintptr_t containerHandle) {
     if (!containerHandle) return;
+    installWebContentsDragHookIfNeeded();
     SXNativeTabContainerView* container = reinterpret_cast<SXNativeTabContainerView*>(containerHandle);
     [container syncChildSubviews];
+}
+
+void syncMacNativeChromeDropZone(uintptr_t hostWindowNumber,
+                                 float x, float y, float w, float h, bool visible) {
+    if (!hostWindowNumber) return;
+    NSWindow* win = [NSApp windowWithWindowNumber:static_cast<NSInteger>(hostWindowNumber)];
+    if (!win || !win.contentView) return;
+    const BOOL show = visible && w > 0.5f && h > 0.5f;
+    SXNativeChromeDropView* view = ensureChromeDropViewForWindow(win, show);
+    if (!view) return;
+    if (!show) {
+        if (!view.isHidden) view.hidden = YES;
+        return;
+    }
+    NSView* root = win.contentView;
+    const CGFloat viewY = root.isFlipped ? y : (root.bounds.size.height - (y + h));
+    const NSRect nextFrame = NSMakeRect(x, viewY, w, h);
+    if (!NSEqualRects(view.frame, nextFrame)) view.frame = nextFrame;
+    if (view.isHidden) view.hidden = NO;
 }
 
 void notifyMacNativeTabHidden(uintptr_t containerHandle) {
@@ -2911,7 +3127,23 @@ void setMacNativeTabTopInset(uintptr_t containerHandle, int topInsetPt) {
         SXNativeTabContainerView* container = reinterpret_cast<SXNativeTabContainerView*>(containerHandle);
         const int clamped = std::max(0, topInsetPt);
         container.topContentInsetPt = clamped;
-        sxApplyNativeTopInsetRecursive(container, (CGFloat)clamped);
+        const int applied = (container.hostedInFullscreen || container.fullscreenInsetSuppressed) ? 0 : clamped;
+        sxApplyNativeTopInsetRecursive(container, (CGFloat)applied);
+        container.appliedTopContentInsetPt = applied;
+    };
+    if ([NSThread isMainThread]) block();
+    else dispatch_async(dispatch_get_main_queue(), block);
+}
+
+void setMacNativeTabFullscreenInsetSuppressed(uintptr_t containerHandle, bool suppressed) {
+    if (!containerHandle) return;
+    auto block = ^{
+        SXNativeTabContainerView* container = reinterpret_cast<SXNativeTabContainerView*>(containerHandle);
+        container.fullscreenInsetSuppressed = suppressed ? YES : NO;
+        const int applied = (container.hostedInFullscreen || container.fullscreenInsetSuppressed)
+            ? 0 : std::max(0, container.topContentInsetPt);
+        sxApplyNativeTopInsetRecursive(container, (CGFloat)applied);
+        container.appliedTopContentInsetPt = applied;
     };
     if ([NSThread isMainThread]) block();
     else dispatch_async(dispatch_get_main_queue(), block);
@@ -3081,6 +3313,11 @@ void syncMacNativeViewsForResize(uintptr_t hostWindowNumber,
                     backdrop.builtSize = nextFrame.size;
                 }
             }
+        } else if ([sub isKindOfClass:[SXNativeChromeDropView class]] && !sub.isHidden) {
+            const CGFloat rootW = win.contentView.bounds.size.width;
+            const CGFloat targetH = std::max<CGFloat>(sub.frame.size.height, toolbarTopBarH);
+            const NSRect nextFrame = NSMakeRect(sub.frame.origin.x, sub.frame.origin.y, rootW, targetH);
+            if (!NSEqualRects(sub.frame, nextFrame)) sub.frame = nextFrame;
         }
     }
     [CATransaction commit];
@@ -3196,12 +3433,23 @@ void hideMacNativeWebUnderlay(uintptr_t hostWindowNumber) {
     }
 }
 
+float macWindowBackingScaleFactor(uintptr_t hostWindowNumber) {
+    if (!hostWindowNumber) return 2.f;
+    NSWindow* win = [NSApp windowWithWindowNumber:static_cast<NSInteger>(hostWindowNumber)];
+    if (!win) return 2.f;
+    const CGFloat scale = win.backingScaleFactor;
+    return scale >= 1.0 ? static_cast<float>(scale) : 2.f;
+}
+
 void attachMacNativeTabContainerToFullscreenView(uintptr_t containerHandle, void* nsFullscreenView) {
     if (!containerHandle || !nsFullscreenView) return;
     SXNativeTabContainerView* container = reinterpret_cast<SXNativeTabContainerView*>(containerHandle);
     NSView* host = static_cast<NSView*>(nsFullscreenView);
     container.layer.sublayerTransform = CATransform3DIdentity;
     container.hostedInFullscreen = YES;
+    container.fullscreenInsetSuppressed = YES;
+    sxApplyNativeTopInsetRecursive(container, 0.0);
+    container.appliedTopContentInsetPt = 0;
     if (container.superview != host) {
         [container removeFromSuperview];
         [host addSubview:container];
@@ -3212,6 +3460,8 @@ void attachMacNativeTabContainerToFullscreenView(uintptr_t containerHandle, void
     container.cefHeightPt = std::max(1, (int)std::lround(host.bounds.size.height));
     container.hidden = NO;
     syncMacNativeTabChildView(containerHandle);
+    container.wantsWebFocus = YES;
+    [container focusCurrentWebResponderIfNeeded];
 }
 
 void detachMacNativeTabContainerFromFullscreenView(uintptr_t containerHandle, void* nsFullscreenView) {
@@ -3223,6 +3473,60 @@ void detachMacNativeTabContainerFromFullscreenView(uintptr_t containerHandle, vo
     }
     container.autoresizingMask = NSViewNotSizable;
     container.hostedInFullscreen = NO;
+    container.fullscreenInsetSuppressed = NO;
+    if (container.window != nil) {
+        const int restored = std::max(0, container.topContentInsetPt);
+        sxApplyNativeTopInsetRecursive(container, (CGFloat)restored);
+        container.appliedTopContentInsetPt = restored;
+    }
+}
+
+void reattachMacNativeTabContainerToWindow(uintptr_t containerHandle, uintptr_t hostWindowNumber,
+                                           float clipX, float clipY, float clipW, float clipH,
+                                           float frameX, float frameY, float frameW, float frameH,
+                                           bool visible) {
+    if (!containerHandle || !hostWindowNumber) return;
+    auto block = ^{
+        SXNativeTabContainerView* container = reinterpret_cast<SXNativeTabContainerView*>(containerHandle);
+        NSWindow* win = [NSApp windowWithWindowNumber:static_cast<NSInteger>(hostWindowNumber)];
+        SXNativeWebUnderlayView* underlay = ensureUnderlayForWindow(win);
+        if (!underlay) return;
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        if (clipW > 0.5f && clipH > 0.5f) {
+            const NSRect clipRect = NSMakeRect(clipX, clipY, clipW, clipH);
+            if (!NSEqualRects(underlay.frame, clipRect)) underlay.frame = clipRect;
+        }
+        container.autoresizingMask = NSViewNotSizable;
+        container.fullscreenInsetSuppressed = YES;
+        container.layer.sublayerTransform = CATransform3DIdentity;
+        if (frameW > 0.5f && frameH > 0.5f) {
+            const NSRect localFrame = NSMakeRect(frameX - clipX, frameY - clipY, frameW, frameH);
+            if (!NSEqualRects(container.frame, localFrame)) container.frame = localFrame;
+            container.cefWidthPt = std::max(1, (int)std::lround(frameW));
+            container.cefHeightPt = std::max(1, (int)std::lround(frameH));
+        }
+        [container syncChildSubviews];
+        if (container.superview != underlay) {
+            [container removeFromSuperview];
+            [underlay addSubview:container];
+        }
+        container.hostedInFullscreen = NO;
+        container.fullscreenInsetSuppressed = NO;
+        const int restored = std::max(0, container.topContentInsetPt);
+        sxApplyNativeTopInsetRecursive(container, (CGFloat)restored);
+        container.appliedTopContentInsetPt = restored;
+        syncMacNativeTabChildView(containerHandle);
+        container.hidden = visible ? NO : YES;
+        if (visible) {
+            container.hiddenNotified = NO;
+            underlay.windowOccluded = NO;
+            underlay.hidden = NO;
+        }
+        [CATransaction commit];
+    };
+    if ([NSThread isMainThread]) block();
+    else dispatch_async(dispatch_get_main_queue(), block);
 }
 
 bool detachMacNativeTabContainerFromWindow(uintptr_t containerHandle, void* cefWindowHandle) {

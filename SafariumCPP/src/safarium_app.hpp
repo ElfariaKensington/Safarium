@@ -491,6 +491,7 @@ public:
     bool isPrivateMode() const { return privateMode_; }
     bool isPrivateWindowLocked() const { return privateLocked_; }
     bool hasActiveFullscreenVideoSession() const;
+    bool isTabInDedicatedFullscreen(uint64_t slotId) const;
     void syncWindowTitle();
     int zoomPercent() const { return zoomPercent_; }
     const std::string& bookmarkSearchQuery() const { return bookmarkSearchEdit_.text; }
@@ -1683,7 +1684,8 @@ private:
     void pushRecentlyClosedEntry(RecentlyClosedEntry entry);
     void recordWindowClosedEntries();
     WebTabCallbacks callbacksForTab(uint64_t sid);
-    void moveTabsToWindow(const std::set<int>& indices, bool placeAtCursor = false);
+    void moveTabsToWindow(const std::set<int>& indices, bool placeAtCursor = false,
+                          std::optional<lg::Rect> dropPreviewRelative = std::nullopt);
     void removeTab(int idx, bool remember);
     void openBackgroundLinks(uint64_t opener, std::span<const std::string> urls,
                              std::optional<lg::Vec2> drop = {}, bool fromLink = true);

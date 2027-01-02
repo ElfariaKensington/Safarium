@@ -953,8 +953,7 @@ public:
             command_line->AppendSwitch("disable-metrics");
             command_line->AppendSwitch("disable-metrics-reporting");
             command_line->AppendSwitch("disable-stack-profiler");
-            if (const char* noOcc = std::getenv("SAFARIUM_DISABLE_OCCLUSION_THROTTLING"); noOcc && *noOcc && *noOcc != '0')
-                command_line->AppendSwitch("disable-backgrounding-occluded-windows");
+            command_line->AppendSwitch("disable-backgrounding-occluded-windows");
             command_line->AppendSwitch("site-per-process");
             // Share renderer processes across same-site tabs while keeping strict
             // cross-site isolation (site-per-process) and profile/private boundaries.
@@ -973,12 +972,14 @@ public:
             };
             std::string enableFeatures = "ThirdPartyStoragePartitioning,PartitionedCookies,ProcessPerSiteUpToMainFrameThreshold,MainFrameProcessReuseAllowDevToolsAttached,MainFrameProcessReuseAllowIPAndLocalhost,MemoryPurgeInBackground,CompressParkableStrings,UseZstdForParkableStrings,V8CompileHints";
 #ifdef __APPLE__
-            enableFeatures += ",TimerSlackMac,AlignWakeUps,IntensiveWakeUpThrottling,NotifyCompositorOfWindowOcclusionOnMacOs,ThrottleRepeatedNoDamageFrames,ThrottleUnimportantFrameTimers,ConditionallySkipGpuChannelFlush,DeferredOverlayRelease,BusyLoopLessWhenCompositorGesture";
+            // Leave VideoToolbox on its default pixel formats. Packed 10-bit
+            // surfaces corrupt paused HDR frames when overlays force compositing.
+            enableFeatures += ",TimerSlackMac,AlignWakeUps,IntensiveWakeUpThrottling,ThrottleRepeatedNoDamageFrames,ThrottleUnimportantFrameTimers,BusyLoopLessWhenCompositorGesture";
 #endif
             appendFeatures("enable-features", enableFeatures);
-            appendFeatures("disable-features", "PrivacySandboxAdsAPIsOverride,BrowsingTopics,InterestGroupStorage,Fledge,AttributionReportingCrossAppWeb,ConversionMeasurement,OptimizationHints,OptimizationGuideModelDownloading,InterestFeedContentSuggestions,FedCm,EnableHangWatcher,MediaRouter,BackgroundTracing,MetricsReporting");
+            appendFeatures("disable-features", "PrivacySandboxAdsAPIsOverride,BrowsingTopics,InterestGroupStorage,Fledge,AttributionReportingCrossAppWeb,ConversionMeasurement,OptimizationHints,OptimizationGuideModelDownloading,InterestFeedContentSuggestions,FedCm,EnableHangWatcher,MediaRouter,BackgroundTracing,MetricsReporting,PictureInPicture,DocumentPictureInPictureAPI,AutoPictureInPicture,BrowserInitiatedAutomaticPictureInPicture");
             command_line->AppendSwitchWithValue("enable-blink-features", "CSSVideoDynamicRangeMediaQueries");
-            command_line->AppendSwitchWithValue("disable-blink-features", "FedCm,WebShare,DocumentPictureInPictureAPI");
+            command_line->AppendSwitchWithValue("disable-blink-features", "FedCm,WebShare,DocumentPictureInPictureAPI,DocumentPictureInPicture,PictureInPicture,AutoPictureInPicture");
             // Load persisted MV3 extensions so chrome-extension://<id>/ popups get full chrome.* APIs
 #ifdef __APPLE__
             auto directories = extensions::startupDirectories();
@@ -1837,7 +1838,7 @@ public:
           initialLinkTarget_(cbs.initialLinkReferrer.empty() ? std::string{} : initialUrl),
           pendingMainFrameUrl_(initialUrl),
           browserNavigationUrl_(cbs.initialNavigationBrowserInitiated ? std::move(initialUrl) : std::string{}),
-          nativeTopInset_(std::max(0, cbs.initialTopInset)),
+          windowedTopInset_(std::max(0, cbs.initialTopInset)),
           refractiveGlass_(cbs.initialRefractiveGlass),
           private_(cbs.privateMode), callbacks_(std::move(cbs)) {
         ++outstandingBrowsers;
@@ -2384,9 +2385,10 @@ public:
                     self->pendingSnapshotPageRevision_ = self->nativePageRevision_;
                     self->pendingSnapshotViewport_ = self->lastViewport_;
                     self->pendingSnapshotViewport_.requestedAt = std::chrono::steady_clock::now();
+                    const int effInset = self->effectiveTopInsetLocked();
                     self->pendingSnapshotViewport_.cropTopFraction =
-                        (self->nativeTopInset_ > 0 && self->heightPt_ > 0)
-                            ? float(self->nativeTopInset_) / float(self->heightPt_ + self->nativeTopInset_)
+                        (effInset > 0 && self->heightPt_ > 0)
+                            ? float(effInset) / float(self->heightPt_ + effInset)
                             : 0.0f;
                     self->pendingSnapshotThumbnailOnly_ = thumbnailOnly;
                     self->snapshotDeadline_ = std::chrono::steady_clock::now() + std::chrono::milliseconds(750);
@@ -2551,7 +2553,7 @@ public:
             heightPt_ = h;
             scaleFactor_ = scale;
 #if defined(__APPLE__)
-            topInset = nativeContainer_ ? nativeTopInset_ : 0;
+            topInset = effectiveTopInsetLocked();
 #endif
         }
 #if defined(__APPLE__)
@@ -2566,10 +2568,16 @@ public:
         return true;
     }
 
+#if defined(__APPLE__)
+    int effectiveTopInsetLocked() const {
+        return (nativeContainer_ && !nativeFullscreen_) ? windowedTopInset_ : 0;
+    }
+#endif
+
     int nativeTopInset() const {
         std::lock_guard<std::mutex> lk(mu_);
 #if defined(__APPLE__)
-        return nativeContainer_ ? nativeTopInset_ : 0;
+        return effectiveTopInsetLocked();
 #else
         return 0;
 #endif
@@ -2589,7 +2597,7 @@ public:
         {
             std::lock_guard<std::mutex> lk(mu_);
             container = nativeContainer_;
-            inset = nativeTopInset_;
+            inset = effectiveTopInsetLocked();
             glass = refractiveGlass_;
         }
         if (!container || !macSupportsNativeTopContentInset()) return;
@@ -2613,19 +2621,22 @@ public:
         CefRefPtr<CefBrowser> b;
         bool insetChanged = false;
         bool glassChanged = false;
+        bool inFullscreen = false;
         {
             std::lock_guard<std::mutex> lk(mu_);
             container = nativeContainer_;
             if (!container || !macSupportsNativeTopContentInset()) return;
-            insetChanged = (nativeTopInset_ != topInsetPx);
+            inFullscreen = nativeFullscreen_;
+            insetChanged = (windowedTopInset_ != topInsetPx);
             glassChanged = (refractiveGlass_ != refractiveGlass);
             if (!insetChanged && !glassChanged) return;
-            nativeTopInset_ = topInsetPx;
+            windowedTopInset_ = topInsetPx;
             refractiveGlass_ = refractiveGlass;
             w = widthPt_;
             h = heightPt_;
             b = browser_;
         }
+        if (inFullscreen) return;
         if (insetChanged) {
             setMacNativeTabTopInset(container, topInsetPx);
             resizeMacNativeTabContainer(container, w, h + topInsetPx);
@@ -3518,6 +3529,12 @@ public:
                 ev.h = static_cast<float>(args->GetDouble(5));
                 ev.visible = args->GetBool(6);
                 ev.autoplay = args->GetBool(7);
+#if defined(__APPLE__)
+                if (ev.id == "fullscreen-source" || ev.id == "fullscreen-enter-failed") {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    fullscreenVideoSource_ = ev.id == "fullscreen-source" && ev.srcUrl == "video";
+                }
+#endif
                 callbacks_.onNativeVideoEvent(ev);
             }
             return true;
@@ -3928,12 +3945,29 @@ public:
         callbacks_.onLinkHover(url);
     }
 
+    void setFullscreenCursorObserver(std::function<void(int)> observer) {
+        std::lock_guard<std::mutex> lk(mu_);
+        fullscreenCursorObserver_ = std::move(observer);
+    }
+
     bool OnCursorChange(CefRefPtr<CefBrowser> browser,
                         CefCursorHandle cursor,
                         cef_cursor_type_t type,
                         const CefCursorInfo& custom_cursor_info) override {
         (void)browser; (void)cursor; (void)custom_cursor_info;
-        if (detached_.load(std::memory_order_acquire) || !callbacks_.onCursorChange) return false;
+        if (detached_.load(std::memory_order_acquire)) return false;
+        std::function<void(int)> cursorObs;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            cursorObs = fullscreenCursorObserver_;
+#if defined(__APPLE__)
+            // Keep the arrow over video controls in both fullscreen hosts.
+            // The player still owns visibility (cursor: none).
+            if (nativeFullscreen_ && fullscreenVideoSource_ && type != CT_NONE) type = CT_POINTER;
+#endif
+        }
+        if (cursorObs) cursorObs(static_cast<int>(type));
+        if (!callbacks_.onCursorChange) return bool(cursorObs);
         using CS = lg::CursorShape;
         CS shape = CS::Arrow;
         switch (type) {
@@ -4076,13 +4110,70 @@ public:
         return false;
     }
 
-    void OnFullscreenModeChange(CefRefPtr<CefBrowser> browser, bool fullscreen) override {
+    void prepareExitNativeFullscreen(bool applyImmediately) {
 #if defined(__APPLE__)
-        nativeFullscreen_ = fullscreen;
-        bool active;
+        uintptr_t container = 0;
+        int w = 1, h = 1;
+        int effectiveInset = 0;
+        bool wasFullscreen = false;
+        CefRefPtr<CefBrowser> browser;
         {
             std::lock_guard<std::mutex> lk(mu_);
+            container = nativeContainer_;
+            wasFullscreen = nativeFullscreen_;
+            if (wasFullscreen) {
+                nativeFullscreen_ = false;
+                w = widthPt_;
+                h = heightPt_;
+                effectiveInset = effectiveTopInsetLocked();
+                browser = browser_;
+            }
+        }
+        if (!container || !applyImmediately) return;
+        setMacNativeTabFullscreenInsetSuppressed(container, false);
+        if (wasFullscreen) {
+            resizeMacNativeTabContainer(container, w, h + effectiveInset);
+            pushNativeTopContentInset(browser);
+        }
+#else
+        (void)applyImmediately;
+#endif
+    }
+
+    void OnFullscreenModeChange(CefRefPtr<CefBrowser> browser, bool fullscreen) override {
+#if defined(__APPLE__)
+        bool active = false;
+        bool wasOccluded = false;
+        bool enteringVideo = false;
+        uintptr_t container = 0;
+        int w = 1, h = 1;
+        int effectiveInset = 0;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            nativeFullscreen_ = fullscreen;
+            if (!fullscreen) fullscreenVideoSource_ = false;
+            enteringVideo = fullscreen && fullscreenVideoSource_;
             active = tabActive_;
+            wasOccluded = hostWindowOccluded_;
+            container = nativeContainer_;
+            w = widthPt_;
+            h = heightPt_;
+            effectiveInset = effectiveTopInsetLocked();
+        }
+        // An in-window transition can keep the cursor from the fullscreen button
+        // until the pointer moves to an element with a different CSS cursor.
+        if (enteringVideo && callbacks_.onCursorChange) callbacks_.onCursorChange(lg::CursorShape::Arrow);
+        if (container) {
+            setMacNativeTabFullscreenInsetSuppressed(container, fullscreen);
+            resizeMacNativeTabContainer(container, w, h + effectiveInset);
+            if (browser && browser->GetHost()) {
+                browser->GetHost()->NotifyScreenInfoChanged();
+                browser->GetHost()->WasResized();
+                if (fullscreen && wasOccluded) {
+                    browser->GetHost()->WasHidden(false);
+                }
+            }
+            pushNativeTopContentInset(browser);
         }
         watchNativePaints(browser, active);
 #endif
@@ -4636,27 +4727,12 @@ public:
             mediaMsg->GetArgumentList()->SetBool(0, deferMedia);
             frame->SendProcessMessage(PID_RENDERER, mediaMsg);
         }
-#ifdef __APPLE__
-        // A fullscreen-only HUD must not become the containing block of an
-        // absolutely positioned player when the helper measures or restores it.
-        frame->ExecuteJavaScript(R"JS((() => {
-            const sheet = new CSSStyleSheet();
-            sheet.replaceSync(`
-                .sx-vp-host.sx-vp-fs-only[data-sx-vp-host]:not(:fullscreen) {
-                    display: contents !important;
-                }
-                .sx-vp-host.sx-vp-fs-only[data-sx-vp-host]:fullscreen > video[data-sx-vp] {
-                    inset: 0 !important;
-                }
-            `);
-            document.adoptedStyleSheets.push(sheet);
-        })())JS", frame->GetURL(), 0);
-#endif
         if (!isPrimaryMainFrame(browser, frame)) return;
 #if defined(__APPLE__)
         {
             std::lock_guard<std::mutex> lk(mu_);
             ++nativePageRevision_;
+            fullscreenVideoSource_ = false;
             lastViewport_ = {};
             opaqueHeaderSince_.reset();
             stickyHeaderSnapshotSettled_ = false;
@@ -4753,6 +4829,15 @@ public:
     void OnLoadEnd(CefRefPtr<CefBrowser> browser,
                    CefRefPtr<CefFrame> frame,
                    int httpStatusCode) override {
+        if (frame && !frame->IsMain() && !detached_.load(std::memory_order_acquire)) {
+            const std::string subUrl = frame->GetURL().ToString();
+            if (subUrl.starts_with("http://") || subUrl.starts_with("https://") ||
+                subUrl.starts_with("file://") || subUrl.starts_with("blob:") ||
+                subUrl.starts_with("data:")) {
+                frame->ExecuteJavaScript("void 0;", frame->GetURL(), 0);
+            }
+            return;
+        }
         if (!isPrimaryMainFrame(browser, frame) || mainLoadFailed_ || frame->GetURL().ToString().starts_with("chrome-error:")) return;
         {
             std::lock_guard<std::mutex> lk(mu_);
@@ -5914,7 +5999,7 @@ private:
     std::atomic<bool> detached_{false};
     std::atomic<uint32_t> currentDragOp_{lg::DragOperation::None};
     bool closed_ = false;
-    int nativeTopInset_ = 0;
+    int windowedTopInset_ = 0;
     bool refractiveGlass_ = false;
     const bool private_;
     WebTabCallbacks callbacks_;
@@ -5960,7 +6045,9 @@ private:
     std::chrono::steady_clock::time_point lastPaintEventAt_{};
     int steadyPaintCooldownMs_ = 800;
     std::atomic<bool> screencastDecodeInFlight_{false};
+    std::function<void(int)> fullscreenCursorObserver_;
     bool nativeFullscreen_ = false;
+    bool fullscreenVideoSource_ = false;
     bool paintRefreshPending_ = false;
     std::string documentLayer_;
     int documentPaints_ = 0;
@@ -6389,13 +6476,21 @@ public:
         }
     }
 
-#ifndef __APPLE__
     void exitHTMLFullscreen() override {
         if (auto browser = client_->browser()) {
-            if (auto host = browser->GetHost()) host->ExitFullscreen(true);
+            if (auto host = browser->GetHost(); host && host->IsFullscreen()) {
+                host->ExitFullscreen(true);
+                return;
+            }
         }
+        executeJavaScriptInAllFrames(
+            "if(document.fullscreenElement||document.webkitFullscreenElement){"
+            "var fn=document.exitFullscreen||document.webkitExitFullscreen||document.webkitCancelFullScreen;"
+            "if(typeof fn==='function'){var p=fn.call(document);if(p&&p.catch)p.catch(function(){});}}");
     }
-#endif
+    void prepareExitNativeFullscreen(bool applyImmediately = true) override {
+        client_->prepareExitNativeFullscreen(applyImmediately);
+    }
 
     bool consumeFrame(lg::Image& outImage) override {
         return client_->consumeFrame(outImage);
@@ -6406,6 +6501,9 @@ public:
     }
     void setFrameObserver(FrameObserver observer) override {
         client_->setFrameObserver(std::move(observer));
+    }
+    void setFullscreenCursorObserver(std::function<void(int cefCursorType)> observer) override {
+        client_->setFullscreenCursorObserver(std::move(observer));
     }
     bool copyCurrentFrameBGRA(std::vector<uint8_t>& outBgra, int& outWidthPx, int& outHeightPx) const override {
         return client_->copyCurrentFrameBGRA(outBgra, outWidthPx, outHeightPx);
@@ -6486,6 +6584,9 @@ public:
     void sendMouseClick(int x, int y, int button, bool mouseUp, int clickCount, uint32_t modifiers = 0) override {
         if (auto b = client_->browser()) {
 #if defined(__APPLE__)
+            if (!mouseUp) {
+                client_->resumeLayerTreeForInteraction();
+            }
             if (hasNativeChildView() && b->GetHost()) {
                 const int wy = y + client_->nativeTopInset();
                 constexpr uint32_t kMouseMods =
@@ -6526,9 +6627,6 @@ public:
                 else if (btn == MBT_RIGHT) ev.modifiers |= EVENTFLAG_RIGHT_MOUSE_BUTTON;
             }
             b->GetHost()->SendMouseClickEvent(ev, btn, mouseUp, std::max(1, clickCount));
-#if defined(__APPLE__)
-            if (!mouseUp) client_->resumeLayerTreeForInteraction();
-#endif
         }
     }
 
@@ -6655,6 +6753,9 @@ public:
     void sendKeyEvent(int keyCode, uint32_t charCode, bool isDown, uint32_t modifiers, int nativeKeyCode = 0) override {
         if (auto b = client_->browser()) {
 #if defined(__APPLE__)
+            if (isDown) {
+                client_->resumeLayerTreeForInteraction();
+            }
             if (hasNativeChildView() && b->GetHost()) {
                 CefKeyboardInputEvent kev;
                 if (buildMacCefKeyboardEvent(keyCode, charCode, modifiers, nativeKeyCode, isDown, &kev)) {
@@ -6675,9 +6776,6 @@ public:
             ev.unmodified_character = static_cast<char16_t>(charCode);
             ev.modifiers = modifiers;
             b->GetHost()->SendKeyEvent(ev);
-#if defined(__APPLE__)
-            if (ev.type != KEYEVENT_KEYUP) client_->resumeLayerTreeForInteraction();
-#endif
         }
     }
 
@@ -6902,7 +7000,8 @@ public:
 
     void sendPinch(WebPinchPhase phase, float x, float y, float factor, WebPinchRoute route) override {
         auto browser = client_->browser();
-        if (!browser || closed_) return;
+        // Resetting all tabs also sends End to tabs that never began a pinch.
+        if (!browser || closed_ || (phase == WebPinchPhase::End && !pinchActive_)) return;
         auto host = browser->GetHost();
         auto send = [&](cef_gesture_input_event_type_t type, float scale) {
             const float wy = y + (hasNativeChildView() ? float(client_->nativeTopInset()) : 0.f);
@@ -6927,15 +7026,13 @@ public:
             host->SendGestureEvent(event);
         };
         if (phase == WebPinchPhase::End) {
-            if (pinchActive_) {
-                send(CEF_GESTURE_EVENT_PINCH_END, 1);
-                pinchActive_ = false;
+            send(CEF_GESTURE_EVENT_PINCH_END, 1);
+            pinchActive_ = false;
 #if defined(__linux__)
-                finishWheel(host, x, y, CEF_GESTURE_SCROLL_PRECISE_PIXEL);
+            finishWheel(host, x, y, CEF_GESTURE_SCROLL_PRECISE_PIXEL);
 #endif
-                client_->setPinchInteractionActive(false);
-                if (hasNativeChildView()) client_->requestBackgroundSnapshot();
-            }
+            client_->setPinchInteractionActive(false);
+            if (hasNativeChildView()) client_->requestBackgroundSnapshot();
             return;
         }
         if (!pinchActive_) {
@@ -6976,6 +7073,8 @@ public:
             host->SetZoomLevel(cefZoom);
 #if defined(__APPLE__)
             if (hasNativeChildView()) {
+                host->NotifyScreenInfoChanged();
+                host->WasResized();
                 client_->pushNativeTopContentInset(b);
                 if (!client_->isNavigationBusy())
                     client_->scheduleNativeZoomSnapshot();

@@ -3,6 +3,7 @@
 #include "renderer.hpp"
 #include <algorithm>
 #include <cmath>
+#include <optional>
 
 namespace safarium {
 
@@ -18,6 +19,18 @@ inline float toolbarPerceivedLuma(lg::Vec4 color) {
 
 inline bool toolbarUsesDarkAppearance(lg::Vec4 color, float threshold = 0.50f) {
     return toolbarPerceivedLuma(color) <= threshold;
+}
+
+// Keep a cached toolbar appearance only when it does not contradict an
+// unmistakably dark or unmistakably light painted toolbar backdrop.
+inline bool resolveToolbarDarkAppearance(lg::Vec4 backdropColor, std::optional<bool> fixedAppearance) {
+    const float luma = toolbarPerceivedLuma(backdropColor);
+    if (fixedAppearance) {
+        if (luma <= 0.30f) return true;
+        if (luma >= 0.70f) return false;
+        return *fixedAppearance;
+    }
+    return luma <= 0.50f;
 }
 
 struct ToolbarHSB {

@@ -12,6 +12,7 @@ struct FullscreenHost::Impl {
     bool active = false;
     bool enteredWindowFullscreen = false;
     uint64_t fsSlot = 0;
+    WebTab* activeTab = nullptr;
 
     explicit Impl(FullscreenHostCallbacks callbacks) : cb(std::move(callbacks)) {}
 
@@ -20,6 +21,7 @@ struct FullscreenHost::Impl {
         if (cb.onWillEnterFullscreen) cb.onWillEnterFullscreen();
         active = true;
         fsSlot = slot;
+        activeTab = tab;
         const bool alreadyWinFs = cb.isWindowFullscreen ? cb.isWindowFullscreen() : false;
         enteredWindowFullscreen = !alreadyWinFs;
         if (cb.onInWindowFullscreenChanged) cb.onInWindowFullscreenChanged(true);
@@ -33,10 +35,12 @@ struct FullscreenHost::Impl {
 
     void exitFullscreen(WebTab* tab, bool tellPage) {
         if (!active) return;
+        WebTab* target = tab ? tab : activeTab;
         active = false;
         fsSlot = 0;
-        if (tellPage && tab) {
-            tab->exitHTMLFullscreen();
+        activeTab = nullptr;
+        if (tellPage && target) {
+            target->exitHTMLFullscreen();
         }
         if (cb.onInWindowFullscreenChanged) cb.onInWindowFullscreenChanged(false);
         if (enteredWindowFullscreen && cb.setWindowFullscreen) {
@@ -98,7 +102,7 @@ void FullscreenHost::requestUserExit(WebTab* tab) {
 
 void FullscreenHost::onActiveTabChanged(uint64_t activeSlotId) {
     if (impl_->active && impl_->fsSlot != 0 && impl_->fsSlot != activeSlotId) {
-        impl_->exitFullscreen(nullptr, false);
+        impl_->exitFullscreen(impl_->activeTab, true);
     }
 }
 
@@ -137,6 +141,12 @@ void FullscreenHost::showVideoPlayerMenu(WebTab* tab, double rate, bool showStat
     if (impl_ && impl_->cb.onShowVideoMenuFallback) {
         impl_->cb.onShowVideoMenuFallback(rate, showStats, webX, webY);
     }
+}
+
+bool FullscreenHost::showNativeContextMenu(const std::vector<FullscreenMenuItem>& items, float webX, float webY,
+                                           std::function<void(int)> onAction) {
+    (void)items; (void)webX; (void)webY; (void)onAction;
+    return false;
 }
 
 } // namespace safarium

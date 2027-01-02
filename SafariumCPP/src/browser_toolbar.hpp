@@ -268,6 +268,7 @@ class BrowserToolbar {
     void setExternalDropHidden(bool hidden);
     int externalDropIndex() const { return externalDropIndex_; }
     lg::Rect externalDropSlotRect() const;
+    lg::Rect detachedPreviewRelative() const { return detachedPreviewRelative_; }
     lg::Rect detachedPreviewAt(lg::Vec2 pointer) const;
     std::vector<lg::Rect> captureVisualTabRects() const;
     void beginDropReflow(std::vector<lg::Rect> fromSlots, int insertedIndex = -1, lg::Rect incomingStart = {});

@@ -88,6 +88,7 @@ void setMacNativeWindowOccluded(uintptr_t hostWindowNumber, bool occluded);
 void resizeMacNativeTabContainer(uintptr_t containerHandle, int widthPt, int heightPt);
 bool macSupportsNativeTopContentInset();
 void setMacNativeTabTopInset(uintptr_t containerHandle, int topInsetPt);
+void setMacNativeTabFullscreenInsetSuppressed(uintptr_t containerHandle, bool suppressed);
 struct MacToolbarBackdropParams {
     uint64_t slotId = 0;
     float x = 0.f, y = 0.f, w = 0.f, topBarH = 52.f;
@@ -123,8 +124,15 @@ bool syncMacNativeTabContainer(uintptr_t containerHandle, uintptr_t hostWindowNu
                                float bgR = 0.086f, float bgG = 0.086f, float bgB = 0.094f,
                                float presentationScale = 1.f);
 void hideMacNativeWebUnderlay(uintptr_t hostWindowNumber);
+void syncMacNativeChromeDropZone(uintptr_t hostWindowNumber,
+                                 float x, float y, float w, float h, bool visible);
+float macWindowBackingScaleFactor(uintptr_t hostWindowNumber);
 void attachMacNativeTabContainerToFullscreenView(uintptr_t containerHandle, void* nsFullscreenView);
 void detachMacNativeTabContainerFromFullscreenView(uintptr_t containerHandle, void* nsFullscreenView);
+void reattachMacNativeTabContainerToWindow(uintptr_t containerHandle, uintptr_t hostWindowNumber,
+                                           float clipX, float clipY, float clipW, float clipH,
+                                           float frameX, float frameY, float frameW, float frameH,
+                                           bool visible);
 bool detachMacNativeTabContainerFromWindow(uintptr_t containerHandle, void* cefWindowHandle);
 void macScreenPointForBrowserPoint(uintptr_t containerHandle, int x, int y, float& outScreenX, float& outScreenY);
 void macFinishWebContextPress(uintptr_t hostWindowNumber);

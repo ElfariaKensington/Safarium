@@ -7560,6 +7560,7 @@ static bool renderTabPreviews(SafariumApp& app, Renderer& renderer, const fs::pa
 void sendScrollKey(SafariumApp&, const InputEvent&, bool repeat);
 bool checkMacWheelDistances();
 bool dropTextInMacWebView(uintptr_t handle, const std::string& text, int x, int y);
+int exerciseMacToolbarDrag(SafariumApp& app, Renderer& renderer, const std::string& dirStr);
 
 static int exerciseNativeGestures(SafariumApp& app, Renderer& renderer, const fs::path& dir) {
     using namespace std::chrono_literals;
@@ -7685,6 +7686,8 @@ static int exerciseNativeGestures(SafariumApp& app, Renderer& renderer, const fs
             return fail("The active page's selection did not reach the address editor");
         return 0;
     }
+    if (const auto* mode = std::getenv("SAFARIUM_TEST_NATIVE_GESTURES"); mode && std::string_view(mode) == "toolbar-drag")
+        return exerciseMacToolbarDrag(app, renderer, dir.string());
     if (const auto* mode = std::getenv("SAFARIUM_TEST_NATIVE_GESTURES"); mode && std::string_view(mode) == "inline")
         return exerciseInlineMenu(app, dir, draw, until);
     if (const auto* mode = std::getenv("SAFARIUM_TEST_NATIVE_GESTURES"); mode && std::string_view(mode) == "passkeys")
@@ -13427,6 +13430,7 @@ int exerciseMacActivationClicks(SafariumApp& app, const std::string& url);
 int exerciseMacContextMenu(SafariumApp& app, const std::string& url);
 int exerciseMacSidebarSync(SafariumApp& app, const std::string& darkPageUrl, const std::string& dumpDir);
 int exerciseMacWindowOpacity(SafariumApp& app, const std::string& lightPageUrl, const std::string& darkPageUrl, const std::string& dumpDir);
+int exerciseMacFullscreenInteraction(SafariumApp& app);
 
 #ifdef __APPLE__
 static int exerciseMacForceLookUpCaret(SafariumApp& app, const fs::path& dir, Renderer& renderer) {
@@ -13817,6 +13821,12 @@ int main(int argc, char** argv) {
                 "<div class='card'>Second dark content card below fold</div></body></html>";
             const char* dumpEnv = std::getenv("SAFARIUM_WINDOW_OPACITY_DUMP_DIR");
             result = exerciseMacWindowOpacity(app, "file://" + richPage.string(), "file://" + darkPage.string(), dumpEnv ? dumpEnv : "");
+            engine.shutdown();
+            fs::remove_all(dir);
+            return result;
+        }
+        if (std::getenv("SAFARIUM_TEST_FULLSCREEN_INTERACTION")) {
+            result = exerciseMacFullscreenInteraction(app);
             engine.shutdown();
             fs::remove_all(dir);
             return result;
