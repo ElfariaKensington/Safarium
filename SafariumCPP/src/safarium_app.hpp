@@ -289,6 +289,7 @@ struct RecentlyClosedEntry {
 class SafariumApp;
 #ifdef __APPLE__
 struct MacWindowPlacement;
+struct MacWindowOcclusion;
 #endif
 class MenuDismissal;
 class WelcomeScreen;
@@ -593,8 +594,12 @@ private:
     uintptr_t tabWindowHandle_ = 0;
 #ifdef __APPLE__
     std::shared_ptr<MacWindowPlacement> windowPlacement_;
+    std::shared_ptr<MacWindowOcclusion> windowOcclusion_;
+    bool windowOccluded_ = false;
     std::string normalWindowFrame_;
     void trackWindowPlacement();
+    void trackWindowOcclusion();
+    void setWindowOccluded(bool occluded);
     void savePrimaryFrame() const;
 #endif
     bool closeAfterTabDrop_ = false;

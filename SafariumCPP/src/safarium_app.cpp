@@ -804,11 +804,35 @@ void SafariumApp::trackWindowPlacement() {
         }
     });
 }
+
+void SafariumApp::trackWindowOcclusion() {
+    if (windowOcclusion_ || !tabWindowHandle_ || !profile_->nativeLifecycle ||
+        auxiliaryWindow_ != AuxiliaryWindow::None || profile_->terminating) return;
+    if (const char* noOcc = std::getenv("SAFARIUM_DISABLE_OCCLUSION_THROTTLING");
+        noOcc && *noOcc && *noOcc != '0') return;
+    windowOcclusion_ = trackMacWindowOcclusion(tabWindowHandle_, [this](bool occluded) {
+        if (!profile_ || profile_->terminating) return;
+        setWindowOccluded(occluded);
+    });
+}
+
+void SafariumApp::setWindowOccluded(bool occluded) {
+    windowOccluded_ = occluded;
+    const bool suppress = occluded && !isPictureInPictureActive() && !webFullscreen_;
+    for (int i = 0; i < int(webTabs_.size()); ++i) {
+        if (webTabs_[i].tab) webTabs_[i].tab->setHostWindowOccluded(suppress);
+    }
+    setMacNativeWindowOccluded(tabWindowHandle_, suppress);
+    if (suppress) syncMacNativeCaret(tabWindowHandle_, {});
+    if (!suppress) wakeDisplay();
+}
 #endif
 
 SafariumApp::~SafariumApp() {
 #ifdef __APPLE__
+    syncMacNativeCaret(tabWindowHandle_, {});
     windowPlacement_.reset();
+    windowOcclusion_.reset();
 #endif
     clearHoveredDropTarget(false);
     if (profile_) {
@@ -2189,6 +2213,9 @@ void SafariumApp::setupToolbar() {
                 auto& selSlot = webTabs_[bar_.selected];
                 const bool canSwapLive = prevHadUnderlayPunchout_ && selSlot.tab &&
                     selSlot.tab->hasEverBeenActivated();
+#ifdef __APPLE__
+                if (selSlot.tab) selSlot.tab->setHostWindowOccluded(windowOccluded_ && !isPictureInPictureActive() && !webFullscreen_);
+#endif
                 if (selSlot.tab) selSlot.tab->setTabActive(true);
                 selSlot.lastActive = notificationTime();
                 if (selSlot.tab && selSlot.tab->hasNativeChildView() && !selSlot.frame && !selSlot.failure.error()) {
@@ -3721,6 +3748,9 @@ void SafariumApp::handlePipEvent(uint64_t tabSlotId, const std::string& type, co
             fullscreenHost_->requestUserExit(webTabs_[idx].tab.get());
         }
         pipTabSlotId_ = tabSlotId;
+#ifdef __APPLE__
+        if (windowOccluded_) setWindowOccluded(windowOccluded_);
+#endif
         stopPipTaintedMirror();
         webTabs_[idx].hasPlayableVideo = true;
         webTabs_[idx].tab->setPictureInPictureActive(true);
@@ -3783,6 +3813,9 @@ void SafariumApp::closePictureInPicture(bool pauseVideo, bool notifyPage, bool f
     stopPipTaintedMirror();
     const uint64_t sid = pipTabSlotId_;
     pipTabSlotId_ = 0;
+#ifdef __APPLE__
+    if (windowOccluded_) setWindowOccluded(windowOccluded_);
+#endif
     const int idx = sid ? findTabIndexBySlotId(sid) : -1;
     if (idx >= 0 && idx < int(webTabs_.size()) && webTabs_[idx].tab) {
         if (notifyPage) webTabs_[idx].tab->exitPictureInPicture(pauseVideo);
@@ -3867,6 +3900,9 @@ void SafariumApp::setWebFullscreen(bool fs) {
     }
 #endif
     webFullscreen_ = fs;
+#ifdef __APPLE__
+    if (windowOccluded_) setWindowOccluded(windowOccluded_);
+#endif
     if (!fs && old >= 0 && old < int(webTabs_.size())) {
         webTabs_[old].lastResizeW = 0;
         webTabs_[old].lastResizeH = 0;
@@ -5927,7 +5963,7 @@ WebTabCallbacks SafariumApp::callbacksForTab(uint64_t sid) {
                 slot.tab->requestBackgroundSnapshot();
                 wakeDisplay();
             } else if (nativeLiveBypass) {
-                if (!settlingOrigin)
+                if (!settlingOrigin && !slot.frame)
                     slot.pendingSettleSnapshotAt = std::chrono::steady_clock::now() + std::chrono::milliseconds(180);
                 if (boundaryChanged) wakeDisplay();
             }
@@ -6279,6 +6315,10 @@ void SafariumApp::ensureWebTabFor(int index, const std::string& url, bool browse
                 cbs.initialLinkReferrer = mediaLinkReferrer(webTabs_[parent].url, url);
         }
         slot.tab = WebEngine::shared().createTab(url, w, h, webDeviceScale(), std::move(cbs));
+#ifdef __APPLE__
+        if (slot.tab && windowOccluded_ && !isPictureInPictureActive() && !webFullscreen_)
+            slot.tab->setHostWindowOccluded(true);
+#endif
         slot.privateExtensionHostId = slot.tab ? wantedExtHost : std::string{};
         slot.url = url;
         slot.bgSnapshotDueAt = 0.0;
@@ -10387,6 +10427,7 @@ void SafariumApp::tick(float dt) {
     }
 #ifdef __APPLE__
     trackWindowPlacement();
+    trackWindowOcclusion();
     if (selectionPress_ && std::chrono::steady_clock::now() >= selectionPress_->ready) {
         const auto press = *selectionPress_;
         selectionPress_.reset();
@@ -11597,6 +11638,7 @@ void SafariumApp::onInput(const InputEvent& raw) {
         ensureOwnTabWindowHandle();
 #ifdef __APPLE__
         trackWindowPlacement();
+        trackWindowOcclusion();
 #elif !defined(_WIN32)
         if (tabWindowHandle_ == 0 && auxiliaryWindow_ == AuxiliaryWindow::None && ev.type == E::FocusGained) {
             if (const auto window = focusedTabWindow(); window != 0 && !tabWindowHandleOwnedByOther(window))
@@ -16899,7 +16941,10 @@ void SafariumApp::buildDrawList(DrawList& out, Renderer& renderer) {
     std::optional<Vec4> webChromeColor;
     if (webFullscreen_ && !activeTabIsStartPage() && !activeTabIsHistoryPage()) {
 #ifdef __APPLE__
-        if (tabWindowHandle_ != 0) hideMacNativeToolbarBackdrop(tabWindowHandle_);
+        if (tabWindowHandle_ != 0) {
+            hideMacNativeToolbarBackdrop(tabWindowHandle_);
+            syncMacNativeCaret(tabWindowHandle_, {});
+        }
 #endif
         bar_.dismissTabPreview();
         drawWebView(ctx, out, webChromeColor);
@@ -17299,6 +17344,21 @@ void SafariumApp::buildDrawList(DrawList& out, Renderer& renderer) {
     if (bar_.favoritesBarVisible) drawFavoritesBar(toolbarCtx, out, renderer);
     const auto firstControl = out.glassMain.size();
     customizeSheet_.prepareToolbar(bar_, toolbarExtIDs_);
+#ifdef __APPLE__
+    bar_.allowNativeCaret = profile_ && profile_->nativeLifecycle && !windowOccluded_ &&
+        !tabOverviewOpen_ && !overviewAnimating_ && !welcome_ && !webFullscreen_ &&
+        !bar_.customizing && !bar_.hasActiveAnimation() && !bar_.menuOpen() &&
+        !bar_.downloads.isOpen() && !settingsSheet_.isOpen() && !privacySheet_.isOpen() &&
+        !clearHistorySheet_.isOpen() && !fileDialogSheet_.isOpen() && !favoriteSheet_.isOpen() &&
+        !describeSheet_.isOpen() && !describedEditorSheet_.isOpen() && !notifyPanel_.isOpen() &&
+        !websiteData_.isOpen() && !editPopoverOpen_ && !websiteSettingsOpen_ &&
+        !privacyPopoverOpen_ && activeExtensionPopoverIdx_ < 0 && !privateLocked_ &&
+        !historyMenu_.isOpen() && !webContextMenu_.isOpen() && !shareMenu_.isOpen() &&
+        !sidebarMenu_.isOpen() && !favoritesMenu_.isOpen() && !addExtensionsMenu_.isOpen() &&
+        !startMenu_.isOpen();
+#else
+    bar_.allowNativeCaret = false;
+#endif
     bar_.draw(toolbarCtx, out, renderer, &sidebarCtx, ctx.darkMode);
     if (lightGlass > 0)
         for (size_t i = firstControl; i < out.glassMain.size(); ++i)
@@ -17314,6 +17374,9 @@ void SafariumApp::buildDrawList(DrawList& out, Renderer& renderer) {
         welcome_->draw(welcomeContext, out, &renderer);
         drawFileDialogSheet(ctx, out, tc);
         finishMenus();
+#ifdef __APPLE__
+        syncMacNativeCaret(tabWindowHandle_, {});
+#endif
         updateDisplayIdleState();
         return;
     }
@@ -17412,6 +17475,18 @@ void SafariumApp::buildDrawList(DrawList& out, Renderer& renderer) {
                 glass.pointerX = glass.pointerY = 0.f;
         }
     }
+#ifdef __APPLE__
+    {
+        const auto& nc = bar_.nativeCaret();
+        MacNativeCaretState mc;
+        mc.visible = nc.visible;
+        mc.x = nc.x; mc.y = nc.y; mc.w = nc.w; mc.h = nc.h;
+        mc.clipX = nc.clipX; mc.clipY = nc.clipY; mc.clipW = nc.clipW; mc.clipH = nc.clipH;
+        mc.r = nc.r; mc.g = nc.g; mc.b = nc.b; mc.a = nc.a;
+        mc.editStamp = nc.editStamp;
+        syncMacNativeCaret(tabWindowHandle_, mc);
+    }
+#endif
     updateDisplayIdleState();
 }
 

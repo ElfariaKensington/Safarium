@@ -331,6 +331,7 @@ public:
     virtual void setAudioMuted(bool muted) = 0;
     virtual bool isAudioMuted() const = 0;
     virtual void setTabActive(bool active) { (void)active; }
+    virtual void setHostWindowOccluded(bool occluded) { (void)occluded; }
     virtual bool hasEverBeenActivated() const { return true; }
     virtual bool isBrowserReady() const { return true; }
     virtual void requestBackgroundSnapshot() {}

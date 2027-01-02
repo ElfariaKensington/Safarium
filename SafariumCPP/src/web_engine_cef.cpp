@@ -952,14 +952,31 @@ public:
             command_line->AppendSwitch("disable-breakpad");
             command_line->AppendSwitch("disable-metrics");
             command_line->AppendSwitch("disable-metrics-reporting");
-            command_line->AppendSwitch("disable-backgrounding-occluded-windows");
+            command_line->AppendSwitch("disable-stack-profiler");
+            if (const char* noOcc = std::getenv("SAFARIUM_DISABLE_OCCLUSION_THROTTLING"); noOcc && *noOcc && *noOcc != '0')
+                command_line->AppendSwitch("disable-backgrounding-occluded-windows");
             command_line->AppendSwitch("site-per-process");
             // Share renderer processes across same-site tabs while keeping strict
             // cross-site isolation (site-per-process) and profile/private boundaries.
             command_line->AppendSwitch("process-per-site");
             command_line->AppendSwitchWithValue("autoplay-policy", "no-user-gesture-required");
-            command_line->AppendSwitchWithValue("enable-features", "ThirdPartyStoragePartitioning,PartitionedCookies,ProcessPerSiteUpToMainFrameThreshold,MainFrameProcessReuseAllowDevToolsAttached,MainFrameProcessReuseAllowIPAndLocalhost,MemoryPurgeInBackground,CompressParkableStrings,UseZstdForParkableStrings,V8CompileHints");
-            command_line->AppendSwitchWithValue("disable-features", "PrivacySandboxAdsAPIsOverride,BrowsingTopics,InterestGroupStorage,Fledge,AttributionReportingCrossAppWeb,ConversionMeasurement,OptimizationHints,OptimizationGuideModelDownloading,InterestFeedContentSuggestions,FedCm,EnableHangWatcher,MediaRouter,BackgroundTracing,MetricsReporting");
+            auto appendFeatures = [&](const char* sw, std::string_view defaults) {
+                std::string merged(defaults);
+                if (command_line->HasSwitch(sw)) {
+                    const std::string existing = command_line->GetSwitchValue(sw).ToString();
+                    if (!existing.empty()) {
+                        merged.push_back(',');
+                        merged.append(existing);
+                    }
+                }
+                command_line->AppendSwitchWithValue(sw, merged);
+            };
+            std::string enableFeatures = "ThirdPartyStoragePartitioning,PartitionedCookies,ProcessPerSiteUpToMainFrameThreshold,MainFrameProcessReuseAllowDevToolsAttached,MainFrameProcessReuseAllowIPAndLocalhost,MemoryPurgeInBackground,CompressParkableStrings,UseZstdForParkableStrings,V8CompileHints";
+#ifdef __APPLE__
+            enableFeatures += ",CADisplayLinkInGpu,CADisplayLinkInBrowser,TimerSlackMac,AlignWakeUps,IntensiveWakeUpThrottling,NotifyCompositorOfWindowOcclusionOnMacOs,ThrottleMainFrameTo60Hz,ThrottleOffscreenCanvasTo60Hz,VSyncAlignedPresentation,VSyncAlignedPresentationForScrolling,ThrottleRepeatedNoDamageFrames,ThrottleUnimportantFrameRate,ThrottleUnimportantFrameTimers,ConditionallySkipGpuChannelFlush,DeferredOverlayRelease,BusyLoopLessWhenCompositorGesture";
+#endif
+            appendFeatures("enable-features", enableFeatures);
+            appendFeatures("disable-features", "PrivacySandboxAdsAPIsOverride,BrowsingTopics,InterestGroupStorage,Fledge,AttributionReportingCrossAppWeb,ConversionMeasurement,OptimizationHints,OptimizationGuideModelDownloading,InterestFeedContentSuggestions,FedCm,EnableHangWatcher,MediaRouter,BackgroundTracing,MetricsReporting");
             command_line->AppendSwitchWithValue("enable-blink-features", "CSSVideoDynamicRangeMediaQueries");
             command_line->AppendSwitchWithValue("disable-blink-features", "FedCm,WebShare,DocumentPictureInPictureAPI");
             // Load persisted MV3 extensions so chrome-extension://<id>/ popups get full chrome.* APIs
@@ -1938,6 +1955,18 @@ public:
             std::lock_guard<std::mutex> lk(mu_);
             hasMeaningful = hasCapturedBackgroundFrame_;
         }
+        if (hasMeaningful && macSupportsNativeTopContentInset()) {
+            if (layerTreeBurstWindowStart_.time_since_epoch().count() == 0 ||
+                (now - layerTreeBurstWindowStart_) >= std::chrono::milliseconds(500)) {
+                layerTreeBurstWindowStart_ = now;
+                layerTreeBurstCount_ = 1;
+            } else if (++layerTreeBurstCount_ >= 12) {
+                layerTreeBurstPaused_ = true;
+                layerTreeBurstCount_ = 0;
+                syncLayerTree(browser);
+                return;
+            }
+        }
         const bool afterQuiet = lastPaintEventAt_.time_since_epoch().count() == 0 ||
             (now - lastPaintEventAt_) >= std::chrono::milliseconds(600);
         const bool inSettleWindow = !hasMeaningful || afterQuiet ||
@@ -2188,10 +2217,21 @@ public:
     // when the toolbar cannot see the moving pixels. Stop that work at the
     // source. Header changes arrive independently from the renderer helper.
     void syncLayerTree(CefRefPtr<CefBrowser> browser) {
-        const bool enable = watchNativePaints_ && !pinchInteractionActive_.load() && !stickyHeaderSnapshotSettled_;
+        const bool burstPaused = macSupportsNativeTopContentInset() && layerTreeBurstPaused_;
+        const bool enable = watchNativePaints_ && !pinchInteractionActive_.load() &&
+                            !stickyHeaderSnapshotSettled_ && !burstPaused;
         if (enable == layerTreeEnabled_ || !browser || !browser->GetHost()) return;
         layerTreeEnabled_ = enable;
         browser->GetHost()->ExecuteDevToolsMethod(0, enable ? "LayerTree.enable" : "LayerTree.disable", nullptr);
+    }
+
+    void resumeLayerTreeForInteraction() {
+        if (!nativeContainer_) return;
+        layerTreeBurstCount_ = 0;
+        layerTreeBurstWindowStart_ = {};
+        if (std::exchange(layerTreeBurstPaused_, false)) {
+            syncLayerTree(browser());
+        }
     }
 
     void watchNativePaints(CefRefPtr<CefBrowser> browser, bool active) {
@@ -2234,6 +2274,10 @@ public:
     // A native child paints directly to its window. LoadEnd can precede its
     // first useful paint, leaving the swipe preview blank until another capture.
     void scheduleNativePageSnapshot(unsigned attempt = 0) {
+        if (attempt == 0) {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (hasCapturedBackgroundFrame_) return;
+        }
         static constexpr int delaysMs[] = {40, 120, 200, 360};
         const auto revision = nativePageRevision_;
         CefRefPtr<SafariumCefClient> self(this);
@@ -2241,9 +2285,9 @@ public:
                        dispatch_get_main_queue(), ^{
             if (self->detached_.load() || !self->nativeContainer_ ||
                 self->nativePageRevision_ != revision) return;
-            if (attempt > 0) {
+            {
                 std::lock_guard<std::mutex> lk(self->mu_);
-                if (!self->tabActive_ || self->hasCapturedBackgroundFrame_) return;
+                if ((attempt > 0 && !self->tabActive_) || self->hasCapturedBackgroundFrame_) return;
             }
             self->requestNativeBackdropSnapshot();
             if (attempt + 1 < std::size(delaysMs)) self->scheduleNativePageSnapshot(attempt + 1);
@@ -2622,6 +2666,11 @@ public:
         // Chromium to serialize every compositor transform in the meantime.
         // Keep the document paint identity so resuming does not invent a paint.
         awaitingPaintBaseline_ = !active && watchNativePaints_ && nativeContainer_;
+        if (!active) {
+            layerTreeBurstPaused_ = false;
+            layerTreeBurstCount_ = 0;
+            layerTreeBurstWindowStart_ = {};
+        }
         if (watchNativePaints_ && nativeContainer_) syncLayerTree(browser());
 #endif
     }
@@ -3108,7 +3157,16 @@ public:
                 }
             }
             if (!active) browser->GetHost()->SetFocus(false);
-            browser->GetHost()->WasHidden(!active);
+            bool occluded = false;
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                occluded = hostWindowOccluded_ && !pipActive_
+#if defined(__APPLE__)
+                    && !nativeFullscreen_
+#endif
+                ;
+            }
+            browser->GetHost()->WasHidden(!active || occluded);
             if (uMuted || (!active && !everActive)) browser->GetHost()->SetAudioMuted(true);
             pushBackgroundMediaGate(browser);
         }
@@ -3620,7 +3678,10 @@ public:
 #if defined(__APPLE__)
             if (fullWidthOpaque) opaqueHeaderSince_ = std::chrono::steady_clock::now();
             else opaqueHeaderSince_.reset();
-            if (std::exchange(stickyHeaderSnapshotSettled_, false)) {
+            if (std::exchange(stickyHeaderSnapshotSettled_, false) ||
+                std::exchange(layerTreeBurstPaused_, false)) {
+                layerTreeBurstCount_ = 0;
+                layerTreeBurstWindowStart_ = {};
                 documentLayer_.clear();
                 syncLayerTree(browser);
             }
@@ -4593,12 +4654,16 @@ public:
 #endif
         if (!isPrimaryMainFrame(browser, frame)) return;
 #if defined(__APPLE__)
+        boostMacAdaptiveVsync(1200);
         {
             std::lock_guard<std::mutex> lk(mu_);
             ++nativePageRevision_;
             lastViewport_ = {};
             opaqueHeaderSince_.reset();
             stickyHeaderSnapshotSettled_ = false;
+            layerTreeBurstPaused_ = false;
+            layerTreeBurstCount_ = 0;
+            layerTreeBurstWindowStart_ = {};
             nativeReloadBoundary_ = nativeContainer_ &&
                 (transition_type & (TT_SOURCE_MASK | TT_FORWARD_BACK_FLAG)) == TT_RELOAD;
             // A queued paint of the departing page must not count as the
@@ -5534,7 +5599,12 @@ private:
                     autoMutedForBackgroundLoad_ = false;
                     shouldUnmuteAuto = !userMuted_;
                 }
-                shouldUnhide = true;
+                shouldUnhide = !(hostWindowOccluded_ && !pipActive_
+#if defined(__APPLE__)
+                    && !nativeFullscreen_
+#endif
+                );
+                shouldHide = !shouldUnhide && !frameObserver_ && !pipActive_;
             } else {
                 tabActive_ = false;
                 shouldHide = !frameObserver_ && !pipActive_;
@@ -5549,6 +5619,9 @@ private:
             if (active) {
                 lastPaintBurstAt_ = std::chrono::steady_clock::now();
                 steadyPaintCooldownMs_ = 1500;
+                layerTreeBurstPaused_ = false;
+                layerTreeBurstCount_ = 0;
+                layerTreeBurstWindowStart_ = {};
             }
             watchNativePaints(b, active);
 #endif
@@ -5608,6 +5681,38 @@ private:
 #endif
     }
 
+    void setHostWindowOccluded(bool occluded) {
+        CefRefPtr<CefBrowser> b;
+        bool shouldHide = false;
+        bool shouldUnhide = false;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (hostWindowOccluded_ == occluded) return;
+            hostWindowOccluded_ = occluded;
+            b = browser_;
+            if (!tabActive_ || frameObserver_ || pipActive_
+#if defined(__APPLE__)
+                || nativeFullscreen_
+#endif
+            ) {
+                return;
+            }
+            if (occluded) {
+                shouldHide = true;
+            } else {
+                shouldUnhide = true;
+            }
+        }
+        if (b && b->GetHost()) {
+            if (shouldHide) {
+                b->GetHost()->WasHidden(true);
+            } else if (shouldUnhide) {
+                b->GetHost()->WasHidden(false);
+                b->GetHost()->Invalidate(PET_VIEW);
+            }
+        }
+    }
+
     void setAudioMuted(bool muted) {
         CefRefPtr<CefBrowser> b;
         {
@@ -5636,7 +5741,12 @@ private:
             pipActive_ = active;
             b = browser_;
             if (active) {
-                shouldUnhide = true;
+                shouldUnhide = !(hostWindowOccluded_ && !pipActive_
+#if defined(__APPLE__)
+                    && !nativeFullscreen_
+#endif
+                );
+                shouldHide = !shouldUnhide && !frameObserver_ && !pipActive_;
             } else if (!tabActive_ && !frameObserver_) {
                 shouldHide = true;
             }
@@ -5768,6 +5878,7 @@ private:
     std::string pendingUrl_;
     bool darkMode_ = false;
     bool tabActive_ = true;
+    bool hostWindowOccluded_ = false;
     std::chrono::steady_clock::time_point nextDisplayCheck_{};
     bool hasEverBeenActivated_ = true;
     bool autoMutedForBackgroundLoad_ = false;
@@ -5840,6 +5951,9 @@ private:
     bool layerTreeEnabled_ = false;
     std::optional<std::chrono::steady_clock::time_point> opaqueHeaderSince_;
     bool stickyHeaderSnapshotSettled_ = false;
+    bool layerTreeBurstPaused_ = false;
+    int layerTreeBurstCount_ = 0;
+    std::chrono::steady_clock::time_point layerTreeBurstWindowStart_{};
     std::atomic<bool> liveBackdropStreaming_{false};
     std::atomic<uint64_t> frameReleaseGen_{0};
     std::chrono::steady_clock::time_point lastPaintBurstAt_{std::chrono::steady_clock::now()};
@@ -6413,6 +6527,9 @@ public:
                 else if (btn == MBT_RIGHT) ev.modifiers |= EVENTFLAG_RIGHT_MOUSE_BUTTON;
             }
             b->GetHost()->SendMouseClickEvent(ev, btn, mouseUp, std::max(1, clickCount));
+#if defined(__APPLE__)
+            if (!mouseUp) client_->resumeLayerTreeForInteraction();
+#endif
         }
     }
 
@@ -6441,6 +6558,9 @@ public:
                 return;
             }
             wheelPending_ = true;
+#endif
+#if defined(__APPLE__)
+            boostMacAdaptiveVsync(750);
 #endif
             b->GetHost()->SendMouseWheelEvent(ev, deltaX, deltaY);
         }
@@ -6483,6 +6603,9 @@ public:
                 break;
             case Phase::Began:
             case Phase::Changed:
+#if defined(__APPLE__)
+                boostMacAdaptiveVsync(750);
+#endif
                 wheel.phase = phase == Phase::Began || !directScroll_
                     ? CEF_WHEEL_PHASE_BEGAN : CEF_WHEEL_PHASE_CHANGED;
                 directScroll_ = true;
@@ -6539,6 +6662,9 @@ public:
     void sendKeyEvent(int keyCode, uint32_t charCode, bool isDown, uint32_t modifiers, int nativeKeyCode = 0) override {
         if (auto b = client_->browser()) {
 #if defined(__APPLE__)
+            if (isDown && keyCode >= 0x20 && keyCode <= 0x28) {
+                boostMacAdaptiveVsync(750);
+            }
             if (hasNativeChildView() && b->GetHost()) {
                 CefKeyboardInputEvent kev;
                 if (buildMacCefKeyboardEvent(keyCode, charCode, modifiers, nativeKeyCode, isDown, &kev)) {
@@ -6559,6 +6685,9 @@ public:
             ev.unmodified_character = static_cast<char16_t>(charCode);
             ev.modifiers = modifiers;
             b->GetHost()->SendKeyEvent(ev);
+#if defined(__APPLE__)
+            if (ev.type != KEYEVENT_KEYUP) client_->resumeLayerTreeForInteraction();
+#endif
         }
     }
 
@@ -6650,6 +6779,9 @@ public:
             ev.unmodified_character = static_cast<char16_t>(charCode);
             ev.modifiers = modifiers;
             b->GetHost()->SendKeyEvent(ev);
+#if defined(__APPLE__)
+            if (ev.type != KEYEVENT_KEYUP) client_->resumeLayerTreeForInteraction();
+#endif
         }
     }
 
@@ -6895,6 +7027,10 @@ public:
 
     void setTabActive(bool active) override {
         client_->setTabActive(active);
+    }
+
+    void setHostWindowOccluded(bool occluded) override {
+        client_->setHostWindowOccluded(occluded);
     }
 
     bool hasEverBeenActivated() const override {
@@ -7412,6 +7548,9 @@ bool WebEngine::initialize(int argc, char** argv, void* sandbox,
     std::filesystem::create_directories(profileDir, ec);
     if (!site_storage::resume(profileDir))
         std::fprintf(stderr, "[SafariumCPP] Site storage removal is pending. Close other windows and restart to retry.\n");
+#if defined(__APPLE__)
+    initMacAdaptiveVsyncBridge(profileDir.string());
+#endif
 
     CefString(&settings.root_cache_path) = profileDir.native();
     CefString(&settings.cache_path) = profileDir.native();
@@ -7505,6 +7644,9 @@ void WebEngine::shutdown() {
     extensionAdmin = nullptr;
 #endif
     CefShutdown();
+#if defined(__APPLE__)
+    shutdownMacAdaptiveVsyncBridge();
+#endif
     if (!engineConfig().retiredProfiles.empty() && !ProfileStore().finishPendingDeletions())
         std::fprintf(stderr, "[SafariumCPP] Profile removal is pending. Restart to retry.\n");
 #ifdef _WIN32

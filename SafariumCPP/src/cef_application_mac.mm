@@ -12,12 +12,17 @@
 #if defined(__aarch64__)
 #include <arm_neon.h>
 #endif
+#include <atomic>
 #include <cmath>
 #include <cstdlib>
 #include <dlfcn.h>
+#include <fcntl.h>
 #import <objc/message.h>
 #include <mutex>
 #include <string>
+#include <sys/mman.h>
+#include <time.h>
+#include <unistd.h>
 #include <vector>
 #include "cef_surface_mac.hpp"
 #include "thumbnail_filter.hpp"
@@ -195,6 +200,39 @@ static void sxApplyNativeTopInsetRecursive(NSView* root, CGFloat inset) {
 
 // Persistent, non-interactive sibling of the web underlay. The compositor
 // resamples the page even when Safarium has no toolbar frames to submit.
+@interface SXNativeCaretOverlayView : NSView
+@property (nonatomic, retain) CALayer* caretLayer;
+@property (nonatomic, assign) float lastEditStamp;
+@property (nonatomic, assign) BOOL wasVisible;
+@end
+
+@implementation SXNativeCaretOverlayView
+- (instancetype)initWithFrame:(NSRect)frameRect {
+    self = [super initWithFrame:frameRect];
+    if (self) {
+        self.wantsLayer = YES;
+        self.layer.masksToBounds = YES;
+        _caretLayer = [[CALayer layer] retain];
+        _caretLayer.cornerRadius = 1.0;
+        _caretLayer.anchorPoint = CGPointMake(0.0, 0.0);
+        [self.layer addSublayer:_caretLayer];
+        _lastEditStamp = -1.0f;
+        _wasVisible = NO;
+        self.hidden = YES;
+    }
+    return self;
+}
+- (void)dealloc {
+    [_caretLayer release];
+    [super dealloc];
+}
+- (BOOL)isFlipped { return YES; }
+- (NSView*)hitTest:(NSPoint)point {
+    (void)point;
+    return nil;
+}
+@end
+
 @interface SXTabPreviewGlassView : SXNativePassthroughView
 @property (nonatomic, retain) NSView* lightMaterial;
 @property (nonatomic, retain) NSView* darkMaterial;
@@ -902,6 +940,7 @@ static CGImageRef sxMakeBlurMaskImage(double h, double solidEnd, double fadeEnd)
 @end
 
 @interface SXNativeWebUnderlayView : NSView
+@property (nonatomic) BOOL windowOccluded;
 @end
 
 @implementation SXNativeWebUnderlayView
@@ -948,12 +987,126 @@ BOOL sxWindowMakeFirstResponder(id self, SEL selector, NSResponder* responder) {
 
 namespace safarium {
 namespace {
+struct MacAdaptiveVsyncShm {
+    std::atomic<uint64_t> boostUntilNs;
+};
+
+static std::mutex gAdaptiveVsyncMu;
+static MacAdaptiveVsyncShm* gAdaptiveVsyncShm = nullptr;
+static std::string gAdaptiveVsyncShmPath;
+static CFStringRef gAdaptiveVsyncNotifyName = nullptr;
+static std::atomic<uint64_t> gAdaptiveVsyncLastNotifyNs{0};
+static std::atomic<bool> gAdaptiveVsyncReady{false};
+} // namespace
+
+void initMacAdaptiveVsyncBridge(const std::string& profileDir) {
+    if (const char* disabled = std::getenv("SAFARIUM_DISABLE_ADAPTIVE_VSYNC");
+        disabled && *disabled && *disabled != '0') {
+        return;
+    }
+    if (profileDir.empty()) return;
+    std::lock_guard<std::mutex> lock(gAdaptiveVsyncMu);
+    if (gAdaptiveVsyncShm) return;
+    std::string path = profileDir;
+    if (path.back() != '/') path.push_back('/');
+    path += "vsync-boost-" + std::to_string(static_cast<unsigned long>(getpid())) + ".shm";
+    const int fd = open(path.c_str(), O_CREAT | O_RDWR, 0600);
+    if (fd < 0) return;
+    if (ftruncate(fd, 64) != 0) {
+        close(fd);
+        unlink(path.c_str());
+        return;
+    }
+    void* mem = mmap(nullptr, 64, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    close(fd);
+    if (mem == MAP_FAILED) {
+        unlink(path.c_str());
+        return;
+    }
+    auto* shm = new (mem) MacAdaptiveVsyncShm();
+    shm->boostUntilNs.store(0, std::memory_order_release);
+    std::string notifyStr = "com.safarium.vsync." + std::to_string(static_cast<unsigned long>(getpid()));
+    CFStringRef cfNotify = CFStringCreateWithCString(kCFAllocatorDefault, notifyStr.c_str(), kCFStringEncodingUTF8);
+    if (!cfNotify) {
+        munmap(mem, 64);
+        unlink(path.c_str());
+        return;
+    }
+    gAdaptiveVsyncShm = shm;
+    gAdaptiveVsyncShmPath = std::move(path);
+    gAdaptiveVsyncNotifyName = cfNotify;
+    gAdaptiveVsyncLastNotifyNs.store(0, std::memory_order_relaxed);
+    gAdaptiveVsyncReady.store(true, std::memory_order_release);
+    setenv("SAFARIUM_VSYNC_SHM", gAdaptiveVsyncShmPath.c_str(), 1);
+    setenv("SAFARIUM_VSYNC_NOTIFY", notifyStr.c_str(), 1);
+}
+
+void boostMacAdaptiveVsync(uint64_t durationMs) {
+    if (!gAdaptiveVsyncReady.load(std::memory_order_acquire)) return;
+    MacAdaptiveVsyncShm* shm = gAdaptiveVsyncShm;
+    CFStringRef notifyName = gAdaptiveVsyncNotifyName;
+    if (!shm || !notifyName) return;
+    const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    const uint64_t target = now + durationMs * 1000000ULL;
+    uint64_t prev = shm->boostUntilNs.load(std::memory_order_relaxed);
+    while (prev < target && !shm->boostUntilNs.compare_exchange_weak(
+               prev, target, std::memory_order_release, std::memory_order_relaxed)) {}
+    const uint64_t lastNotify = gAdaptiveVsyncLastNotifyNs.load(std::memory_order_relaxed);
+    const bool transitioning = (prev <= now);
+    if (transitioning || now >= lastNotify + 250000000ULL) {
+        gAdaptiveVsyncLastNotifyNs.store(now, std::memory_order_relaxed);
+        CFNotificationCenterPostNotification(
+            CFNotificationCenterGetDarwinNotifyCenter(), notifyName, nullptr, nullptr, true);
+    }
+}
+
+void shutdownMacAdaptiveVsyncBridge() {
+    std::lock_guard<std::mutex> lock(gAdaptiveVsyncMu);
+    gAdaptiveVsyncReady.store(false, std::memory_order_release);
+    if (gAdaptiveVsyncShm) {
+        munmap(gAdaptiveVsyncShm, 64);
+        gAdaptiveVsyncShm = nullptr;
+    }
+    if (!gAdaptiveVsyncShmPath.empty()) {
+        unlink(gAdaptiveVsyncShmPath.c_str());
+        gAdaptiveVsyncShmPath.clear();
+    }
+    if (gAdaptiveVsyncNotifyName) {
+        CFRelease(gAdaptiveVsyncNotifyName);
+        gAdaptiveVsyncNotifyName = nullptr;
+    }
+}
+
+namespace {
 BOOL handlingSendEvent = NO;
 IMP originalSendEvent = nullptr;
 
 BOOL isHandlingSendEvent(id, SEL) { return handlingSendEvent; }
 void setHandlingSendEvent(id, SEL, BOOL value) { handlingSendEvent = value; }
 void sendEvent(id self, SEL selector, NSEvent* event) {
+    if (event) {
+        switch (event.type) {
+            case NSEventTypeScrollWheel:
+            case NSEventTypeMagnify:
+            case NSEventTypeSmartMagnify:
+            case NSEventTypeSwipe:
+            case NSEventTypeBeginGesture:
+            case NSEventTypeGesture:
+            case NSEventTypeLeftMouseDragged:
+                boostMacAdaptiveVsync(750);
+                break;
+            case NSEventTypeKeyDown: {
+                const unsigned short kc = event.keyCode;
+                if ((kc >= 123 && kc <= 126) || kc == 116 || kc == 121 ||
+                    kc == 115 || kc == 119 || kc == 49) {
+                    boostMacAdaptiveVsync(750);
+                }
+                break;
+            }
+            default:
+                break;
+        }
+    }
     BOOL previous = handlingSendEvent;
     handlingSendEvent = YES;
     @try {
@@ -2780,6 +2933,50 @@ void notifyMacNativeTabHidden(uintptr_t containerHandle) {
     else dispatch_async(dispatch_get_main_queue(), block);
 }
 
+void setMacNativeWindowOccluded(uintptr_t hostWindowNumber, bool occluded) {
+    if (!hostWindowNumber) return;
+    auto block = ^{
+        NSWindow* win = [NSApp windowWithWindowNumber:static_cast<NSInteger>(hostWindowNumber)];
+        if (!win || !win.contentView) return;
+        SXNativeWebUnderlayView* underlay = nil;
+        for (NSView* sub in win.contentView.subviews) {
+            if ([sub isKindOfClass:[SXNativeWebUnderlayView class]]) {
+                underlay = static_cast<SXNativeWebUnderlayView*>(sub);
+                break;
+            }
+        }
+        if (!underlay) return;
+        if (occluded) {
+            for (NSView* sub in underlay.subviews) {
+                if ([sub isKindOfClass:[SXNativeTabContainerView class]] &&
+                    static_cast<SXNativeTabContainerView*>(sub).hostedInFullscreen) {
+                    return;
+                }
+            }
+        }
+        underlay.windowOccluded = occluded ? YES : NO;
+        const BOOL wantHidden = occluded ? YES : NO;
+        if (underlay.isHidden != wantHidden) {
+            if (!wantHidden) {
+                bool anyVisibleChild = false;
+                for (NSView* sub in underlay.subviews) {
+                    if ([sub isKindOfClass:[SXNativeTabContainerView class]] && !sub.isHidden) {
+                        anyVisibleChild = true;
+                        break;
+                    }
+                }
+                if (!anyVisibleChild) return;
+            }
+            [CATransaction begin];
+            [CATransaction setDisableActions:YES];
+            underlay.hidden = wantHidden;
+            [CATransaction commit];
+        }
+    };
+    if ([NSThread isMainThread]) block();
+    else dispatch_async(dispatch_get_main_queue(), block);
+}
+
 void attachMacNativeTabContainerForInit(uintptr_t containerHandle, uintptr_t hostWindowNumber, int widthPt, int heightPt) {
     if (!containerHandle || !hostWindowNumber) return;
     SXNativeTabContainerView* container = reinterpret_cast<SXNativeTabContainerView*>(containerHandle);
@@ -2893,6 +3090,75 @@ void syncMacNativeToolbarBackdrop(uintptr_t hostWindowNumber, const MacToolbarBa
         return;
     }
     [view applyParams:params];
+}
+
+static SXNativeCaretOverlayView* ensureCaretOverlayForWindow(NSWindow* window, BOOL createIfMissing) {
+    if (!window || !window.contentView) return nil;
+    NSView* root = window.contentView;
+    for (NSView* sub in root.subviews) {
+        if ([sub isKindOfClass:[SXNativeCaretOverlayView class]])
+            return static_cast<SXNativeCaretOverlayView*>(sub);
+    }
+    if (!createIfMissing) return nil;
+    SXNativeCaretOverlayView* caretView = [[[SXNativeCaretOverlayView alloc] initWithFrame:NSZeroRect] autorelease];
+    NSView* metalSurface = nil;
+    for (NSView* sub in root.subviews) {
+        if ([NSStringFromClass([sub class]) containsString:@"MetalSurface"]) {
+            metalSurface = sub;
+            break;
+        }
+    }
+    if (metalSurface) {
+        [root addSubview:caretView positioned:NSWindowAbove relativeTo:metalSurface];
+    } else {
+        [root addSubview:caretView];
+    }
+    return caretView;
+}
+
+void syncMacNativeCaret(uintptr_t hostWindowNumber, const MacNativeCaretState& state) {
+    if (!hostWindowNumber) return;
+    NSWindow* win = [NSApp windowWithWindowNumber:static_cast<NSInteger>(hostWindowNumber)];
+    if (!win || !win.contentView) return;
+    const BOOL show = state.visible && state.w > 0.f && state.h > 0.f && state.clipW > 0.f && state.clipH > 0.f;
+    SXNativeCaretOverlayView* view = ensureCaretOverlayForWindow(win, show);
+    if (!view) return;
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    if (!show) {
+        if (!view.isHidden) view.hidden = YES;
+        if (view.wasVisible) {
+            [view.caretLayer removeAnimationForKey:@"blink"];
+            view.wasVisible = NO;
+        }
+        [CATransaction commit];
+        return;
+    }
+    NSView* root = win.contentView;
+    const CGFloat viewY = root.isFlipped ? state.clipY : (root.bounds.size.height - (state.clipY + state.clipH));
+    const NSRect clipFrame = NSMakeRect(state.clipX, viewY, state.clipW, state.clipH);
+    if (!NSEqualRects(view.frame, clipFrame)) view.frame = clipFrame;
+    const CGRect localRect = CGRectMake(state.x - state.clipX, state.y - state.clipY, state.w, state.h);
+    if (!CGRectEqualToRect(view.caretLayer.frame, localRect)) view.caretLayer.frame = localRect;
+    view.caretLayer.cornerRadius = 1.0;
+    view.caretLayer.backgroundColor = [NSColor colorWithSRGBRed:state.r green:state.g blue:state.b alpha:state.a].CGColor;
+    view.caretLayer.opacity = 1.0f;
+    if (view.isHidden) view.hidden = NO;
+    const BOOL restartBlink = !view.wasVisible || std::fabs(state.editStamp - view.lastEditStamp) > 1e-4f;
+    if (restartBlink) {
+        [view.caretLayer removeAnimationForKey:@"blink"];
+        CAKeyframeAnimation* blink = [CAKeyframeAnimation animationWithKeyPath:@"opacity"];
+        blink.values = @[@1.0, @0.0];
+        blink.keyTimes = @[@0.0, @0.55];
+        blink.duration = 1.0;
+        blink.calculationMode = kCAAnimationDiscrete;
+        blink.repeatCount = HUGE_VALF;
+        blink.removedOnCompletion = NO;
+        [view.caretLayer addAnimation:blink forKey:@"blink"];
+        view.lastEditStamp = state.editStamp;
+        view.wasVisible = YES;
+    }
+    [CATransaction commit];
 }
 
 void hideMacNativeToolbarBackdrop(uintptr_t hostWindowNumber) {
@@ -3028,7 +3294,7 @@ bool syncMacNativeTabContainer(uintptr_t containerHandle, uintptr_t hostWindowNu
     syncMacNativeTabChildView(containerHandle);
     container.hiddenNotified = NO;
     if (container.isHidden) container.hidden = NO;
-    if (underlay.isHidden) underlay.hidden = NO;
+    if (underlay.isHidden && !underlay.windowOccluded) underlay.hidden = NO;
     [CATransaction commit];
     [container focusCurrentWebResponderIfNeeded];
     return true;
@@ -3495,6 +3761,33 @@ bool macSystemTextSelectionColor(bool darkMode, float& outR, float& outG, float&
 }
 
 bool macSystemAccentColor(bool darkMode, float& outR, float& outG, float& outB) {
+    struct AccentCacheEntry {
+        bool valid = false;
+        bool ok = false;
+        float r = 0.f, g = 0.f, b = 0.f;
+    };
+    static AccentCacheEntry cache[2];
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        auto invalidate = ^(NSNotification*) {
+            cache[0].valid = false;
+            cache[1].valid = false;
+        };
+        [NSNotificationCenter.defaultCenter addObserverForName:NSSystemColorsDidChangeNotification
+                                                        object:nil queue:NSOperationQueue.mainQueue usingBlock:invalidate];
+        [NSDistributedNotificationCenter.defaultCenter addObserverForName:@"AppleInterfaceThemeChangedNotification"
+                                                                   object:nil queue:NSOperationQueue.mainQueue usingBlock:invalidate];
+        [NSDistributedNotificationCenter.defaultCenter addObserverForName:@"AppleColorPreferencesChangedNotification"
+                                                                   object:nil queue:NSOperationQueue.mainQueue usingBlock:invalidate];
+    });
+    const int idx = darkMode ? 1 : 0;
+    if (cache[idx].valid) {
+        if (!cache[idx].ok) return false;
+        outR = cache[idx].r;
+        outG = cache[idx].g;
+        outB = cache[idx].b;
+        return true;
+    }
     @autoreleasepool {
         NSAppearance* app = [NSAppearance appearanceNamed:(darkMode ? NSAppearanceNameDarkAqua : NSAppearanceNameAqua)];
         if (!app) return false;
@@ -3509,6 +3802,7 @@ bool macSystemAccentColor(bool darkMode, float& outR, float& outG, float& outB) 
                 ok = true;
             }
         }];
+        cache[idx] = {true, ok, r, g, b};
         if (!ok) return false;
         outR = r;
         outG = g;

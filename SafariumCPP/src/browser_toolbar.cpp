@@ -1753,8 +1753,41 @@ void BrowserToolbar::drawAddressEditor(const ElementContext &c, DrawList &out, R
     }
     const auto first = out.texts.size();
     const auto prompt = edit_.empty() ? fitToolbarLabel(renderer, addressPrompt, field.w) : std::string{};
-    drawAddressText(c, out, renderer, field, edit_, prompt,
-                    addressSelectionColor, addressCompletion.suffix, addressCompletion.suffixSelected);
+    if (allowNativeCaret && editing_ && c.windowActive && edit_.canEdit() && !edit_.hasSelection() &&
+        (addressCompletion.suffix.empty() || edit_.text.empty())) {
+        const float start = field.x, end = field.right(), cy = field.center().y, titleX = start - 2.f;
+        const Vec4 clip{start, cy - 8.f, std::max(1.f, end - start), 16.f};
+        const Vec4 selection = addressSelectionColor.value_or(c.darkMode ? Vec4::hex(0x345b94) : Vec4::hex(0xb4d7ff));
+        auto theme = makeThemeColors(c.darkMode);
+        const Vec4 caretCol = toolbarInk(c, .92f);
+        theme.accentBlue = caretCol;
+        Rect textRow = field;
+        textRow.y -= .5f;
+        const Vec4 transparentCaret{0.f, 0.f, 0.f, 0.f};
+        drawEditableTextContent(c, out, renderer, theme, textRow, edit_, prompt, c.windowActive, titleX, 13,
+                                FontWeight::Regular, toolbarInk(c, 1), toolbarInk(c, .52f), clip, 1, false,
+                                &selection, &transparentCaret);
+        const float caretH = clampf(textRow.h - 12.0f, 13.0f, 18.0f);
+        const float drawX = edit_.lastTextOriginX - edit_.scrollX;
+        const float caretX = clampf(drawX + edit_.xAtByte(edit_.caret), clip.x, clip.x + clip.z - 2.0f);
+        nativeCaret_.visible = true;
+        nativeCaret_.x = caretX;
+        nativeCaret_.y = textRow.center().y - caretH * 0.5f;
+        nativeCaret_.w = 2.0f;
+        nativeCaret_.h = caretH;
+        nativeCaret_.clipX = clip.x;
+        nativeCaret_.clipY = clip.y;
+        nativeCaret_.clipW = clip.z;
+        nativeCaret_.clipH = clip.w;
+        nativeCaret_.r = caretCol.x;
+        nativeCaret_.g = caretCol.y;
+        nativeCaret_.b = caretCol.z;
+        nativeCaret_.a = caretCol.w;
+        nativeCaret_.editStamp = edit_.lastEditTime;
+    } else {
+        drawAddressText(c, out, renderer, field, edit_, prompt,
+                        addressSelectionColor, addressCompletion.suffix, addressCompletion.suffixSelected);
+    }
     if (edit_.empty()) styleAddressPrompt(renderer, out, first);
 }
 
@@ -3242,8 +3275,10 @@ bool BrowserToolbar::hasActiveAnimation() const {
 }
 
 double BrowserToolbar::nextIdleWakeSeconds(float currentTime) const {
+    (void)currentTime;
+    if (nativeCaret_.visible) return 0.0;
     if (editing_ && active_ && edit_.canEdit() && !edit_.hasSelection()) {
-        const float sinceEdit = std::max(0.f, currentTime - edit_.lastEditTime);
+        const float sinceEdit = std::max(0.f, time_ - edit_.lastEditTime);
         const float phase = std::fmod(sinceEdit, 1.f);
         return (phase < .55f ? (.55f - phase) : (1.f - phase)) + .012f;
     }
@@ -4900,6 +4935,7 @@ void BrowserToolbar::drawWindowLights(const ElementContext& c, DrawList& out) co
 void BrowserToolbar::draw(ElementContext c, DrawList &out, Renderer &renderer, const ElementContext* sidebarContext,
                           std::optional<bool> darkWindow) {
     lastRenderer_ = &renderer;
+    nativeCaret_.visible = false;
     updateButtonTracking(0);
     const auto firstText = out.texts.size();
     if (editing_ && active_ && (hover_.part == Part::Editor || down_.part == Part::Editor)) out.textCursor = true;

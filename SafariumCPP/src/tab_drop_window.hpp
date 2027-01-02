@@ -30,6 +30,9 @@ using TabWindowHandle = uintptr_t;
 struct MacWindowPlacement;
 std::shared_ptr<MacWindowPlacement> trackMacWindowPlacement(TabWindowHandle window,
     const std::string& frame, std::function<void(std::string)> changed);
+struct MacWindowOcclusion;
+std::shared_ptr<MacWindowOcclusion> trackMacWindowOcclusion(TabWindowHandle window,
+    std::function<void(bool occluded)> changed);
 #endif
 #if defined(_WIN32) || defined(__linux__)
 std::optional<bool> desktopAltHeld();

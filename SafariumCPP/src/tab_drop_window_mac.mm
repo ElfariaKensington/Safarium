@@ -67,6 +67,52 @@ std::shared_ptr<MacWindowPlacement> trackMacWindowPlacement(TabWindowHandle hand
     return placement;
 }
 
+struct MacWindowOcclusion {
+    std::vector<id> observations;
+    bool lastOccluded = false;
+    bool initialized = false;
+    ~MacWindowOcclusion() {
+        for (id observation : observations) [NSNotificationCenter.defaultCenter removeObserver:observation];
+    }
+};
+
+std::shared_ptr<MacWindowOcclusion> trackMacWindowOcclusion(TabWindowHandle handle,
+    std::function<void(bool occluded)> changed) {
+    NSWindow* window = [NSApp windowWithWindowNumber:NSInteger(handle)];
+    if (!window || !changed) return {};
+    auto state = std::make_shared<MacWindowOcclusion>();
+    std::weak_ptr<MacWindowOcclusion> weak = state;
+    auto evaluate = ^(NSNotification* note) {
+        auto current = weak.lock();
+        if (!current) return;
+        const bool appHidden = note && [note.name isEqualToString:NSApplicationDidHideNotification]
+            ? true : (note && [note.name isEqualToString:NSApplicationDidUnhideNotification]
+                ? false : bool(NSApp.isHidden));
+        const bool miniaturized = note && [note.name isEqualToString:NSWindowDidMiniaturizeNotification]
+            ? true : (note && [note.name isEqualToString:NSWindowDidDeminiaturizeNotification]
+                ? false : bool(window.isMiniaturized));
+        const bool occluded = appHidden || miniaturized || !window.isVisible ||
+            ((window.occlusionState & NSWindowOcclusionStateVisible) == 0);
+        if (current->initialized && current->lastOccluded == occluded) return;
+        current->initialized = true;
+        current->lastOccluded = occluded;
+        changed(occluded);
+    };
+    for (NSString* name in @[NSWindowDidMiniaturizeNotification,
+                             NSWindowDidDeminiaturizeNotification,
+                             NSWindowDidChangeOcclusionStateNotification]) {
+        state->observations.push_back([NSNotificationCenter.defaultCenter
+            addObserverForName:name object:window queue:nil usingBlock:evaluate]);
+    }
+    for (NSString* name in @[NSApplicationDidHideNotification,
+                             NSApplicationDidUnhideNotification]) {
+        state->observations.push_back([NSNotificationCenter.defaultCenter
+            addObserverForName:name object:NSApp queue:nil usingBlock:evaluate]);
+    }
+    evaluate(nil);
+    return state;
+}
+
 int tabWindowRefreshRate(TabWindowHandle handle) {
     @autoreleasepool {
         NSWindow* window = handle ? [NSApp windowWithWindowNumber:NSInteger(handle)] : NSApp.keyWindow;

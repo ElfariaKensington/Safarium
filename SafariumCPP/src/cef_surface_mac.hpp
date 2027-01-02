@@ -84,6 +84,10 @@ void focusMacNativeTabForFullscreen(WebTab& tab);
 void syncMacNativeTabChildView(uintptr_t containerHandle);
 void setMacNavigationCover(uintptr_t containerHandle, const std::shared_ptr<lg::NativeImageSurface>& surface);
 void notifyMacNativeTabHidden(uintptr_t containerHandle);
+void setMacNativeWindowOccluded(uintptr_t hostWindowNumber, bool occluded);
+void initMacAdaptiveVsyncBridge(const std::string& profileDir);
+void boostMacAdaptiveVsync(uint64_t durationMs = 750);
+void shutdownMacAdaptiveVsyncBridge();
 void resizeMacNativeTabContainer(uintptr_t containerHandle, int widthPt, int heightPt);
 bool macSupportsNativeTopContentInset();
 void setMacNativeTabTopInset(uintptr_t containerHandle, int topInsetPt);
@@ -104,6 +108,14 @@ struct MacToolbarBackdropParams {
 void syncMacNativeToolbarBackdrop(uintptr_t hostWindowNumber, const MacToolbarBackdropParams& params);
 bool syncMacNativePreviewGlass(uintptr_t hostWindowNumber, lg::Rect box, bool dark);
 void hideMacNativeToolbarBackdrop(uintptr_t hostWindowNumber);
+struct MacNativeCaretState {
+    bool visible = false;
+    float x = 0.f, y = 0.f, w = 0.f, h = 0.f;
+    float clipX = 0.f, clipY = 0.f, clipW = 0.f, clipH = 0.f;
+    float r = 0.f, g = 0.f, b = 0.f, a = 0.f;
+    float editStamp = -1.f;
+};
+void syncMacNativeCaret(uintptr_t hostWindowNumber, const MacNativeCaretState& state);
 void syncMacNativeViewsForResize(uintptr_t hostWindowNumber,
                                  float clipX, float clipY, float clipW, float clipH,
                                  float toolbarX, float toolbarW, float toolbarTopBarH);

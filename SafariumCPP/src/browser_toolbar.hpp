@@ -276,6 +276,15 @@ class BrowserToolbar {
     void advanceIdleClock(float extraSeconds) { if (extraSeconds > 0.f) time_ += extraSeconds; }
     bool hasActiveAnimation() const;
     double nextIdleWakeSeconds(float currentTime) const;
+    struct ToolbarNativeCaret {
+        bool visible = false;
+        float x = 0.f, y = 0.f, w = 0.f, h = 0.f;
+        float clipX = 0.f, clipY = 0.f, clipW = 0.f, clipH = 0.f;
+        float r = 0.f, g = 0.f, b = 0.f, a = 0.f;
+        float editStamp = -1.f;
+    };
+    bool allowNativeCaret = false;
+    const ToolbarNativeCaret& nativeCaret() const { return nativeCaret_; }
     void draw(lg::ElementContext, lg::DrawList &, lg::Renderer &, const lg::ElementContext* sidebarContext = nullptr,
               std::optional<bool> darkWindow = {});
     bool isEmptyTitlebar(float x, float y) const;
@@ -494,6 +503,7 @@ class BrowserToolbar {
     bool hasTranslateButton(lg::Rect r, bool editor) const;
     float translateButtonX(const lg::TabControls& ui, bool hasIndicator, bool hasDistractionBadge) const;
     bool actionsVisible_ = false;
+    ToolbarNativeCaret nativeCaret_{};
     Hit hit(lg::Vec2) const;
     void cancel();
     void activate(Hit);
