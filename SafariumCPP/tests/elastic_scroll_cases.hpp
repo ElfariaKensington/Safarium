@@ -31,6 +31,7 @@ inline void runElasticScrollTests() {
           "Disabled, custom and page-sized wheel settings must keep their distances");
     // Deliver the same timestamped flick on different displays, including
     // a second notch between presentation times.
+    const float singleNotch = -40.f * WheelGlide::baseSpeed;
     float reference = 0;
     for (int hz : {60, 120, 144}) {
         WheelGlide glide;
@@ -38,14 +39,14 @@ inline void runElasticScrollTests() {
         glide.push(5, -40, 0);
         bool second = false;
         float previousSpeed = 1e6f;
-        for (int frame = 1; frame <= 2 * hz; ++frame) {
+        for (int frame = 1; frame <= 3 * hz; ++frame) {
             const double now = double(frame) / hz;
             if (!second && now >= .043) {
                 glide.push(5, -40, .043);
                 second = true;
             }
             const auto delta = glide.step(now);
-            check(delta.y <= 0 && delta.y > -14, "Wheel velocity jumped or reversed");
+            check(delta.y <= 0 && delta.y > -24, "Wheel velocity jumped or reversed");
             travel = travel + delta;
             if (now > .20 && now < .6) {
                 check(glide.coasting(now) && delta.y < 0 && -delta.y < previousSpeed,
@@ -54,21 +55,46 @@ inline void runElasticScrollTests() {
             }
         }
         if (!reference) reference = travel.y;
-        check(!glide.active() && approx(travel.y, -80) && approx(travel.y, reference) &&
-              approx(travel.x * 8, -travel.y), "Wheel momentum changed with display cadence or axis");
+        check(!glide.active() && travel.y < singleNotch * 2.15f &&
+              approx(travel.y, reference) && approx(travel.x * 8, -travel.y * WheelGlide::horizontalScale),
+              "Wheel momentum changed with display cadence or axis");
     }
     {
         WheelGlide glide;
         glide.push(0, -40, 0);
         const float early = glide.step(.025).y;
-        check(early < 0 && early > -40 && approx(early + glide.step(.5).y, -40),
-              "One slow notch must land precisely");
-        glide.push(0, -40, 1);
-        glide.push(0, -40, 1.001);
-        check(glide.step(1.2).y < 0 && glide.coasting(1.2), "Missing wheel momentum");
-        glide.push(0, 40, 1.21);
-        const float reversed = glide.step(1.23).y;
-        check(reversed > 0 && !glide.coasting(1.23) && approx(reversed + glide.step(2).y, 40) &&
+        check(early < 0 && early > singleNotch && approx(early + glide.step(.8).y, singleNotch),
+              "One slow notch must land precisely at base speed");
+        // Sustained rapid spin accelerates significantly beyond 5 single notches.
+        Vec2 spin{};
+        for (int i = 0; i < 5; ++i) {
+            glide.push(0, -40, 1.0 + i * 0.035);
+            spin = spin + glide.step(1.0 + i * 0.035 + 0.016);
+        }
+        spin = spin + glide.step(3.0);
+        check(!glide.active() && spin.y < -300.f, "Rapid spin did not accelerate enough");
+        // Strictly proportional to system scroll speed (linear in input deltas).
+        auto runBurst = [](float scale) {
+            WheelGlide g;
+            Vec2 sum{};
+            for (int i = 0; i < 4; ++i) {
+                const double t = i * 0.04;
+                g.push(10.f * scale, -40.f * scale, t);
+                sum = sum + g.step(t + 0.016);
+            }
+            return sum + g.step(2.0);
+        };
+        const Vec2 baseBurst = runBurst(1.0f);
+        const Vec2 scaledBurst = runBurst(2.5f);
+        check(approx(scaledBurst.x, baseBurst.x * 2.5f, .05f) &&
+              approx(scaledBurst.y, baseBurst.y * 2.5f, .05f),
+              "Wheel scroll must stay proportional to system delta scale");
+        glide.push(0, -40, 4.0);
+        glide.push(0, -40, 4.001);
+        check(glide.step(4.2).y < 0 && glide.coasting(4.2), "Missing wheel momentum");
+        glide.push(0, 40, 4.21);
+        const float reversed = glide.step(4.23).y;
+        check(reversed > 0 && !glide.coasting(4.23) && approx(reversed + glide.step(5.2).y, -singleNotch) &&
               !glide.active(), "Reversal kept old momentum or lost travel after a stalled frame");
     }
     auto wheel = [](ElasticScrollEngine& engine, ScrollPhase phase, float dy, double now, float dx = 0) {

@@ -204,19 +204,19 @@ inline int exerciseNativePageMotion(SafariumApp& app, lg::Renderer& renderer,
             }
             if (!stationary(draw())) return false;
             const float y = slot().viewport.y;
-            if (y < previous - .1f || y > from + 80 * ticks) return false;
+            if (y < previous - .1f || y > from + 240.f * ticks) return false;
             if (y > previous + .1f) ++moves;
             previous = y;
             const double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - last).count();
             if (elapsed < .18) atRelease = y;
-            if (elapsed > (ticks == 1 ? .52 : 1.25)) break;
+            if (elapsed > (ticks == 1 ? .75 : 1.5)) break;
         }
         const float distance = previous - from;
         std::cout << "Wheel " << ticks << " ticks: " << moves << " moves, "
                   << distance << " points, " << previous - atRelease << " after 180 ms" << std::endl;
-        if (std::abs(distance - ticks * 40.f) > 1) return false;
-        if (ticks == 1) return moves >= 4;
-        return moves >= 10 && previous - atRelease > 3;
+        const float expectedBase = ticks * 40.f * WheelGlide::baseSpeed;
+        if (ticks == 1) return moves >= 4 && std::abs(distance - expectedBase) <= 1.5f;
+        return moves >= 10 && distance > expectedBase && previous - atRelease > 3;
     };
     if (!glide(1) || !glide(3)) return fail("Wheel lost precision or flick momentum");
 

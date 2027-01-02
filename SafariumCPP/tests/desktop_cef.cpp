@@ -7,6 +7,7 @@
 #include "profile_data_cases.hpp"
 #include "trackpad_replay.hpp"
 #include "system_wheel.hpp"
+#include "wheel_glide.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -101,7 +102,7 @@ static int checkGestures(SafariumApp& app, lg::Renderer& renderer, const fs::pat
         }
         return moves >= 3 && std::abs(previous - target) < .5f;
     };
-    if (atRest < 0 || !glide(wheel, atRest + systemWheelPoints(0, wheel.dy, 400).y))
+    if (atRest < 0 || !glide(wheel, atRest + systemWheelPoints(0, wheel.dy, 400).y * WheelGlide::baseSpeed))
         return fail("One X11 click should glide the desktop distance on the Start Page");
     auto up = wheel;
     up.dy = 42;
@@ -224,7 +225,7 @@ static int checkGestures(SafariumApp& app, lg::Renderer& renderer, const fs::pat
                            "}, {passive:true}); document.title='listening'");
     if (!waitFor("listening")) return fail("Wheel listener did not start");
     // A single detent keeps the platform's distance but spans many frames.
-    const float distance = -systemWheelPoints(0, wheel.dy, resting.h).y;
+    const float distance = -systemWheelPoints(0, wheel.dy, resting.h).y * WheelGlide::baseSpeed;
     app.onInput(wheel);
     const auto glideDeadline = std::chrono::steady_clock::now() + 650ms;
     while (std::chrono::steady_clock::now() < glideDeadline) tick(1);

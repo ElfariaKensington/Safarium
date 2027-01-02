@@ -10,10 +10,21 @@ namespace safarium {
 // A wheel turn drives one continuous velocity. Filter the input over a few
 // frames, then let the velocity decay more slowly for a fast flick.
 class WheelGlide {
-    static constexpr float response = .020f;
-    static constexpr float slowDecay = .064f;
-    static constexpr float fastDecay = .160f;
+public:
+    // Tuned to match an Ease In Out smoothed mouse wheel curve: crisp ramp-up,
+    // stronger base travel, smooth acceleration on rapid spins, and fuller coasting.
+    static constexpr float baseSpeed = 1.15f;
+    static constexpr float horizontalScale = .65f;
+
+private:
+    static constexpr float response = .017f;
+    static constexpr float slowDecay = .068f;
+    static constexpr float fastDecay = .185f;
+    static constexpr float maxAccel = 1.65f;
+    static constexpr double accelWindow = .200;
+    static constexpr float streakDecayTau = .220f;
     float decay_ = slowDecay;
+    float streak_ = 0.f;
     double lastTick_ = 0, time_ = 0;
     lg::Vec2 input_{}, velocity_{}, pending_{};
 
@@ -41,14 +52,26 @@ public:
         if (!dx && !dy) return;
         const auto direction = remaining();
         if (direction.x * dx + direction.y * dy < 0) *this = {};
-        if (active()) advance(now);
-        const float cadence = std::clamp(float((.16 - (now - lastTick_)) / .11), 0.f, 1.f);
-        const float speed = remaining().lenSq() ? cadence : 0.f;
+        const bool hadMotion = active();
+        if (hadMotion) advance(now);
+        float cadence = 0.f;
+        float accel = 1.f;
+        if (hadMotion && now >= lastTick_) {
+            const float dt = float(now - lastTick_);
+            cadence = std::clamp(float((accelWindow - dt) / (accelWindow - .030)), 0.f, 1.f);
+            streak_ = std::clamp(streak_ * std::exp(-dt / streakDecayTau) + cadence * .42f, 0.f, 1.f);
+            const float accelBlend = cadence * (.40f + .60f * streak_);
+            accel = 1.f + (maxAccel - 1.f) * accelBlend;
+        } else {
+            streak_ = 0.f;
+        }
+        const float speedBlend = hadMotion ? std::max(cadence, streak_ * .65f) : 0.f;
         // Changing the coast duration must not create extra distance.
         const auto outstanding = remaining();
-        decay_ = slowDecay + (fastDecay - slowDecay) * speed;
+        decay_ = slowDecay + (fastDecay - slowDecay) * speedBlend;
         velocity_ = (outstanding - input_) * (1.f / decay_);
-        input_ = input_ + lg::Vec2{dx, dy};
+        const float gain = baseSpeed * accel;
+        input_ = input_ + lg::Vec2{dx * gain * horizontalScale, dy * gain};
         lastTick_ = time_ = now;
     }
 
