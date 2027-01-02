@@ -973,7 +973,7 @@ public:
             };
             std::string enableFeatures = "ThirdPartyStoragePartitioning,PartitionedCookies,ProcessPerSiteUpToMainFrameThreshold,MainFrameProcessReuseAllowDevToolsAttached,MainFrameProcessReuseAllowIPAndLocalhost,MemoryPurgeInBackground,CompressParkableStrings,UseZstdForParkableStrings,V8CompileHints";
 #ifdef __APPLE__
-            enableFeatures += ",CADisplayLinkInGpu,CADisplayLinkInBrowser,TimerSlackMac,AlignWakeUps,IntensiveWakeUpThrottling,NotifyCompositorOfWindowOcclusionOnMacOs,ThrottleMainFrameTo60Hz,ThrottleOffscreenCanvasTo60Hz,VSyncAlignedPresentation,VSyncAlignedPresentationForScrolling,ThrottleRepeatedNoDamageFrames,ThrottleUnimportantFrameRate,ThrottleUnimportantFrameTimers,ConditionallySkipGpuChannelFlush,DeferredOverlayRelease,BusyLoopLessWhenCompositorGesture";
+            enableFeatures += ",TimerSlackMac,AlignWakeUps,IntensiveWakeUpThrottling,NotifyCompositorOfWindowOcclusionOnMacOs,ThrottleRepeatedNoDamageFrames,ThrottleUnimportantFrameTimers,ConditionallySkipGpuChannelFlush,DeferredOverlayRelease,BusyLoopLessWhenCompositorGesture";
 #endif
             appendFeatures("enable-features", enableFeatures);
             appendFeatures("disable-features", "PrivacySandboxAdsAPIsOverride,BrowsingTopics,InterestGroupStorage,Fledge,AttributionReportingCrossAppWeb,ConversionMeasurement,OptimizationHints,OptimizationGuideModelDownloading,InterestFeedContentSuggestions,FedCm,EnableHangWatcher,MediaRouter,BackgroundTracing,MetricsReporting");
@@ -4654,7 +4654,6 @@ public:
 #endif
         if (!isPrimaryMainFrame(browser, frame)) return;
 #if defined(__APPLE__)
-        boostMacAdaptiveVsync(1200);
         {
             std::lock_guard<std::mutex> lk(mu_);
             ++nativePageRevision_;
@@ -6559,9 +6558,6 @@ public:
             }
             wheelPending_ = true;
 #endif
-#if defined(__APPLE__)
-            boostMacAdaptiveVsync(750);
-#endif
             b->GetHost()->SendMouseWheelEvent(ev, deltaX, deltaY);
         }
     }
@@ -6603,9 +6599,6 @@ public:
                 break;
             case Phase::Began:
             case Phase::Changed:
-#if defined(__APPLE__)
-                boostMacAdaptiveVsync(750);
-#endif
                 wheel.phase = phase == Phase::Began || !directScroll_
                     ? CEF_WHEEL_PHASE_BEGAN : CEF_WHEEL_PHASE_CHANGED;
                 directScroll_ = true;
@@ -6662,9 +6655,6 @@ public:
     void sendKeyEvent(int keyCode, uint32_t charCode, bool isDown, uint32_t modifiers, int nativeKeyCode = 0) override {
         if (auto b = client_->browser()) {
 #if defined(__APPLE__)
-            if (isDown && keyCode >= 0x20 && keyCode <= 0x28) {
-                boostMacAdaptiveVsync(750);
-            }
             if (hasNativeChildView() && b->GetHost()) {
                 CefKeyboardInputEvent kev;
                 if (buildMacCefKeyboardEvent(keyCode, charCode, modifiers, nativeKeyCode, isDown, &kev)) {
@@ -7548,9 +7538,6 @@ bool WebEngine::initialize(int argc, char** argv, void* sandbox,
     std::filesystem::create_directories(profileDir, ec);
     if (!site_storage::resume(profileDir))
         std::fprintf(stderr, "[SafariumCPP] Site storage removal is pending. Close other windows and restart to retry.\n");
-#if defined(__APPLE__)
-    initMacAdaptiveVsyncBridge(profileDir.string());
-#endif
 
     CefString(&settings.root_cache_path) = profileDir.native();
     CefString(&settings.cache_path) = profileDir.native();
@@ -7644,9 +7631,6 @@ void WebEngine::shutdown() {
     extensionAdmin = nullptr;
 #endif
     CefShutdown();
-#if defined(__APPLE__)
-    shutdownMacAdaptiveVsyncBridge();
-#endif
     if (!engineConfig().retiredProfiles.empty() && !ProfileStore().finishPendingDeletions())
         std::fprintf(stderr, "[SafariumCPP] Profile removal is pending. Restart to retry.\n");
 #ifdef _WIN32

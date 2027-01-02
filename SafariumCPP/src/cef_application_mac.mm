@@ -12,17 +12,12 @@
 #if defined(__aarch64__)
 #include <arm_neon.h>
 #endif
-#include <atomic>
 #include <cmath>
 #include <cstdlib>
 #include <dlfcn.h>
-#include <fcntl.h>
 #import <objc/message.h>
 #include <mutex>
 #include <string>
-#include <sys/mman.h>
-#include <time.h>
-#include <unistd.h>
 #include <vector>
 #include "cef_surface_mac.hpp"
 #include "thumbnail_filter.hpp"
@@ -987,126 +982,12 @@ BOOL sxWindowMakeFirstResponder(id self, SEL selector, NSResponder* responder) {
 
 namespace safarium {
 namespace {
-struct MacAdaptiveVsyncShm {
-    std::atomic<uint64_t> boostUntilNs;
-};
-
-static std::mutex gAdaptiveVsyncMu;
-static MacAdaptiveVsyncShm* gAdaptiveVsyncShm = nullptr;
-static std::string gAdaptiveVsyncShmPath;
-static CFStringRef gAdaptiveVsyncNotifyName = nullptr;
-static std::atomic<uint64_t> gAdaptiveVsyncLastNotifyNs{0};
-static std::atomic<bool> gAdaptiveVsyncReady{false};
-} // namespace
-
-void initMacAdaptiveVsyncBridge(const std::string& profileDir) {
-    if (const char* disabled = std::getenv("SAFARIUM_DISABLE_ADAPTIVE_VSYNC");
-        disabled && *disabled && *disabled != '0') {
-        return;
-    }
-    if (profileDir.empty()) return;
-    std::lock_guard<std::mutex> lock(gAdaptiveVsyncMu);
-    if (gAdaptiveVsyncShm) return;
-    std::string path = profileDir;
-    if (path.back() != '/') path.push_back('/');
-    path += "vsync-boost-" + std::to_string(static_cast<unsigned long>(getpid())) + ".shm";
-    const int fd = open(path.c_str(), O_CREAT | O_RDWR, 0600);
-    if (fd < 0) return;
-    if (ftruncate(fd, 64) != 0) {
-        close(fd);
-        unlink(path.c_str());
-        return;
-    }
-    void* mem = mmap(nullptr, 64, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-    close(fd);
-    if (mem == MAP_FAILED) {
-        unlink(path.c_str());
-        return;
-    }
-    auto* shm = new (mem) MacAdaptiveVsyncShm();
-    shm->boostUntilNs.store(0, std::memory_order_release);
-    std::string notifyStr = "com.safarium.vsync." + std::to_string(static_cast<unsigned long>(getpid()));
-    CFStringRef cfNotify = CFStringCreateWithCString(kCFAllocatorDefault, notifyStr.c_str(), kCFStringEncodingUTF8);
-    if (!cfNotify) {
-        munmap(mem, 64);
-        unlink(path.c_str());
-        return;
-    }
-    gAdaptiveVsyncShm = shm;
-    gAdaptiveVsyncShmPath = std::move(path);
-    gAdaptiveVsyncNotifyName = cfNotify;
-    gAdaptiveVsyncLastNotifyNs.store(0, std::memory_order_relaxed);
-    gAdaptiveVsyncReady.store(true, std::memory_order_release);
-    setenv("SAFARIUM_VSYNC_SHM", gAdaptiveVsyncShmPath.c_str(), 1);
-    setenv("SAFARIUM_VSYNC_NOTIFY", notifyStr.c_str(), 1);
-}
-
-void boostMacAdaptiveVsync(uint64_t durationMs) {
-    if (!gAdaptiveVsyncReady.load(std::memory_order_acquire)) return;
-    MacAdaptiveVsyncShm* shm = gAdaptiveVsyncShm;
-    CFStringRef notifyName = gAdaptiveVsyncNotifyName;
-    if (!shm || !notifyName) return;
-    const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-    const uint64_t target = now + durationMs * 1000000ULL;
-    uint64_t prev = shm->boostUntilNs.load(std::memory_order_relaxed);
-    while (prev < target && !shm->boostUntilNs.compare_exchange_weak(
-               prev, target, std::memory_order_release, std::memory_order_relaxed)) {}
-    const uint64_t lastNotify = gAdaptiveVsyncLastNotifyNs.load(std::memory_order_relaxed);
-    const bool transitioning = (prev <= now);
-    if (transitioning || now >= lastNotify + 250000000ULL) {
-        gAdaptiveVsyncLastNotifyNs.store(now, std::memory_order_relaxed);
-        CFNotificationCenterPostNotification(
-            CFNotificationCenterGetDarwinNotifyCenter(), notifyName, nullptr, nullptr, true);
-    }
-}
-
-void shutdownMacAdaptiveVsyncBridge() {
-    std::lock_guard<std::mutex> lock(gAdaptiveVsyncMu);
-    gAdaptiveVsyncReady.store(false, std::memory_order_release);
-    if (gAdaptiveVsyncShm) {
-        munmap(gAdaptiveVsyncShm, 64);
-        gAdaptiveVsyncShm = nullptr;
-    }
-    if (!gAdaptiveVsyncShmPath.empty()) {
-        unlink(gAdaptiveVsyncShmPath.c_str());
-        gAdaptiveVsyncShmPath.clear();
-    }
-    if (gAdaptiveVsyncNotifyName) {
-        CFRelease(gAdaptiveVsyncNotifyName);
-        gAdaptiveVsyncNotifyName = nullptr;
-    }
-}
-
-namespace {
 BOOL handlingSendEvent = NO;
 IMP originalSendEvent = nullptr;
 
 BOOL isHandlingSendEvent(id, SEL) { return handlingSendEvent; }
 void setHandlingSendEvent(id, SEL, BOOL value) { handlingSendEvent = value; }
 void sendEvent(id self, SEL selector, NSEvent* event) {
-    if (event) {
-        switch (event.type) {
-            case NSEventTypeScrollWheel:
-            case NSEventTypeMagnify:
-            case NSEventTypeSmartMagnify:
-            case NSEventTypeSwipe:
-            case NSEventTypeBeginGesture:
-            case NSEventTypeGesture:
-            case NSEventTypeLeftMouseDragged:
-                boostMacAdaptiveVsync(750);
-                break;
-            case NSEventTypeKeyDown: {
-                const unsigned short kc = event.keyCode;
-                if ((kc >= 123 && kc <= 126) || kc == 116 || kc == 121 ||
-                    kc == 115 || kc == 119 || kc == 49) {
-                    boostMacAdaptiveVsync(750);
-                }
-                break;
-            }
-            default:
-                break;
-        }
-    }
     BOOL previous = handlingSendEvent;
     handlingSendEvent = YES;
     @try {
