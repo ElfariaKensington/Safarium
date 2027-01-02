@@ -6021,6 +6021,7 @@ private:
     int deferredBlankW_ = 0;
     int deferredBlankH_ = 0;
     float deferredBlankStdDev_ = 0.0f;
+    std::function<void(int)> fullscreenCursorObserver_;
 #if defined(__APPLE__)
     CefMacSurfacePool surfacePool_;
     uintptr_t nativeContainer_ = 0;
@@ -6045,7 +6046,6 @@ private:
     std::chrono::steady_clock::time_point lastPaintEventAt_{};
     int steadyPaintCooldownMs_ = 800;
     std::atomic<bool> screencastDecodeInFlight_{false};
-    std::function<void(int)> fullscreenCursorObserver_;
     bool nativeFullscreen_ = false;
     bool fullscreenVideoSource_ = false;
     bool paintRefreshPending_ = false;
